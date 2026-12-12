@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1" />
+  <title>Kasaneri 手机端预览</title>
+  <link rel="stylesheet" href="./katex/katex.min.css" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body data-theme="light" data-frame="phone">
+  <div class="dev-bar" id="dev-bar">
+    <div class="dev-bar-left">
+      <span class="dev-dot"></span>
+      <span>Kasaneri 手机端实时预览</span>
+      <span class="dev-pill">隔离测试库 · 真实 FSRS 引擎</span>
+    </div>
+    <div class="dev-bar-right">
+      <button type="button" class="dev-btn" id="btn-toggle-frame">满屏视图</button>
+      <button type="button" class="dev-btn" id="btn-dev-theme">深色模式</button>
+      <button type="button" class="dev-btn dev-btn-warn" id="btn-reset-db">重置测试库</button>
+    </div>
+  </div>
+
+  <div class="stage">
+    <div class="phone-shell" id="phone-shell">
+      <div id="app" class="app-root"></div>
+      <div id="overlay-root"></div>
+      <div id="toast" class="toast" hidden></div>
+    </div>
+  </div>
+
+  <script src="./offline-engine.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>

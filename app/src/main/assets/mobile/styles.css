@@ -1,0 +1,1925 @@
+:root {
+  --bg: #ffffff;
+  --surface: #ffffff;
+  --appbar: #f8f9fa;
+  --surface-2: #f1f3f4;
+  --divider: rgba(0, 0, 0, 0.08);
+  --text: #1f2328;
+  --text-muted: #656d76;
+  --accent: #1976d2;
+  --accent-soft: rgba(25, 118, 210, 0.08);
+
+  /* AnkiDroid 经典三色计数 */
+  --anki-new: #1976d2;
+  --anki-learn: #c62828;
+  --anki-rev: #2e7d32;
+
+  /* AnkiDroid 底部评价条配色（柔和四色块） */
+  --btn-show-bg: #263238;
+  --btn-show-fg: #ffffff;
+  --grade-fg: #ffffff;
+  --grade-time-fg: rgba(255, 255, 255, 0.84);
+  --grade-again-bg: #a93232;
+  --grade-hard-bg: #455a64;
+  --grade-good-bg: #2e6b36;
+  --grade-easy-bg: #1e5799;
+
+  /* AnkiDroid 卡片浏览器行底色 */
+  --row-paused: #fff8d6;
+  --row-hold: #f3e8ff;
+  --row-blocked-fg: #9aa0a6;
+
+  --warn: #d97706;
+  --hold: #7e22ce;
+  --shadow: 0 20px 50px rgba(0, 0, 0, 0.16);
+}
+
+body[data-theme="dark"] {
+  --bg: #121212;
+  --surface: #121212;
+  --appbar: #161616;
+  --surface-2: #1c1d20;
+  --divider: rgba(255, 255, 255, 0.07);
+  --text: #e6e8ec;
+  --text-muted: #939aa4;
+  --accent: #64b5f6;
+  --accent-soft: rgba(100, 181, 246, 0.1);
+
+  --anki-new: #64b5f6;
+  --anki-learn: #ef5350;
+  --anki-rev: #66bb6a;
+
+  --btn-show-bg: #1f2227;
+  --btn-show-fg: #dde1e7;
+  --grade-fg: #e2e6ec;
+  --grade-time-fg: rgba(226, 230, 236, 0.74);
+  --grade-again-bg: #541f1f;
+  --grade-hard-bg: #272f36;
+  --grade-good-bg: #1b3f23;
+  --grade-easy-bg: #163150;
+
+  --row-paused: rgba(251, 191, 36, 0.16);
+  --row-hold: rgba(192, 132, 252, 0.16);
+  --row-blocked-fg: #6b7280;
+
+  --warn: #fbbf24;
+  --hold: #c084fc;
+  --shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+}
+
+* {
+  box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  font-family: Roboto, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  background: #dfe3ea;
+  color: var(--text);
+}
+
+body[data-theme="dark"] { background: #080808; }
+
+/* 桌面调试条（手机访问自动隐藏） */
+.dev-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 16px;
+  background: var(--appbar);
+  border-bottom: 1px solid var(--divider);
+  font-size: 13px;
+}
+
+.dev-bar-left, .dev-bar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.dev-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #2e7d32;
+}
+
+.dev-pill {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.dev-btn {
+  padding: 4px 10px;
+  border: 1px solid var(--divider);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.dev-btn:hover { background: var(--surface-2); }
+.dev-btn-warn { color: var(--warn); }
+
+/* 手机预览壳 */
+.stage {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  height: calc(100% - 43px);
+  padding: 14px;
+}
+
+.phone-shell {
+  position: relative;
+  width: 412px;
+  height: min(860px, 100%);
+  background: var(--bg);
+  border-radius: 26px;
+  border: 6px solid #1e1e1e;
+  box-shadow: var(--shadow);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+body[data-frame="full"] .stage,
+body[data-env="android"] .stage { padding: 0; height: 100%; }
+body[data-env="android"] .dev-bar { display: none; }
+body[data-frame="full"] .phone-shell,
+body[data-env="android"] .phone-shell {
+  width: 100%;
+  height: 100%;
+  border-radius: 0;
+  border: none;
+  box-shadow: none;
+}
+
+@media (max-width: 540px) {
+  .dev-bar { display: none; }
+  .stage { height: 100%; padding: 0; }
+  .phone-shell {
+    width: 100%;
+    height: 100%;
+    border-radius: 0;
+    border: none;
+    box-shadow: none;
+  }
+}
+
+.app-root {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+}
+
+/* AnkiDroid 顶部 AppBar */
+.appbar {
+  height: 52px;
+  padding: 0 6px;
+  background: var(--appbar);
+  border-bottom: 1px solid var(--divider);
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.appbar-title {
+  flex: 1;
+  min-width: 0;
+  padding: 0 6px;
+  font-size: 17px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.appbar-spacer { flex: 1; }
+
+.appbar-search {
+  flex: 1;
+  min-width: 0;
+  height: 34px;
+  padding: 0 10px;
+  border: none;
+  border-bottom: 1.5px solid var(--accent);
+  background: transparent;
+  color: var(--text);
+  font-size: 15px;
+  outline: none;
+}
+
+.appbar-dropdown-btn {
+  max-width: 210px;
+  height: 36px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  font-size: 16px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.appbar-dropdown-btn:hover { background: var(--surface-2); }
+.appbar-dropdown-btn span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dd-caret {
+  font-size: 11px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.ab-btn {
+  min-width: 40px;
+  height: 40px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 20px;
+  background: transparent;
+  color: var(--text);
+  font-size: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.ab-btn:hover { background: var(--surface-2); }
+.ab-btn:disabled { opacity: 0.3; cursor: default; }
+
+.ab-btn-text {
+  font-size: 14px;
+  font-weight: 500;
+  padding: 0 10px;
+}
+
+.ab-btn-accent {
+  color: var(--accent);
+  font-size: 15px;
+  font-weight: 600;
+  padding: 0 12px;
+}
+
+.scroll-area {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.scroll-area::-webkit-scrollbar,
+.sheet-body::-webkit-scrollbar,
+.popup-menu::-webkit-scrollbar {
+  display: none;
+}
+
+.sheet-body,
+.popup-menu {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+/* ===== 1. AnkiDroid 牌组列表（DeckPicker） ===== */
+.deck-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  min-height: 56px;
+  padding: 0 16px 0 4px;
+  border-bottom: 1px solid var(--divider);
+  background: var(--surface);
+  cursor: pointer;
+  user-select: none;
+  transition: background 0.1s;
+}
+
+.deck-row:active { background: var(--surface-2); }
+.deck-row.is-all {
+  background: var(--accent-soft);
+  padding-left: 48px;
+}
+.deck-row.is-leaf {
+  padding-left: 48px;
+}
+.deck-row.is-child {
+  min-height: 50px;
+}
+.deck-row.is-child::after {
+  content: "";
+  position: absolute;
+  left: 25px;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: var(--divider);
+}
+.deck-row.is-selected::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 8px;
+  bottom: 8px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--accent);
+}
+
+
+.appbar-summary {
+  flex: 1;
+  min-width: 0;
+  padding: 0 6px;
+  font-size: 15px;
+  font-weight: 500;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.deck-label {
+  flex: 1;
+  min-width: 0;
+  font-size: 16px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.deck-row.is-all .deck-label {
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.anki-counts {
+  display: grid;
+  grid-template-columns: repeat(3, 28px);
+  text-align: right;
+  font-size: 14px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+/* 树行里的计数与桌面树一致：贴在行右侧，不跟着标题走 */
+.tree-row .anki-counts {
+  margin-left: auto;
+  padding-left: 8px;
+  font-size: 12px;
+  grid-template-columns: repeat(3, 24px);
+}
+
+.c-new { color: var(--anki-new); }
+.c-learn { color: var(--anki-learn); }
+.c-rev { color: var(--anki-rev); }
+.c-zero { color: var(--text-muted); opacity: 0.4; }
+
+.deck-footer-summary {
+  padding: 14px 16px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+/* ===== 2. Anki 牌组概览页（StudyOptions） ===== */
+.study-options {
+  padding: 40px 24px 24px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.so-title {
+  margin: 0 0 24px;
+  font-size: 22px;
+  font-weight: 500;
+  text-align: center;
+}
+
+.so-table {
+  width: 220px;
+  margin-bottom: 32px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.so-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 15px;
+}
+
+.so-row span:first-child { color: var(--text-muted); }
+.so-row span:last-child {
+  font-size: 17px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.so-start-btn {
+  width: 220px;
+  height: 46px;
+  border: none;
+  border-radius: 23px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 16px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.so-start-btn:disabled { opacity: 0.4; cursor: default; }
+
+.so-sub-btn {
+  margin-top: 14px;
+  padding: 8px 16px;
+  border: none;
+  border-radius: 18px;
+  background: transparent;
+  color: var(--accent);
+  font-size: 14px;
+  cursor: pointer;
+}
+
+.so-sub-btn:hover { background: var(--accent-soft); }
+
+/* ===== 3. 1:1 AnkiDroid 卡片浏览器（CardBrowser） ===== */
+.cb-filter-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 14px;
+  background: var(--accent-soft);
+  border-bottom: 1px solid var(--divider);
+  font-size: 12px;
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.cb-filter-clear {
+  border: none;
+  background: transparent;
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.cb-col-header {
+  display: grid;
+  grid-template-columns: 1.55fr 1fr;
+  height: 38px;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--divider);
+  flex-shrink: 0;
+}
+
+.cb-col-btn {
+  width: 100%;
+  height: 100%;
+  padding: 0 12px;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 13px;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  cursor: pointer;
+}
+
+.cb-col-btn:hover { background: var(--divider); }
+.cb-col-btn:first-child { border-right: 1px solid var(--divider); }
+
+.cb-row {
+  display: grid;
+  grid-template-columns: 1.55fr 1fr;
+  min-height: 44px;
+  border-bottom: 1px solid var(--divider);
+  background: var(--surface);
+  cursor: pointer;
+  user-select: none;
+}
+
+.cb-row:active { filter: brightness(0.95); }
+.cb-row.is-paused { background: var(--row-paused); }
+.cb-row.is-hold { background: var(--row-hold); }
+.cb-row.is-blocked { color: var(--row-blocked-fg); }
+
+.cb-cell {
+  padding: 11px 12px;
+  font-size: 14px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: flex;
+  align-items: center;
+}
+
+.cb-cell:first-child {
+  border-right: 1px solid var(--divider);
+}
+
+.cb-cell-right {
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.cb-status-bar {
+  height: 28px;
+  padding: 0 14px;
+  background: var(--appbar);
+  border-top: 1px solid var(--divider);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+/* ===== 4. AnkiDroid 复习画布（Reviewer） ===== */
+.reviewer-bar {
+  height: 28px;
+  padding: 4px 16px 0;
+  background: var(--bg);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 13px;
+  flex-shrink: 0;
+}
+
+.reviewer-counts {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.reviewer-counts span { padding-bottom: 1px; }
+.reviewer-counts span.is-active { border-bottom: 2px solid currentColor; }
+
+.reviewer-meta {
+  font-size: 12px;
+  color: var(--text-muted);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.card-canvas {
+  padding: 18px 16px 28px;
+  min-height: 100%;
+  background: var(--bg);
+}
+
+.card-subtle-head {
+  margin-bottom: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.card-title-line {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.4;
+}
+
+.card-tags-line {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.tag-chip {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--surface-2);
+  color: var(--text-muted);
+}
+
+.tag-chip.leech { color: var(--anki-learn); background: rgba(198, 40, 40, 0.1); }
+.tag-chip.hold { color: var(--hold); background: rgba(126, 34, 206, 0.1); }
+.tag-chip.paused { color: var(--warn); background: rgba(217, 119, 6, 0.12); }
+
+.md-body {
+  font-size: 16px;
+  line-height: 1.72;
+  color: var(--text);
+  word-break: break-word;
+}
+
+.md-body p { margin: 0 0 12px; }
+.md-body p:last-child { margin-bottom: 0; }
+.md-body ul, .md-body ol { margin: 0 0 12px; padding-left: 22px; }
+.md-body blockquote {
+  margin: 10px 0;
+  padding: 6px 12px;
+  border-left: 3px solid var(--accent);
+  background: var(--surface-2);
+  color: var(--text-muted);
+}
+.md-body code {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--surface-2);
+  font-size: 14px;
+}
+.md-body .katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 4px 0;
+}
+
+hr.anki-answer-hr {
+  border: none;
+  border-top: 1px solid var(--divider);
+  margin: 20px 0;
+}
+
+.anki-bottom-bar {
+  flex-shrink: 0;
+  border-top: 1px solid var(--divider);
+  background: var(--bg);
+}
+
+.anki-show-btn {
+  width: 100%;
+  height: 54px;
+  border: none;
+  background: var(--btn-show-bg);
+  color: var(--btn-show-fg);
+  font-size: 16px;
+  font-weight: 500;
+  letter-spacing: 0.5px;
+  cursor: pointer;
+}
+
+.anki-grade-bar {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  height: 56px;
+}
+
+.anki-grade-btn {
+  border: none;
+  border-right: 1px solid rgba(0, 0, 0, 0.2);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  color: var(--grade-fg);
+  cursor: pointer;
+  transition: filter 0.12s;
+}
+
+.anki-grade-btn:last-child { border-right: none; }
+.anki-grade-btn .g-time { font-size: 11px; color: var(--grade-time-fg); }
+.anki-grade-btn .g-name { font-size: 15px; font-weight: 600; }
+
+.anki-grade-btn.again { background: var(--grade-again-bg); }
+.anki-grade-btn.hard { background: var(--grade-hard-bg); }
+.anki-grade-btn.good { background: var(--grade-good-bg); }
+.anki-grade-btn.easy { background: var(--grade-easy-bg); }
+
+.anki-grade-btn:active { filter: brightness(0.9); }
+
+/* 同步设置页（对齐 PC 同步设置） */
+.sync-page { padding: 12px 14px 28px; display: flex; flex-direction: column; gap: 14px; }
+.sync-actions { display: flex; gap: 8px; }
+.sync-confirm-box {
+  padding: 12px;
+  border: 1px solid var(--divider);
+  border-radius: 8px;
+  background: var(--surface-2);
+  font-size: 13px;
+  color: var(--text);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.sync-section {
+  border: 1px solid var(--divider);
+  border-radius: 10px;
+  background: var(--surface);
+  overflow: hidden;
+}
+.sync-section-title {
+  padding: 9px 14px;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--divider);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+.sync-row {
+  padding: 11px 14px;
+  border-bottom: 1px solid var(--divider);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 14px;
+}
+.sync-row:last-child { border-bottom: none; }
+.sync-row-label { color: var(--text-muted); flex-shrink: 0; }
+.sync-row-val { color: var(--text); text-align: right; word-break: break-all; }
+.sync-row-val.ok { color: var(--anki-rev); font-weight: 500; }
+.sync-input-inline {
+  width: 170px;
+  padding: 6px 9px;
+  border: 1px solid var(--divider);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 14px;
+  text-align: right;
+}
+.sync-peer-item {
+  padding: 11px 14px;
+  border-bottom: 1px solid var(--divider);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.sync-peer-item:last-child { border-bottom: none; }
+.sync-peer-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 14px;
+  font-weight: 500;
+}
+.sync-peer-addr {
+  font-size: 12px;
+  color: var(--text-muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+.sync-add-peer {
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.popup-menu.align-left { right: auto; left: 10px; top: 90px; }
+.popup-menu.align-right-col { right: 10px; left: auto; top: 90px; }
+.popup-menu.align-deck { right: auto; left: 48px; top: 48px; min-width: 200px; max-height: 300px; overflow-y: auto; }
+
+/* 左侧抽屉（AnkiDroid NavigationDrawer） */
+.drawer-backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.42);
+  z-index: 35;
+  display: flex;
+}
+
+.nav-drawer {
+  width: 276px;
+  max-width: 82%;
+  height: 100%;
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  box-shadow: 4px 0 24px rgba(0, 0, 0, 0.22);
+}
+
+.drawer-item {
+  width: 100%;
+  height: 48px;
+  padding: 0 16px;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 15px;
+  text-align: left;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  cursor: pointer;
+}
+
+.drawer-item:hover { background: var(--surface-2); }
+.drawer-item.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 500;
+}
+
+.drawer-sep {
+  height: 1px;
+  background: var(--divider);
+  margin: 6px 0;
+}
+
+.switch-pill {
+  width: 36px;
+  height: 20px;
+  border-radius: 10px;
+  background: var(--divider);
+  position: relative;
+  flex-shrink: 0;
+}
+
+.switch-pill::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #fff;
+  transition: transform 0.15s;
+}
+
+.switch-pill.on { background: var(--accent); }
+.switch-pill.on::after { transform: translateX(16px); }
+
+/* 右上角溢出菜单 */
+.popup-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 50;
+}
+
+.popup-menu {
+  position: absolute;
+  top: 48px;
+  right: 8px;
+  min-width: 188px;
+  background: var(--surface);
+  border: 1px solid var(--divider);
+  border-radius: 8px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.22);
+  padding: 4px 0;
+  overflow: hidden;
+}
+
+.popup-item {
+  width: 100%;
+  padding: 11px 16px;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 14px;
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.popup-item:hover { background: var(--surface-2); }
+.popup-item.is-selected { color: var(--accent); font-weight: 600; }
+.popup-sep { height: 1px; background: var(--divider); margin: 4px 0; }
+
+/* 底部抽屉（记忆树 / 先修重来） */
+.sheet-backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.42);
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  z-index: 36;
+}
+
+.sheet {
+  background: var(--surface);
+  border-radius: 20px 20px 0 0;
+  max-height: 80%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.sheet-handle {
+  width: 34px;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--text-muted);
+  opacity: 0.35;
+  margin: 8px auto 2px;
+  flex-shrink: 0;
+}
+
+.sheet-head {
+  padding: 13px 16px;
+  border-bottom: 1px solid var(--divider);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sheet-title {
+  font-size: 15px;
+  font-weight: 600;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sheet-tabs {
+  display: flex;
+  border-bottom: 1px solid var(--divider);
+}
+
+.sheet-tab {
+  flex: 1;
+  height: 40px;
+  border: none;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.sheet-tab.active {
+  color: var(--accent);
+  border-bottom-color: var(--accent);
+}
+
+.sheet-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 6px 0;
+}
+
+.sheet-foot {
+  padding: 10px 14px;
+  border-top: 1px solid var(--divider);
+  display: flex;
+  gap: 10px;
+}
+
+.tree-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 11px 16px;
+  border-bottom: 1px solid var(--divider);
+  cursor: pointer;
+}
+
+.tree-row:last-child { border-bottom: none; }
+.tree-row:active { background: var(--surface-2); }
+.tree-row.is-current { background: var(--accent-soft); font-weight: 500; }
+
+.tree-sym {
+  width: 18px;
+  text-align: center;
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.tree-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 14px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.again-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--divider);
+}
+
+.again-row input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+  accent-color: var(--btn-again-bg);
+}
+
+.again-row-title {
+  flex: 1;
+  font-size: 14px;
+  line-height: 1.4;
+}
+
+/* 全屏页（卡片查看 / 编辑） */
+.full-page {
+  position: absolute;
+  inset: 0;
+  background: var(--bg);
+  z-index: 42;
+  display: flex;
+  flex-direction: column;
+}
+
+.editor-deck-strip {
+  padding: 9px 16px;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--divider);
+  font-size: 13px;
+  color: var(--text-muted);
+  display: flex;
+  justify-content: space-between;
+  flex-shrink: 0;
+}
+
+.bottom-actions {
+  display: flex;
+  border-top: 1px solid var(--divider);
+  background: var(--appbar);
+  padding: 8px 12px;
+  gap: 8px;
+}
+
+.btn-flat {
+  flex: 1;
+  height: 38px;
+  border: 1px solid var(--divider);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.btn-flat.warn-on { border-color: var(--warn); color: var(--warn); }
+.btn-flat.hold-on { border-color: var(--hold); color: var(--hold); }
+.btn-flat.danger {
+  border-color: var(--btn-again-bg);
+  background: var(--btn-again-bg);
+  color: #fff;
+}
+
+.md-toolbar {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  padding: 8px 12px;
+  background: var(--appbar);
+  border-bottom: 1px solid var(--divider);
+  flex-shrink: 0;
+}
+
+.md-tool-btn {
+  padding: 4px 10px;
+  border: 1px solid var(--divider);
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.edit-pad { padding: 12px 16px 24px; }
+
+.field-label {
+  display: block;
+  margin: 12px 0 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.text-input, .md-textarea {
+  width: 100%;
+  padding: 11px 12px;
+  border: 1px solid var(--divider);
+  border-radius: 8px;
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 15px;
+  font-family: inherit;
+  outline: none;
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.text-input:focus, .md-textarea:focus {
+  border-color: var(--accent);
+  background: var(--surface);
+}
+
+.md-textarea {
+  min-height: 140px;
+  line-height: 1.6;
+  resize: vertical;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 14px;
+}
+
+.empty-box {
+  padding: 56px 24px;
+  text-align: center;
+}
+
+.empty-box h3 { margin: 0 0 8px; font-size: 18px; font-weight: 500; }
+.empty-box p { margin: 0 0 24px; font-size: 14px; color: var(--text-muted); }
+
+.toast {
+  position: absolute;
+  left: 50%;
+  bottom: 72px;
+  transform: translateX(-50%);
+  max-width: 88%;
+  padding: 8px 16px;
+  border-radius: 20px;
+  background: rgba(33, 33, 33, 0.92);
+  color: #fff;
+  font-size: 13px;
+  z-index: 60;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ===== 三区底部导航与待办/体系视图样式 ===== */
+.scroll-area.has-bottom-nav {
+  padding-bottom: 64px;
+}
+
+.bottom-nav {
+  flex: none;
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  height: 54px;
+  background: var(--appbar);
+  border-top: 1px solid var(--divider);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.bottom-tab {
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  font-size: 13.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.bottom-tab.is-active {
+  color: var(--accent);
+  font-weight: 600;
+  box-shadow: inset 0 2px 0 var(--accent);
+}
+
+.bottom-tab-badge {
+  font-size: 11px;
+  line-height: 1.2;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+
+.bottom-tab-badge.is-muted {
+  background: var(--surface-2);
+  color: var(--text-muted);
+}
+
+.zone-hero {
+  margin: 12px 12px 8px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--divider);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.zone-hero-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.zone-hero-sub {
+  margin-top: 3px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.zone-hero-btn {
+  border: 0;
+  border-radius: 8px;
+  padding: 8px 14px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.zone-hero-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.zone-tree-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.zone-folder-row,
+.zone-card-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding-right: 12px;
+  border-bottom: 1px solid var(--divider);
+}
+
+.zone-folder-row {
+  background: var(--surface);
+  font-weight: 500;
+}
+
+.zone-card-row {
+  cursor: pointer;
+}
+
+.zone-card-row:active {
+  background: var(--surface-2);
+}
+
+.zone-folder-title,
+.zone-card-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 14px;
+}
+
+.zone-folder-count {
+  font-size: 12.5px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.zone-play-btn {
+  border: 1px solid var(--divider);
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-radius: 6px;
+  width: 28px;
+  height: 28px;
+  font-size: 11px;
+  cursor: pointer;
+  flex: none;
+}
+
+.zone-kind-tag {
+  flex: none;
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--surface-2);
+  color: var(--text-muted);
+}
+
+.zone-kind-tag.kind-topic { color: var(--accent); background: var(--accent-soft); }
+.zone-kind-tag.kind-cloze { color: var(--anki-rev); }
+.zone-kind-tag.kind-material { color: var(--warn); }
+
+.zone-due-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex: none;
+}
+
+.todo-study-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.todo-study-title {
+  margin: 0;
+  font-size: 17px;
+  line-height: 1.35;
+}
+
+.todo-action-bar {
+  flex: none;
+  display: grid;
+  grid-template-columns: 1fr 1fr 1.4fr;
+  gap: 8px;
+  padding: 10px 12px calc(10px + env(safe-area-inset-bottom, 0px));
+  background: var(--appbar);
+  border-top: 1px solid var(--divider);
+}
+
+.todo-act-btn {
+  border: 1px solid var(--divider);
+  border-radius: 10px;
+  padding: 10px 8px;
+  background: var(--surface-2);
+  color: var(--text);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  cursor: pointer;
+}
+
+.todo-act-btn.is-primary {
+  background: var(--accent);
+  color: #fff;
+  border-color: transparent;
+}
+
+.todo-act-label {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.todo-act-sub {
+  font-size: 11px;
+  opacity: 0.8;
+}
+
+.empty-hint {
+  padding: 32px 16px;
+  text-align: center;
+  color: var(--text-muted);
+  font-size: 13.5px;
+}
+
+
+/* ===== 待办树与底部功能键 ===== */
+.scroll-area.has-toolbar {
+  padding-bottom: 66px;
+}
+
+.todo-toolbar {
+  flex: none;
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  padding: 8px 12px calc(8px + env(safe-area-inset-bottom, 0px));
+  background: var(--appbar);
+  border-top: 1px solid var(--divider);
+}
+
+.todo-toolbar button {
+  border: 1px solid var(--divider);
+  border-radius: 10px;
+  padding: 10px 8px;
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.todo-toolbar button:active {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.zone-tree-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding-right: 12px;
+  border-bottom: 1px solid var(--divider);
+  cursor: pointer;
+}
+
+.zone-tree-row.is-folder {
+  background: var(--surface);
+  font-weight: 500;
+}
+
+.zone-tree-row.is-selected {
+  background: var(--accent-soft);
+}
+
+.zone-tree-row:active {
+  background: var(--surface-2);
+}
+
+.tree-caret {
+  flex: none;
+  width: 22px;
+  height: 30px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.tree-caret.is-empty {
+  visibility: hidden;
+}
+
+.sheet-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  background: rgba(0, 0, 0, 0.45);
+}
+
+.todo-move-sheet,
+.zone-switch-sheet {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 41;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 70vh;
+  padding: 12px 12px calc(12px + env(safe-area-inset-bottom, 0px));
+  background: var(--appbar);
+  border-top-left-radius: 14px;
+  border-top-right-radius: 14px;
+}
+
+.sheet-title {
+  padding: 2px 4px 6px;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.sheet-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  overflow: auto;
+}
+
+.sheet-list button,
+.sheet-item {
+  text-align: left;
+  border: 1px solid var(--divider);
+  border-radius: 10px;
+  padding: 11px 12px;
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 14px;
+  cursor: pointer;
+}
+
+.sheet-item.is-active {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.sheet-cancel {
+  padding: 10px;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 14px;
+  cursor: pointer;
+}
+
+.tree-more {
+  width: 100%;
+  padding: 14px 12px;
+  border: 0;
+  border-bottom: 1px solid var(--divider);
+  background: var(--surface-2);
+  color: var(--text-muted);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+/* ===== 与桌面一致的待办树 / 体系树 ===== */
+.mobile-tree {
+  --tree-branch: #c9ccd1;
+  padding: 4px 0;
+  /* 层级深到缩进超过屏宽时允许左右拖动查看整行 */
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
+.mobile-tree .tree-row {
+  width: max-content;
+  min-width: 100%;
+  box-sizing: border-box;
+}
+
+.mobile-tree .tree-name {
+  overflow: visible;
+  text-overflow: clip;
+}
+
+body[data-theme="dark"] .mobile-tree {
+  --tree-branch: #616161;
+}
+
+.tree-header {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 38px;
+  padding: 0 8px 0 12px;
+  border-bottom: 1px solid var(--divider);
+  background: var(--surface-2);
+}
+
+.tree-header-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tree-header-btn {
+  width: 30px;
+  height: 30px;
+  flex: none;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.tree-header-btn:active {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.tree-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 28px;
+  border-radius: 4px;
+  color: var(--text-muted);
+  user-select: none;
+  cursor: pointer;
+}
+
+.tree-row:hover {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.tree-row.is-active {
+  background: rgba(138, 92, 245, 0.18);
+  color: var(--text);
+}
+
+.tree-row.is-active::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 6px;
+  bottom: 6px;
+  width: 2px;
+  border-radius: 1px;
+  background: #8a5cf5;
+}
+
+.tree-toggle {
+  position: relative;
+  width: 20px;
+  height: 20px;
+  flex: none;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 12px;
+  cursor: pointer;
+}
+
+.tree-toggle:not(:disabled)::before {
+  position: absolute;
+  content: "";
+  width: 11px;
+  height: 11px;
+  left: 4px;
+  top: 4px;
+  border: 1px solid currentColor;
+  border-radius: 2px;
+  opacity: 0.7;
+}
+
+.tree-toggle:disabled {
+  color: transparent;
+  cursor: default;
+}
+
+.tree-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0 8px 0 2px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.tree-type {
+  display: inline-grid;
+  place-items: center;
+  flex: 0 0 16px;
+  height: 16px;
+  border-radius: 3px;
+  font-size: 10px;
+  font-weight: 750;
+  line-height: 1;
+}
+
+.tree-type-topic { background: #f2d680; color: #654706; }
+.tree-type-material { background: #a9dbc2; color: #184e36; }
+.tree-type-cloze { background: #345caa; color: #fff; }
+.tree-type-folder { color: #dfc685; }
+
+.tree-name {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 14px;
+}
+
+.tree-row[data-kind="folder"] .tree-label { font-weight: 600; }
+.tree-row[data-kind="topic"] .tree-label { font-weight: 500; }
+
+.folder-counts {
+  display: inline-flex;
+  gap: 4px;
+  flex: none;
+  margin-left: auto;
+  padding-left: 8px;
+  font-size: 11px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.tree-rail,
+.tree-elbow {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  border-left: 1px solid var(--tree-branch);
+  pointer-events: none;
+  opacity: 0.8;
+}
+
+.tree-elbow { width: 10px; }
+
+.tree-elbow::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 14px;
+  border-top: 1px solid var(--tree-branch);
+}
+
+.tree-elbow.is-last {
+  bottom: auto;
+  height: 15px;
+}
+
+.abbar-right {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+  margin-left: auto;
+}
+
+.ab-btn-zone svg { display: block; }
+
+.drawer-library {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 2px 4px 2px 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 16px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.drawer-library-caret {
+  display: inline-flex;
+  color: var(--text-muted);
+}
+
+.drawer-library-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.drawer-foot {
+  margin-top: auto;
+  padding: 12px 16px 16px;
+  border-top: 1px solid var(--divider);
+  background: var(--appbar);
+}
+
+.drawer-header {
+  padding: 16px 16px 12px;
+  background: var(--appbar);
+  border-bottom: 1px solid var(--divider);
+}
+
+.todo-toolbar button.is-empty {
+  border-style: dashed;
+  opacity: 0.45;
+  cursor: default;
+}
+
+.scroll-area.has-toolbar.has-bottom-nav {
+  padding-bottom: 120px;
+}
+
+/* ===== 图谱 ===== */
+.graph-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  touch-action: none;
+  background: var(--bg);
+}
+
+.graph-stage canvas {
+  display: block;
+  touch-action: none;
+}
+
+.graph-hint {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+.graph-legend {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 14px;
+  border-top: 1px solid var(--divider);
+  background: var(--appbar);
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.g-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 4px;
+  border-radius: 50%;
+}
+
+.g-nested { background: #9aa0a6; }
+.g-related { background: #3f7fdc; }
+.g-memory { background: #8a5cf5; }
+
+.graph-counts {
+  margin-left: auto;
+}
+
+/* ===== 设置页 ===== */.settings-group {
+  margin: 12px;
+  border: 1px solid var(--divider);
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--surface);
+}
+
+.settings-group-title {
+  padding: 9px 14px;
+  background: var(--surface-2);
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.settings-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 48px;
+  padding: 0 14px;
+  border-top: 1px solid var(--divider);
+  font-size: 14px;
+}
+
+.settings-row:first-of-type {
+  border-top: none;
+}
+
+/* ===== 新建卡片浮层 ===== */
+.create-field {
+  padding: 6px 14px 10px;
+}
+
+.create-field .text-input {
+  width: 100%;
+}
+
+.create-modes {
+  display: flex;
+  gap: 6px;
+  padding: 0 14px 8px;
+}
+
+.create-mode {
+  flex: 1;
+  padding: 8px 0;
+  border: 1px solid var(--divider);
+  border-radius: 8px;
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.create-mode.is-active {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
