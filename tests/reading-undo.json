@@ -1,0 +1,92 @@
+{
+  "read": {
+    "graded": [
+      {
+        "id": "4d2b2b9c-3d31-462e-9a4e-e60d866bd1e9",
+        "kind": "reading",
+        "nodeId": "17975718160070826727674999",
+        "reviewedAt": 1797571816008,
+        "rating": null,
+        "action": "read",
+        "algorithmVersion": null,
+        "beforeState": "{\"node_id\":\"17975718160070826727674999\",\"due_at\":1797571816008,\"interval_ms\":0,\"reps\":0,\"last_read_at\":null,\"enabled\":1,\"revision\":0,\"reading_position\":0,\"postponed_at\":0,\"buried_until\":0,\"folder_id\":\"17975718160050632011493232\",\"eligible\":1}",
+        "afterState": "{\"node_id\":\"17975718160070826727674999\",\"due_at\":1797624000000,\"interval_ms\":86400000,\"reps\":1,\"last_read_at\":1797571816008,\"enabled\":1,\"revision\":1,\"reading_position\":0,\"postponed_at\":0,\"buried_until\":0,\"folder_id\":\"17975718160050632011493232\",\"eligible\":1,\"todo\":{\"version\":1,\"origin\":{\"read\":1,\"later\":1,\"sort\":1,\"paused\":false},\"baseline\":null,\"result\":{\"action\":\"read\",\"count\":1,\"at\":1797571816008,\"due\":1797624000000,\"priority\":5,\"days\":[1,1,1,1,1,1,1,1,1,1,1],\"progress\":0,\"anchor\":1797571816008}},\"source\":\"tree\"}",
+        "details": "{}",
+        "undoneAt": null
+      }
+    ],
+    "undone": [
+      {
+        "id": "4d2b2b9c-3d31-462e-9a4e-e60d866bd1e9",
+        "kind": "reading",
+        "nodeId": "17975718160070826727674999",
+        "reviewedAt": 1797571816008,
+        "rating": null,
+        "action": "read",
+        "algorithmVersion": null,
+        "beforeState": "{\"node_id\":\"17975718160070826727674999\",\"due_at\":1797571816008,\"interval_ms\":0,\"reps\":0,\"last_read_at\":null,\"enabled\":1,\"revision\":0,\"reading_position\":0,\"postponed_at\":0,\"buried_until\":0,\"folder_id\":\"17975718160050632011493232\",\"eligible\":1}",
+        "afterState": "{\"node_id\":\"17975718160070826727674999\",\"due_at\":1797624000000,\"interval_ms\":86400000,\"reps\":1,\"last_read_at\":1797571816008,\"enabled\":1,\"revision\":1,\"reading_position\":0,\"postponed_at\":0,\"buried_until\":0,\"folder_id\":\"17975718160050632011493232\",\"eligible\":1,\"todo\":{\"version\":1,\"origin\":{\"read\":1,\"later\":1,\"sort\":1,\"paused\":false},\"baseline\":null,\"result\":{\"action\":\"read\",\"count\":1,\"at\":1797571816008,\"due\":1797624000000,\"priority\":5,\"days\":[1,1,1,1,1,1,1,1,1,1,1],\"progress\":0,\"anchor\":1797571816008}},\"source\":\"tree\"}",
+        "details": "{}",
+        "undoneAt": 1797571816015
+      },
+      {
+        "id": "schedule:eb75397a-803b-4557-9975-a10441458df1",
+        "kind": "schedule",
+        "nodeId": "17975718160070826727674999",
+        "reviewedAt": 1797571816015,
+        "beforeState": "{\"reading\":{\"enabled\":1,\"due_at\":1797624000000,\"interval_ms\":86400000,\"reps\":1,\"last_read_at\":1797571816008},\"review\":null,\"leech\":false,\"hold\":false,\"buried\":false}",
+        "afterState": "{\"reading\":{\"enabled\":1,\"due_at\":1797571816008,\"interval_ms\":0,\"reps\":0,\"last_read_at\":null},\"review\":null,\"leech\":false,\"hold\":false,\"buried\":false}",
+        "details": "{\"action\":\"undo\",\"target\":{\"id\":\"4d2b2b9c-3d31-462e-9a4e-e60d866bd1e9\",\"kind\":\"reading\",\"at\":1797571816015},\"category\":\"operation\",\"operation\":\"schedule\"}",
+        "rating": null,
+        "action": "undo",
+        "algorithmVersion": null,
+        "undoneAt": null
+      }
+    ]
+  },
+  "later": {
+    "graded": [
+      {
+        "id": "9ba26046-54f5-4c36-be94-ebd715c498a4",
+        "kind": "reading",
+        "nodeId": "17975718160161056103066186",
+        "reviewedAt": 1797571816016,
+        "rating": null,
+        "action": "later",
+        "algorithmVersion": null,
+        "beforeState": "{\"node_id\":\"17975718160161056103066186\",\"due_at\":1797571816016,\"interval_ms\":0,\"reps\":0,\"last_read_at\":null,\"enabled\":1,\"revision\":0,\"reading_position\":0,\"postponed_at\":0,\"buried_until\":0,\"folder_id\":\"17975718160050632011493232\",\"eligible\":1}",
+        "afterState": "{\"node_id\":\"17975718160161056103066186\",\"due_at\":1797624000000,\"interval_ms\":86400000,\"reps\":1,\"last_read_at\":1797571816016,\"enabled\":1,\"revision\":1,\"reading_position\":0,\"postponed_at\":0,\"buried_until\":0,\"folder_id\":\"17975718160050632011493232\",\"eligible\":1,\"todo\":{\"version\":1,\"origin\":{\"read\":1,\"later\":1,\"sort\":1,\"paused\":false},\"baseline\":null,\"result\":{\"action\":\"later\",\"count\":1,\"at\":1797571816016,\"due\":1797624000000,\"priority\":5,\"days\":[1,1,1,1,1,1,1,1,1,1,1],\"progress\":0,\"anchor\":1797571816016}},\"source\":\"tree\"}",
+        "details": "{}",
+        "undoneAt": null
+      }
+    ],
+    "undone": [
+      {
+        "id": "9ba26046-54f5-4c36-be94-ebd715c498a4",
+        "kind": "reading",
+        "nodeId": "17975718160161056103066186",
+        "reviewedAt": 1797571816016,
+        "rating": null,
+        "action": "later",
+        "algorithmVersion": null,
+        "beforeState": "{\"node_id\":\"17975718160161056103066186\",\"due_at\":1797571816016,\"interval_ms\":0,\"reps\":0,\"last_read_at\":null,\"enabled\":1,\"revision\":0,\"reading_position\":0,\"postponed_at\":0,\"buried_until\":0,\"folder_id\":\"17975718160050632011493232\",\"eligible\":1}",
+        "afterState": "{\"node_id\":\"17975718160161056103066186\",\"due_at\":1797624000000,\"interval_ms\":86400000,\"reps\":1,\"last_read_at\":1797571816016,\"enabled\":1,\"revision\":1,\"reading_position\":0,\"postponed_at\":0,\"buried_until\":0,\"folder_id\":\"17975718160050632011493232\",\"eligible\":1,\"todo\":{\"version\":1,\"origin\":{\"read\":1,\"later\":1,\"sort\":1,\"paused\":false},\"baseline\":null,\"result\":{\"action\":\"later\",\"count\":1,\"at\":1797571816016,\"due\":1797624000000,\"priority\":5,\"days\":[1,1,1,1,1,1,1,1,1,1,1],\"progress\":0,\"anchor\":1797571816016}},\"source\":\"tree\"}",
+        "details": "{}",
+        "undoneAt": 1797571816017
+      },
+      {
+        "id": "schedule:6a54ed11-9cd1-44bf-976b-45e1f41ea536",
+        "kind": "schedule",
+        "nodeId": "17975718160161056103066186",
+        "reviewedAt": 1797571816017,
+        "beforeState": "{\"reading\":{\"enabled\":1,\"due_at\":1797624000000,\"interval_ms\":86400000,\"reps\":1,\"last_read_at\":1797571816016},\"review\":null,\"leech\":false,\"hold\":false,\"buried\":false}",
+        "afterState": "{\"reading\":{\"enabled\":1,\"due_at\":1797571816016,\"interval_ms\":0,\"reps\":0,\"last_read_at\":null},\"review\":null,\"leech\":false,\"hold\":false,\"buried\":false}",
+        "details": "{\"action\":\"undo\",\"target\":{\"id\":\"9ba26046-54f5-4c36-be94-ebd715c498a4\",\"kind\":\"reading\",\"at\":1797571816017},\"category\":\"operation\",\"operation\":\"schedule\"}",
+        "rating": null,
+        "action": "undo",
+        "algorithmVersion": null,
+        "undoneAt": null
+      }
+    ]
+  }
+}
