@@ -46,7 +46,7 @@ class MainActivity : Activity() {
         window.navigationBarColor = Color.parseColor("#ffffff")
 
         // Sync requires the exact compatible Kasaneri desktop version.
-        val desktopVersion = "0.9.1"
+        val desktopVersion = "0.9.2"
         val entry = startUrl()
         webView = WebView(this).apply {
             setBackgroundColor(Color.parseColor("#ffffff"))
