@@ -2,12 +2,15 @@ package com.incremental.reading
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.ActivityManager
 import android.content.Context
+import android.content.res.Configuration
 import android.content.pm.ApplicationInfo
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
+import android.view.View
 import android.view.WindowInsets
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.widget.FrameLayout
@@ -16,7 +19,6 @@ import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import org.json.JSONArray
 import org.json.JSONObject
 
 /**
@@ -25,13 +27,27 @@ import org.json.JSONObject
  */
 class MainActivity : Activity() {
     private val page = LibraryPage()
+    internal var rustLibrary: RustLibraryBridge? = null
+        private set
+    private var libraryTransfer: LibraryTransfer? = null
+    private var externalTransfer: ExternalTransfer? = null
+    private var folderPicker: FolderPicker? = null
     private var invitation: InvitationDialog? = null
     private var recovery: RecoveryDialog? = null
     private lateinit var images: CardImages
-    private lateinit var db: Db
+    internal lateinit var libraries: LibraryRegistry
+    private lateinit var rustStorage: RustStorageHost
+    @Volatile private lateinit var db: Db
+    private lateinit var pairs: PairControl
+    private lateinit var syncScheduler: SyncScheduler
+    @Volatile private var syncOpsRef: NativeSyncOps? = null
+    private val syncReceipts by lazy { getSharedPreferences("sync-receipts", MODE_PRIVATE) }
     private lateinit var webView: WebView
     private var contentRoot: FrameLayout? = null
-
+    private var statusBarScrim: View? = null
+    private var navBarScrim: View? = null
+    private val appearance by lazy { getSharedPreferences("kn_appearance", Context.MODE_PRIVATE) }
+    private var isDarkBars: Boolean = false
     /** 调试包（debug build）才允许改启动地址、才开 WebView 远程调试。 */
     private val debuggable: Boolean
         get() = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
@@ -39,17 +55,62 @@ class MainActivity : Activity() {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        db = Db(this)
+        if (!::libraries.isInitialized) libraries = LibraryRegistry(this)
+        val entry = startUrl()
+        // Rust 库解析/初始化放后台线程，与主线程创建 WebView 并行，缩短冷启动首帧等待。
+        val startup = MountedStartup.startAsync(libraries, page, filesDir, packageName, entry) { dark -> runOnUiThread { applySystemBars(dark) } }
         if (debuggable) WebView.setWebContentsDebuggingEnabled(true)
 
-        window.statusBarColor = Color.parseColor("#f8f9fa")
-        window.navigationBarColor = Color.parseColor("#ffffff")
+        @Suppress("DEPRECATION")
+        window.statusBarColor = Color.TRANSPARENT
+        @Suppress("DEPRECATION")
+        window.navigationBarColor = Color.TRANSPARENT
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            @Suppress("DEPRECATION")
+            window.isStatusBarContrastEnforced = false
+            window.isNavigationBarContrastEnforced = false
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            @Suppress("DEPRECATION")
+            window.setDecorFitsSystemWindows(false)
+        }
 
-        // Sync requires the exact compatible Kasaneri desktop version.
-        val desktopVersion = "0.9.2"
-        val entry = startUrl()
-        webView = WebView(this).apply {
-            setBackgroundColor(Color.parseColor("#ffffff"))
+        @Suppress("DEPRECATION")
+        val installedVersion = packageManager.getPackageInfo(packageName, 0).versionName.orEmpty()
+        val startDark = appearance.getBoolean("dark", true)
+        val pkgStamp = runCatching {
+            val pi = packageManager.getPackageInfo(packageName, 0)
+            "${pi.lastUpdateTime}:${installedVersion}"
+        }.getOrDefault(installedVersion)
+        val needCacheReset = appearance.getString("assetStamp", null) != pkgStamp
+        webView = WebView(this)
+        val started = try {
+            startup.get()
+        } catch (error: Exception) {
+            val cause = (error as? java.util.concurrent.ExecutionException)?.cause ?: error
+            android.widget.Toast.makeText(this, cause.message ?: "挂载资料库失败。", android.widget.Toast.LENGTH_LONG).show()
+            finish()
+            return
+        }
+        val active = started.active
+        rustLibrary = started.bridge
+        if (rustLibrary == null) {
+            db = libraries.openDb(active)
+            rustStorage = RustStorageHost(this)
+        }
+        rustLibrary?.prewarm()
+        if (rustLibrary == null) startLegacySync(installedVersion)
+        webView.apply {
+            if (needCacheReset) {
+                clearCache(true)
+                appearance.edit().putString("assetStamp", pkgStamp).apply()
+            }
+            setBackgroundColor(Color.parseColor(if (startDark) "#1c1c1c" else "#ffffff"))
+            addJavascriptInterface(object {
+                @JavascriptInterface
+                fun isLight(): Boolean =
+                    (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_NO
+            }, "KasaneriAppearance")
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.allowFileAccess = true
@@ -57,65 +118,288 @@ class MainActivity : Activity() {
             settings.allowFileAccessFromFileURLs = true
             @Suppress("DEPRECATION")
             settings.allowUniversalAccessFromFileURLs = true
+            rustLibrary?.let { session ->
+                images = session.attach(this@MainActivity, this)
+                return@apply
+            }
+            val bundledImages = if (entry == CardImages.PAGE) CardImages(this@MainActivity, this).also {
+                images = it
+                addJavascriptInterface(it, "CardImages")
+            } else null
+            val privateAssets = PrivateAssets(noBackupFilesDir, { file ->
+                val owner = android.system.Os.stat(getDatabasePath(db.databaseName).path)
+                val item = android.system.Os.lstat(file.path)
+                listOf(owner.st_dev, owner.st_ino, item.st_dev, item.st_ino, item.st_size, item.st_mtime,
+                    file.lastModified()).joinToString(":")
+            }) {
+                check(page.alone() && libraryTransfer?.idle() == true && externalTransfer?.idle() != false)
+                val drafts = checkNotNull(bundledImages).protectedDrafts()
+                RecoveryStore(noBackupFilesDir).checkDrafts()
+                libraries.otherAssetIds(db) + drafts
+            }
+            val warnFolder: () -> Unit = {
+                runOnUiThread {
+                    evaluateJavascript("window.showToast?.('已保存到本机，目录写入失败。请在资料库菜单重试。')", null)
+                }
+            }
+            val publishLibrary: () -> Unit = {
+                try {
+                    libraries.publish(db)
+                } catch (_: Exception) {
+                    warnFolder()
+                }
+            }
+            val cleanupLibraryOriginals: (Db) -> Unit = { current ->
+                Thread {
+                    var after = ""
+                    while (page.alone()) {
+                        after = try {
+                            page.access {
+                                if (db === current) current.retryOriginals(privateAssets, after) else null
+                            }
+                        } catch (_: IllegalStateException) {
+                            null
+                        } ?: break
+                    }
+                }.start()
+            }
             if (entry == CardImages.PAGE) {
-                images = CardImages(this@MainActivity, this)
-                addJavascriptInterface(images, "CardImages")
-                val restore = RecoveryDialog(this@MainActivity, this, db, page, images, desktopVersion)
-                val inbox = InvitationDialog(this@MainActivity, this, db, page, desktopVersion)
+                folderPicker = FolderPicker(this@MainActivity, this, page, libraries).also {
+                    addJavascriptInterface(it, "KasaneriFolders")
+                }
+                libraryTransfer = LibraryTransfer(
+                    this@MainActivity, this, page, libraries, checkNotNull(bundledImages),
+                    checkNotNull(folderPicker), privateAssets, publishLibrary, cleanupLibraryOriginals
+                ) { db }.also {
+                    addJavascriptInterface(it, "KasaneriTransfer")
+                }
+                externalTransfer = ExternalTransfer(
+                    this@MainActivity, this, page, libraries, checkNotNull(bundledImages), publishLibrary,
+                ) { db }.also {
+                    addJavascriptInterface(it, "KasaneriExternalTransfer")
+                }
+                val restore = RecoveryDialog(this@MainActivity, this, db, page, checkNotNull(bundledImages), installedVersion,
+                    libraries, { libraryTransfer?.idle() == true }) { db }
+                val inbox = InvitationDialog(this@MainActivity, this, db, page, installedVersion) { db }
                 invitation = inbox
                 addJavascriptInterface(inbox, "KasaneriInvitations")
                 recovery = restore
                 addJavascriptInterface(restore, "KasaneriRecovery")
                 webViewClient = object : WebViewClient() {
                     override fun shouldInterceptRequest(view: WebView, request: android.webkit.WebResourceRequest) =
-                        images.response(request.url, request.requestHeaders.entries
-                            .firstOrNull { it.key.equals("Range", true) }?.value)
+                        BundledAssetLoader.intercept(assets, request.url)
+                            ?: images.response(request.url, request.requestHeaders.entries
+                                .firstOrNull { it.key.equals("Range", true) }?.value)
                             ?: super.shouldInterceptRequest(view, request)
                 }
             } else webViewClient = WebViewClient()
             webChromeClient = WebChromeClient()
-            val bundledImages = if (entry == CardImages.PAGE) images else null
-            val bridge = NativeBridge(page, db, desktopVersion, PrivateAssets(noBackupFilesDir), bundledImages) { dark ->
-                runOnUiThread { applySystemBars(dark) }
+            val bridge = NativeBridge(
+                page,
+                { db },
+                { db = libraries.openDb(libraries.activeEntry()) },
+                libraries,
+                { nextEntry ->
+                    val prevId = libraries.activeEntry().id
+                    val old = db
+                    db = libraries.openDb(nextEntry)
+                    runCatching { rustStorage.closeLibrary(prevId) }
+                    runCatching {
+                        val nextCfg = db.loadSyncConfig()
+                        if (nextCfg.optBoolean("enabled", false)) {
+                            nextCfg.put("enabled", false).put("connected", false)
+                            db.saveSyncConfig(nextCfg)
+                        }
+                    }
+                    GlobalSyncIdentity.pauseSession()
+                    syncScheduler.onLibrarySwitched()
+                    runCatching { pairs.switchLibrary() }
+                    runCatching { old.close() }
+                },
+                installedVersion,
+                privateAssets,
+                bundledImages,
+                pairs,
+                noBackupFilesDir,
+                { folderPicker },
+                warnFolder,
+                syncReceipts,
+                { step ->
+                    syncScheduler.onProgress(step)
+                    webView.post { webView.evaluateJavascript("window.knSyncStep?.($step)", null) }
+                },
+                { callId, payload ->
+                    runOnUiThread {
+                        if (::webView.isInitialized) {
+                            webView.evaluateJavascript(
+                                "window.__knNativeResolve?.(${JSONObject.quote(callId)},${JSONObject.quote(payload)})",
+                                null,
+                            )
+                        }
+                    }
+                },
+                syncScheduler,
+                rustStorage,
+                { stage, detail, percent ->
+                    runOnUiThread {
+                        if (::webView.isInitialized) {
+                            val ev = JSONObject().put("stage", stage).put("detail", detail).put("percent", percent)
+                            webView.evaluateJavascript("window.__knForceProgress?.($ev)", null)
+                        }
+                    }
+                },
+            ) { dark ->
+                runOnUiThread {
+                    if (entry == CardImages.PAGE && isDarkBars != dark) appearance.edit().putBoolean("dark", dark).apply()
+                    applySystemBars(dark)
+                }
             }
+            syncOpsRef = bridge.syncOps
             addJavascriptInterface(bridge, "KasaneriNative")
+            addJavascriptInterface(CoreJsBridge(), "KasaneriCore")
         }
-        // WebView 的渲染表面铺满整个 view，给它设 padding 不生效，必须由容器让出系统栏
+        // WebView 放在安全区内，顶部状态栏与底部导航栏由独立色条与主题同步填色（初始即按 startDark 着色，零首帧闪白）
+        val initBg = Color.parseColor(if (startDark) "#282828" else "#f3f4f6")
+        val initNav = Color.parseColor(if (startDark) "#1c1c1c" else "#ffffff")
+        val topScrim = View(this).apply { setBackgroundColor(initBg) }
+        val bottomScrim = View(this).apply { setBackgroundColor(initNav) }
+        statusBarScrim = topScrim
+        navBarScrim = bottomScrim
         val root = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#f8f9fa"))
+            setBackgroundColor(initBg)
             addView(webView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            addView(topScrim, FrameLayout.LayoutParams(MATCH_PARENT, 0, android.view.Gravity.TOP))
+            addView(bottomScrim, FrameLayout.LayoutParams(MATCH_PARENT, 0, android.view.Gravity.BOTTOM))
         }
         contentRoot = root
         applyWindowInsets(root)
+        applySystemBars(startDark)
         setContentView(root)
         webView.loadUrl(entry)
     }
 
+    private fun startLegacySync(installedVersion: String) {
+        GlobalSyncIdentity.init(noBackupFilesDir)
+        syncScheduler = SyncScheduler(
+            canAutoSync = { syncOpsRef?.canAutoSync() == true },
+            runRound = {
+                syncOpsRef?.runAutoSync()
+                    ?: SyncScheduler.AutoSyncOutcome(false, false, false, false, "未初始化")
+            },
+            onRemoteChanged = { reloaded ->
+                runOnUiThread {
+                    if (::webView.isInitialized) {
+                        val ev = JSONObject().put("changed", true).put("reloaded", reloaded).put("at", System.currentTimeMillis())
+                        webView.evaluateJavascript("window.__knSyncUpdated?.($ev)", null)
+                    }
+                }
+            },
+        )
+        pairs = PairControl(noBackupFilesDir, installedVersion, { shared, peer, at ->
+            syncReceipts.edit().putString(shared, JSONObject().put("peer", peer).put("at", at).toString()).apply()
+            syncReceipts.logEvent(shared, peer, at, null, false, "已确认对端同步")
+        }, { shared, sender, at ->
+            syncScheduler.notifyFromPeer()
+            runOnUiThread {
+                if (::webView.isInitialized) {
+                    val event = JSONObject()
+                        .put("sharedId", shared ?: JSONObject.NULL)
+                        .put("deviceId", sender)
+                        .put("at", at)
+                    webView.evaluateJavascript("window.__knSyncNudge?.($event)", null)
+                }
+            }
+        }) { db }
+        // 非首屏同步初始化延后至首帧渲染完成后再执行，避免冷启动期间与 WebView/SQLite 抢 CPU 和数据库锁。
+        Thread({
+            runCatching { Thread.sleep(1500) }
+            runCatching { ShareInvites(noBackupFilesDir).clearPendingIncoming() }
+            runCatching {
+                val bootCfg = db.loadSyncConfig()
+                if (bootCfg.optBoolean("enabled", false)) {
+                    bootCfg.put("enabled", false).put("connected", false)
+                    db.saveSyncConfig(bootCfg)
+                }
+                pairs.configure(bootCfg)
+            }
+        }, "kasaneri-boot-sync").apply { isDaemon = true }.start()
+    }
+
     /**
      * targetSdk 35 起 Android 15+ 强制 edge-to-edge，页面会画到状态栏、挖孔与导航条底下。
-     * 在容器上让出系统栏 + 挖孔区的内边距，WebView 随之被排进安全区。
+     * WebView 通过 margin 让出系统栏安全区，上下色条填充对应 insets 区域以跟随深浅主题。
      */
     private fun applyWindowInsets(root: FrameLayout) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
-        root.setOnApplyWindowInsetsListener { view, insets ->
+        root.setOnApplyWindowInsetsListener { _, insets ->
             val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
-            Log.i("KasaneriInsets", "top=${bars.top} bottom=${bars.bottom} left=${bars.left} right=${bars.right}")
-            view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            val ime = insets.getInsets(WindowInsets.Type.ime())
+            val bottomInset = maxOf(bars.bottom, ime.bottom)
+            Log.i("KasaneriInsets", "top=${bars.top} bottom=${bars.bottom} ime=${ime.bottom} left=${bars.left} right=${bars.right}")
+            (webView.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
+                if (lp.leftMargin != bars.left || lp.topMargin != bars.top ||
+                    lp.rightMargin != bars.right || lp.bottomMargin != bottomInset) {
+                    lp.setMargins(bars.left, bars.top, bars.right, bottomInset)
+                    webView.layoutParams = lp
+                }
+            }
+            (statusBarScrim?.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
+                if (lp.height != bars.top) {
+                    lp.height = bars.top
+                    statusBarScrim?.layoutParams = lp
+                }
+            }
+            (navBarScrim?.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
+                if (lp.height != bars.bottom) {
+                    lp.height = bars.bottom
+                    navBarScrim?.layoutParams = lp
+                }
+            }
+            applySystemBars(isDarkBars)
             insets
         }
     }
 
-    /** 状态栏 / 导航栏跟随界面主题，浅色时用深色图标，避免白底白字。 */
+    /** 状态栏 / 导航栏 / 平板顶栏 Caption 跟随界面主题，深色时无白条且图标清晰。 */
     private fun applySystemBars(dark: Boolean) {
-        val barColor = Color.parseColor(if (dark) "#080808" else "#f8f9fa")
-        window.statusBarColor = barColor
-        window.navigationBarColor = Color.parseColor(if (dark) "#080808" else "#ffffff")
-        // 让出 insets 后上下两条是容器的底色，跟顶栏取同色才不突兀
+        isDarkBars = dark
+        val barColor = Color.parseColor(if (dark) "#282828" else "#f3f4f6")
+        val navColor = Color.parseColor(if (dark) "#1c1c1c" else "#ffffff")
+        window.decorView.setBackgroundColor(barColor)
         contentRoot?.setBackgroundColor(barColor)
+        statusBarScrim?.setBackgroundColor(barColor)
+        navBarScrim?.setBackgroundColor(navColor)
+        if (::webView.isInitialized) webView.setBackgroundColor(navColor)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            setTaskDescription(
+                ActivityManager.TaskDescription.Builder()
+                    .setPrimaryColor(barColor)
+                    .setBackgroundColor(barColor)
+                    .setStatusBarColor(barColor)
+                    .setNavigationBarColor(navColor)
+                    .build()
+            )
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            @Suppress("DEPRECATION")
+            window.isStatusBarContrastEnforced = false
+            window.isNavigationBarContrastEnforced = false
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+            var mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
                 WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
-            window.insetsController?.setSystemBarsAppearance(if (dark) 0 else mask, mask)
+            var appearance = if (dark) 0 else mask
+            if (Build.VERSION.SDK_INT >= 35) {
+                val capTrans = WindowInsetsController.APPEARANCE_TRANSPARENT_CAPTION_BAR_BACKGROUND
+                val capLight = WindowInsetsController.APPEARANCE_LIGHT_CAPTION_BARS
+                mask = mask or capTrans or capLight
+                appearance = appearance or capTrans or (if (dark) 0 else capLight)
+            }
+            window.insetsController?.setSystemBarsAppearance(appearance, mask)
+        }
+        window.decorView.post {
+            window.decorView.findViewById<View>(android.R.id.statusBarBackground)?.alpha = 0f
+            window.decorView.findViewById<View>(android.R.id.navigationBarBackground)?.alpha = 0f
         }
     }
 
@@ -125,7 +409,7 @@ class MainActivity : Activity() {
      * 也可先写进 SharedPreferences("debug").webUrl，作为默认调试地址。正式包一律走 assets。
      */
     private fun startUrl(): String {
-        val bundled = "file:///android_asset/mobile/index.html"
+        val bundled = CardImages.PAGE
         if (!debuggable) return bundled
         val fromIntent = intent?.getStringExtra("debugUrl")?.trim().orEmpty()
         val fromPrefs = getSharedPreferences("debug", Context.MODE_PRIVATE).getString("webUrl", "").orEmpty().trim()
@@ -137,12 +421,26 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: android.content.Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == LibraryTransfer.REQUEST) {
+            val uri = if (resultCode == RESULT_OK) data?.data else null
+            rustLibrary?.backupResult(uri) ?: libraryTransfer?.result(uri)
+        } else if (requestCode == MountedRestoreTransfer.REQUEST) rustLibrary?.restoreResult(if (resultCode == RESULT_OK) data?.data else null)
+        if (requestCode == ExternalTransfer.REQUEST) {
+            externalTransfer?.result(if (resultCode == RESULT_OK) data?.data else null)
+        }
+        if (requestCode == FolderPicker.REQUEST) {
+            folderPicker?.finish(if (resultCode == RESULT_OK) data?.data else null)
+        }
         if (requestCode == CardImages.PICK && ::images.isInitialized) {
             images.selected(if (resultCode == RESULT_OK) data?.data else null)
+        }
+        if (requestCode == CardImages.CAMERA && ::images.isInitialized) {
+            images.cameraResult(resultCode == RESULT_OK)
         }
     }
 
     @Deprecated("Deprecated in Java")
+    @Suppress("DEPRECATION")
     override fun onBackPressed() {
         webView.evaluateJavascript("window.__kasaneriHandleBack ? window.__kasaneriHandleBack() : false") { result ->
             if (result != "true") {
@@ -151,127 +449,51 @@ class MainActivity : Activity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        if (::syncScheduler.isInitialized) syncScheduler.setForeground(true)
+    }
+
     override fun onStop() {
+        if (::syncScheduler.isInitialized) syncScheduler.setForeground(false)
         invitation?.close()
         super.onStop()
     }
 
+    // 仅隐藏本窗口的底部导航栏，保留状态栏、键盘避让和系统边缘手势。
+    @Suppress("DEPRECATION")
+    private fun hideNavigationBar() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.insetsController?.apply {
+                systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                hide(WindowInsets.Type.navigationBars())
+            }
+        } else {
+            window.decorView.systemUiVisibility = window.decorView.systemUiVisibility or
+                View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) hideNavigationBar()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (hasWindowFocus()) hideNavigationBar()
+        if (::webView.isInitialized) webView.evaluateJavascript("window.dispatchEvent(new Event('kn-theme-change'))", null)
+    }
+
     override fun onDestroy() {
+        if (::syncScheduler.isInitialized) syncScheduler.close()
+        rustLibrary?.close()
+        if (::rustStorage.isInitialized) rustStorage.closeAll()
+        libraryTransfer?.discard()
+        if (::pairs.isInitialized) pairs.close()
         invitation?.close()
         page.close()
         recovery?.close()
         super.onDestroy()
-    }
-
-    private class NativeBridge(
-        private val page: LibraryPage,
-        private val db: Db, private val desktopVersion: String,
-        private val assets: PrivateAssets, private val images: CardImages?,
-        private val applyTheme: (Boolean) -> Unit
-    ) {
-        @JavascriptInterface
-        fun loadSnapshot(): String = page.access { db.loadSnapshot() }
-
-        @JavascriptInterface
-        fun setTheme(theme: String) {
-            applyTheme(theme == "dark")
-        }
-
-        @JavascriptInterface
-        fun saveSnapshot(json: String) = page.access {
-            images?.preserveReferences(json)
-            db.saveSnapshot(json)
-        }
-
-        @JavascriptInterface
-        fun queueOp(json: String) = page.access {
-            db.queueOp(json)
-        }
-
-        @JavascriptInterface
-        fun commitReview(snapshot: String, events: String): Boolean =
-            page.access { db.commitStudy(snapshot, JSONArray(events), "fsrs") }
-
-        @JavascriptInterface
-        fun undoReview(snapshot: String, ids: String): Boolean =
-            page.access { db.undoStudy(snapshot, JSONArray(ids), "fsrs") }
-
-        @JavascriptInterface
-        fun commitReading(snapshot: String, event: String): Boolean =
-            page.access { db.commitStudy(snapshot, JSONArray().put(JSONObject(event)), "reading") }
-
-        @JavascriptInterface
-        fun undoReading(snapshot: String, id: String): Boolean =
-            page.access { db.undoStudy(snapshot, JSONArray().put(id), "reading") }
-
-
-        @JavascriptInterface
-        fun syncStatus(): String = page.access {
-            JSONObject().put("sync", publicSyncView(db.loadSyncConfig())).toString()
-        }
-
-        @JavascriptInterface
-        fun syncSaveConfig(json: String): String = page.access {
-            val body = JSONObject(json)
-            val cfg = db.loadSyncConfig()
-            if (body.has("enabled")) {
-                val en = body.optBoolean("enabled", false)
-                cfg.put("enabled", en)
-                if (!en) cfg.put("connected", false)
-            }
-            if (body.has("port")) {
-                val p = body.optInt("port", 38641).coerceIn(1024, 65535)
-                cfg.put("port", p)
-            }
-            if (body.has("deviceName")) {
-                val name = body.optString("deviceName", "").trim()
-                cfg.put("deviceName", if (name.isEmpty()) "安卓手机" else name)
-            }
-            if (body.has("passphrase")) {
-                cfg.put("passphrase", body.optString("passphrase", ""))
-            }
-            if (body.has("peers") && !body.isNull("peers")) {
-                cfg.put("peers", body.getJSONArray("peers"))
-            }
-            db.saveSyncConfig(cfg)
-            JSONObject().put("sync", publicSyncView(cfg)).toString()
-        }
-
-        @JavascriptInterface
-        fun syncRun(full: Boolean): String = page.access {
-            val cfg = db.loadSyncConfig()
-            if (!cfg.optBoolean("enabled", false)) {
-                return@access JSONObject().put("error", "请先开启「启用同步」。").toString()
-            }
-            val peersArr = cfg.optJSONArray("peers") ?: JSONArray()
-            if (peersArr.length() == 0) {
-                return@access JSONObject().put("error", "请先至少添加一个对端设备。").toString()
-            }
-            val error = db.runMobileSync(cfg, desktopVersion, full, assets,
-                images?.let { it::savedOriginal }, { id -> images?.indexDownloaded(id) })
-            if (error != null) return@access JSONObject().put("error", error).toString()
-            JSONObject().put("sync", publicSyncView(cfg)).toString()
-        }
-
-        private fun publicSyncView(cfg: JSONObject): JSONObject {
-            return JSONObject().apply {
-                put("deviceId", cfg.optString("deviceId"))
-                runCatching { cfg.pairingId() }.getOrNull()?.let { put("pairingId", it) }
-                put("deviceName", cfg.optString("deviceName", "安卓手机"))
-                put("sharedRestore", db.getKv("desktop_restore") == null && db.getKv("local_recovery_hold") == null &&
-                    runCatching { assets.invites.approved(cfg.pairingId(), cfg.singleDesktop(), null) }.isSuccess)
-                put("restoreBlocked", cfg.optString("restoreBlockedAddress").isNotBlank())
-                put("enabled", cfg.optBoolean("enabled", false))
-                put("port", cfg.optInt("port", 38641))
-                put("hasPassphrase", cfg.optString("passphrase", "").isNotEmpty())
-                put("peers", cfg.optJSONArray("peers") ?: JSONArray())
-                put("connected", cfg.optBoolean("connected", false))
-                put("lastOk", cfg.optLong("lastOk", 0L))
-                put("pulled", cfg.optInt("pulled", 0))
-                put("pushed", cfg.optInt("pushed", 0))
-                put("conflicts", cfg.optInt("conflicts", 0))
-                put("failures", cfg.optInt("failures", 0))
-            }
-        }
     }
 }

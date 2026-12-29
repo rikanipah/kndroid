@@ -6,6 +6,8 @@ import org.json.JSONObject
 
 /** 普通复习只沿当前排程向前应用。旧历史、撤销及带副作用的评价留待完整重放。 */
 internal object ReviewReplay {
+    fun supports(version: Any?) = version == "ts-fsrs/6.0.0:FSRS-6"
+
     fun millis(raw: Any?): Long = when (raw) {
         is Long -> raw
         is Int -> raw.toLong()
@@ -61,7 +63,9 @@ internal object ReviewReplay {
             }
             logs.put(JSONObject().put("eventId", op.getString("id")).put("nodeId", node)
                 .put("reviewedAt", at).put("rating", op.getInt("rating"))
+                .put("shortTermRepeat", ReviewMetrics.shortRepeat(op.optString("details")))
                 .put("beforeStage", card.getInt("stage")).put("beforeDayLearning", state?.optInt("dayLearning") ?: 0))
+            card.put("algorithmVersion", op.getString("algorithmVersion"))
             card.put("state", after).put("stage", after.getInt("state")).put("dueAt", millis(after.get("dueAt")))
                 .put("lapses", after.getInt("lapses")).put("revision", revision + 1)
                 .put("buriedUntil", 0L).put("tags", kept)

@@ -1,5 +1,6 @@
-/** 从离线卡态重新计算手动先修锁、直接父卡搁置和同一会话的父子短期。 */
-import { nextDayStartMs, scheduledIntervalDays } from '../src/core/study-day';
+/** 从离线卡态委托共享 Rust 核心计算手动先修锁、拓扑排序，并维护直接父卡搁置与同会话父子短期。 */
+import { callRustDomain } from '../src/core/rust-core';
+import { hostTimeZone, nextDayStartMs } from '../src/core/study-day';
 import type { OfflineDbState, StoredCard } from './offline-engine-entry';
 import { reviewProfiles } from './offline-review';
 
@@ -28,25 +29,60 @@ export function dependencies(db: OfflineDbState, now: number) {
   const cards = new Map(db.cards.filter(c => c.kind === 'cloze').map(c => [c.id, c]));
   const parents = new Map<string, Set<string>>();
   const children = new Map<string, Set<string>>();
-  const blocked = new Set<string>();
-  function active(card: StoredCard) {
-    return card.enabled && card.reviewEligible !== false && !card.tags.includes('hold') && !(card.buriedUntil > now);
-  }
-  function mastered(card: StoredCard) {
-    const last = card.state?.lastReviewAt;
-    if (!active(card) || card.stage !== 2 || last == null || !Number.isFinite(new Date(last).getTime())) return false;
-    const days = scheduledIntervalDays(card.state, card.dueAt, settings.dayStartHour);
-    return Number.isFinite(days) && days >= resolve(card.deckId).prerequisiteReviewDays;
-  }
+  const cleanEdges: Array<{ prerequisiteId: string; dependentId: string }> = [];
+  const prereqEndpoints = new Set<string>();
+
   for (const { prerequisiteId: child, dependentId: parent } of db.prerequisites) {
     if (child === parent || !cards.has(child) || !cards.has(parent)) continue;
     if (!parents.has(child)) parents.set(child, new Set());
     if (!children.has(parent)) children.set(parent, new Set());
     parents.get(child)!.add(parent);
     children.get(parent)!.add(child);
-    if (!mastered(cards.get(child)!)) blocked.add(parent);
+    cleanEdges.push({ prerequisiteId: child, dependentId: parent });
+    prereqEndpoints.add(child);
   }
-  for (const id of blocked) for (const parent of parents.get(id) ?? []) blocked.add(parent);
+
+  function active(card: StoredCard) {
+    return card.enabled && card.reviewEligible !== false && !card.tags.includes('hold') && !(card.buriedUntil > now);
+  }
+
+  let masteredSet = new Set<string>();
+  let blocked = new Set<string>();
+  if (cleanEdges.length > 0) {
+    const masteryCards = Array.from(prereqEndpoints, id => {
+      const c = cards.get(id)!;
+      const st = c.state || {};
+      return {
+        id: c.id,
+        kind: c.kind,
+        reviewEnabled: Boolean(c.enabled && c.reviewEligible !== false),
+        hasState: Boolean(c.state && typeof c.state === 'object'),
+        hold: c.tags.includes('hold'),
+        buriedUntil: Math.trunc(Number(c.buriedUntil || 0)),
+        stage: Math.trunc(Number(c.stage || 0)),
+        dueAt: Math.trunc(Number(c.dueAt || 0)),
+        lastReviewAt: st.lastReviewAt ?? null,
+        finalIntervalDays: typeof st.finalIntervalDays === 'number' ? st.finalIntervalDays : null,
+        scheduledDays: typeof st.scheduledDays === 'number' ? st.scheduledDays : null,
+        stateDueAt: st.dueAt ?? null,
+        reviewDaysThreshold: resolve(c.deckId).prerequisiteReviewDays,
+      };
+    });
+    const out = callRustDomain<{ masteredIds: string[]; blockedIds: string[] }>('computePrereqGraph', {
+      nowMs: Math.trunc(now),
+      dayStartHour: Math.max(0, Math.min(23, Math.trunc(settings.dayStartHour))),
+      tz: hostTimeZone(),
+      edges: cleanEdges,
+      cards: masteryCards,
+      presentIds: [],
+    });
+    masteredSet = new Set(out.masteredIds);
+    blocked = new Set(out.blockedIds);
+  }
+
+  function mastered(card: StoredCard) {
+    return masteredSet.has(card.id);
+  }
 
   function details(id: string) {
     return {
@@ -57,49 +93,17 @@ export function dependencies(db: OfflineDbState, now: number) {
       }),
     };
   }
+
   function ordered(queue: StoredCard[]) {
-    if (queue.length < 2 || !parents.size) return queue;
-    // 稳定拓扑序。每次只弹出当前可选卡中原下标最小的一张。
-    const indices = new Map(queue.map((c, i) => [c.id, i]));
-    const remaining = new Uint32Array(queue.length);
-    const ready: number[] = [];
-    function push(index: number) {
-      let i = ready.length;
-      while (i > 0) {
-        const parent = (i - 1) >>> 1;
-        if (ready[parent] <= index) break;
-        ready[i] = ready[parent];
-        i = parent;
-      }
-      ready[i] = index;
-    }
-    for (const [id, index] of indices) {
-      for (const child of children.get(id) ?? []) if (indices.has(child)) remaining[index]++;
-      if (!remaining[index]) push(index);
-    }
-    const result: StoredCard[] = [];
-    while (ready.length) {
-      const card = queue[ready[0]];
-      const last = ready.pop()!;
-      if (ready.length) {
-        let i = 0;
-        while (2 * i + 1 < ready.length) {
-          let child = 2 * i + 1;
-          if (child + 1 < ready.length && ready[child + 1] < ready[child]) child++;
-          if (last <= ready[child]) break;
-          ready[i] = ready[child];
-          i = child;
-        }
-        ready[i] = last;
-      }
-      result.push(card);
-      for (const parent of parents.get(card.id) ?? []) {
-        const index = indices.get(parent);
-        if (index !== undefined && --remaining[index] === 0) push(index);
-      }
-    }
-    return result;
+    if (queue.length < 2 || !cleanEdges.length) return queue;
+    const byId = new Map(queue.map(c => [c.id, c]));
+    const sortedIds = callRustDomain<string[]>('prioritizePrerequisites', {
+      ids: queue.map(c => c.id),
+      edges: cleanEdges,
+    });
+    return sortedIds.map(id => byId.get(id)!).filter(Boolean);
   }
+
   function buryParents(card: StoredCard, except?: string) {
     if (!mastered(card)) return;
     const until = nextDayStartMs(now, settings.dayStartHour);
@@ -108,10 +112,12 @@ export function dependencies(db: OfflineDbState, now: number) {
       if (id === except || blocked.has(id) || !active(p) || p.dueAt >= until) continue;
       if (!(p.stage === 0 ? settings.buryNew : p.stage === 2 ? settings.buryReview : settings.buryLearning)) continue;
       p.buriedUntil = until;
-      if (!p.tags.includes('buried')) p.tags.push('buried');
+      p.readingBuriedUntil = until;
+      if (!p.tags.includes('buried')) p.tags = [...p.tags, 'buried'];
       p.revision++;
     }
   }
+
   function target(cycle: WholeShortTerm) {
     const direct = children.get(cycle.parent);
     let partial: StoredCard | undefined;

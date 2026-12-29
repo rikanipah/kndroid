@@ -312,8 +312,9 @@ fun main(args: Array<String>) {
         val snapshot = JSONObject(db.loadSnapshot())
         if (hidden) {
             val deleted = binding.getJSONObject("trash")
-            val subtree = args[9].endsWith("子树")
-            check(deleted.length() == if (subtree) 2 else 1)
+            val subtree = args[9].contains("子树")
+            val nested = args[9].contains("单独目录")
+            check(deleted.length() == if (nested) 3 else if (subtree) 2 else 1)
             val id = deleted.keys().asSequence().map { it as String }.single { deleted.getJSONObject(it).get("kind") != "folder" }
             val row = deleted.getJSONObject(id)
             val saved = row.getJSONObject("card")
@@ -330,9 +331,32 @@ fun main(args: Array<String>) {
             if (args[9].contains("提取")) check(saved.get("systemFolderId") == SystemTree.standard)
             val live = snapshot.getJSONArray("cards")
             val returned = renamed && args[9].endsWith("重连还原")
-            check(live.length() == if (returned) 2 else 1)
+            check(live.length() == if (returned && !nested) 2 else 1)
             if (returned) {
-                check(!stored.has("trash") && live.getJSONObject(1).toString() == saved.toString())
+                val separate = args[9].contains("子树单独")
+                if (separate) {
+                    val folder = deleted.keys().asSequence().map { it as String }.single { it != id && (!nested || it != saved.getString("folderId")) }
+                    val remaining = stored.getJSONObject("trash")
+                    check(remaining.length() == (if (nested) 2 else 1) && remaining.getJSONObject(folder).toString() == deleted.getJSONObject(folder).toString())
+                    if (nested) {
+                        val folders = snapshot.getJSONArray("folders")
+                        val child = (0 until folders.length()).map { folders.getJSONObject(it) }.single { it.get("id") == saved.get("folderId") }
+                        check(child.get("title") == "恢复内层" && child.get("parentId") == "folder:unfiled")
+                        check(remaining.getJSONObject(id).toString() == row.toString())
+                        check(!snapshot.toString().contains(extra))
+                    } else {
+                        val expected = JSONObject(saved.toString()).put("folderId", "folder:unfiled").put("parentId", JSONObject.NULL)
+                        check(live.getJSONObject(1).toString() == expected.toString())
+                    }
+                    check(!snapshot.toString().contains("已删目录"))
+                    check(JSONObject(db.getKv("content_heads")!!).has(id) == !nested)
+                } else check(!stored.has("trash") && live.getJSONObject(1).toString() == saved.toString())
+                if (subtree && !separate) {
+                    val folderId = deleted.keys().asSequence().map { it as String }.single { it != id }
+                    val folders = snapshot.getJSONArray("folders")
+                    val folder = (0 until folders.length()).map { folders.getJSONObject(it) }.single { it.get("id") == folderId }
+                    check(folder.get("title") == "已删目录" && live.getJSONObject(1).get("folderId") == folderId)
+                }
             } else {
                 check(stored.getJSONObject("trash").toString() == deleted.toString())
                 check(!snapshot.toString().contains(extra) && !snapshot.toString().contains("已删目录"))
@@ -692,6 +716,17 @@ fun main(args: Array<String>) {
             checkSystemRollback(db, assets, folderChange = true)
         }
         var confirmed: List<List<String?>>? = null
+        if (args[9].contains("子树单独拒绝")) {
+            val before = db.loadSnapshot()
+            val heads = db.getKv("content_heads")
+            val known = db.knownOpIds()
+            val pending = db.pendingOps().map { it.first }
+            val result = db.runMobileSync(db.loadSyncConfig(), "test", true, assets, null, {})
+            check(result?.contains("回收站记录与原卡或删除状态不一致") == true) { result.toString() }
+            check(db.loadSnapshot() == before && db.getKv("desktop_restore") == binding.toString())
+            check(db.getKv("content_heads") == heads && db.knownOpIds() == known && db.pendingOps().map { it.first } == pending)
+            return
+        }
         repeat(2) {
             val result = db.runMobileSync(db.loadSyncConfig(), "test", true, assets, null, {})
             check(result == null) { result!! }
@@ -703,6 +738,49 @@ fun main(args: Array<String>) {
             val current = businessRows(db)
             if (confirmed == null) confirmed = current
             else check(confirmed == current) { "重复重连改变了业务记录。" }
+        }
+        if (settingsOnly) {
+            val edited = JSONObject(db.loadSnapshot())
+            edited.getJSONObject("settings").put("readingPendingDays", 12)
+                .put("laterFolders",JSONObject().put("folder:unfiled",JSONObject().put("threshold",3).put("action","tag")))
+            val groups = edited.getJSONObject("deckSettings")
+            val key = groups.keys().next() as String
+            groups.getJSONObject(key).put("newPerDay", 37)
+            edited.put("deckEdited", JSONObject().put(key,true))
+            db.commitProfiles(edited.toString())
+            check(JSONObject(checkNotNull(db.getKv("desktop_restore"))).has("profileDraft"))
+            val staged = checkNotNull(db.getKv("desktop_restore"))
+            val stagedData = db.loadSnapshot()
+            val prior = JSONObject(staged).getJSONObject("studyProfiles").getJSONObject("readingPendingDays")
+            val conflict = JSONObject().put("key","readingPendingDays").put("value", 13)
+                .put("valueHash", StudyProfiles.digest("readingPendingDays",13))
+                .put("deviceId","pc").put("updatedAt",prior.getLong("updatedAt")+1)
+                .put("ancestors",JSONArray().put(prior.get("version")))
+            val failure = runCatching {
+                ProfileEdits.plan(edited, JSONObject(staged), JSONArray().put(conflict), false)
+            }.exceptionOrNull()
+            check(failure?.message?.contains("两端均修改") == true)
+            check(db.loadSnapshot() == stagedData && db.getKv("desktop_restore") == staged)
+            repeat(3) { attempt ->
+                // 对端已保存而本机事务尚未提交，重试应只确认既有版本。
+                if (attempt == 1) {
+                    db.setKv("desktop_restore",staged)
+                    db.saveSnapshot(stagedData)
+                }
+                val result = db.runMobileSync(db.loadSyncConfig(), "test", true, assets, null, {})
+                check(result == null) { result!! }
+                val actual = JSONObject(db.loadSnapshot())
+                check(!actual.has("deckEdited") && actual.getJSONObject("settings").getInt("readingPendingDays") == 12)
+                check(actual.getJSONObject("deckSettings").getJSONObject(key).getInt("newPerDay") == 37)
+                check(!JSONObject(checkNotNull(db.getKv("desktop_restore"))).has("profileDraft"))
+            }
+            val restored = JSONObject(db.loadSnapshot())
+            restored.getJSONObject("deckSettings").remove(key)
+            restored.put("deckEdited",JSONObject().put(key,true))
+            db.commitProfiles(restored.toString())
+            val issue = db.runMobileSync(db.loadSyncConfig(), "test", true, assets, null, {})
+            check(issue == null) { issue!! }
+            check(!JSONObject(db.loadSnapshot()).getJSONObject("deckSettings").has(key))
         }
         val syncedEvents = db.knownOpIds()
         val stale = JSONObject(binding.toString()).put("generation", "a".repeat(64))

@@ -9,6 +9,10 @@ fun main() {
         "parents" to parents, "value" to body?.let { value + ("content" to it) })
     val a = row("8bf0d50603a6884c0fdb88fa7a683647467ef883c8050acfb2bdb8b53696e512", listOf(), value["content"] as String)
     val root = ContentChecks.decode(a)
+    val sourced = ContentChecks.decode(a + mapOf("originDeviceName" to "书房 PC", "createdAt" to 1234L))
+    check(sourced.id == root.id && sourced.value == root.value)
+    check(sourced.originDeviceName == "书房 PC" && sourced.createdAt == 1234L)
+    check(ContentChecks.decode(a + ("originDeviceName" to "a/b")).originDeviceName == null)
     val b = ContentChecks.decode(row("12208d72ad2cac1459051c77dbb045516cb97b2c3463640e418f21e45a72d6ff", listOf(root.id), "更新"))
     val c = ContentChecks.decode(row("7ff0853dda9857265468cd131152c0993bdb4d03bca159bfd99bb2682622b113", listOf(root.id), "分叉"))
     val d = ContentChecks.decode(row("fff2b4a59c99b7a8781da7e261b36af12ff2f1275e92778e8b08df40e71d423c", listOf(b.id,c.id), "合并"))
@@ -58,7 +62,7 @@ fun main() {
     val linkedCards = mapOf("c" to linked, "other" to more)
     val reads = mutableListOf<String>()
     fun collect(rows: List<ContentChecks.Version>, cards: Map<String, Map<*, *>>) =
-        ContentChecks.plan(rows, cards, emptyMap<String, String>()) { reads.add(it) }
+        ContentChecks.plan(rows, cards, emptyMap<String, String>(), ensureAsset = { reads.add(it) })
     rejected { plan(listOf(first), linked, null) }
     rejected { collect(listOf(first, second), linkedCards + ("other" to value)) }
     rejected { collect(listOf(first), mapOf("c" to value)) }
@@ -67,14 +71,14 @@ fun main() {
         rejected { collect(listOf(first.copy(value = broken)), mapOf("c" to broken)) }
     }
     check(reads.isEmpty())
-    rejected { ContentChecks.plan(listOf(first, second), linkedCards, emptyMap<String, String>()) { error("附件缺失") } }
+    rejected { ContentChecks.plan(listOf(first, second), linkedCards, emptyMap<String, String>(), ensureAsset = { error("附件缺失") }) }
     check(collect(listOf(first, second), linkedCards).none { it.update || it.insert })
     check(reads == listOf(imageId, otherId))
     // 共同版本之后新增附件，重复拉取不重复改文，本机编辑或缺件时不推进。
     val addedMedia = b.copy(value = linked)
     fun receiveMedia(card: Map<*, *>, data: Map<*, *> = linked) =
         ContentChecks.plan(listOf(root, addedMedia.copy(value = data)), mapOf("c" to card),
-            mapOf("c" to root.id)) { reads.add(it) }.single()
+            mapOf("c" to root.id), ensureAsset = { reads.add(it) }).single()
     reads.clear()
     rejected { receiveMedia(value + ("content" to "本机编辑")) }
     rejected { receiveMedia(value + ("readingPointsProtected" to true)) }
@@ -82,9 +86,9 @@ fun main() {
     check(reads.isEmpty())
     check(receiveMedia(value).update && reads == listOf(imageId))
     rejected { ContentChecks.plan(listOf(root, addedMedia), mapOf("c" to value),
-        mapOf("c" to root.id)) { error("下载中断") } }
+        mapOf("c" to root.id), ensureAsset = { error("下载中断") }) }
     fun changeLinked(next: Map<*, *>) = ContentChecks.plan(listOf(first,b.copy(value = next)),
-        mapOf("c" to linked), mapOf("c" to first.id)) { reads.add(it) }.single()
+        mapOf("c" to linked), mapOf("c" to first.id), ensureAsset = { reads.add(it) }).single()
     check(changeLinked(more).update)
     rejected { changeLinked(value) }
     rejected { changeLinked(value + ("answer" to "![[asset:$otherId]]")) }
@@ -120,7 +124,7 @@ fun main() {
     val original = value + mapOf("kind" to "topic", "todoStart" to seed)
     val mediaCard = fresh.copy(value = original + ("content" to "![[asset:$imageId]]"))
     reads.clear()
-    check(ContentChecks.plan(listOf(mediaCard, root, f), local, bases) { reads.add(it) }.single { it.insert }.head == mediaCard)
+    check(ContentChecks.plan(listOf(mediaCard, root, f), local, bases, ensureAsset = { reads.add(it) }).single { it.insert }.head == mediaCard)
     check(reads == listOf(imageId))
     val middle = fresh.copy(id = "mid", parents = listOf(fresh.id), value = original + ("title" to "第二版"))
     val latest = middle.copy(id = "last", parents = listOf(middle.id), value = original +
@@ -202,6 +206,17 @@ fun main() {
     val childB = child("childB", "childA")
     val family = listOf(childB, childA, withSeed, f)
     val home = local + ("c" to (value + ("folderId" to "f")))
+    val detached = home + ("c" to (home.getValue("c") + ("anchor" to mapOf("quote" to "旧选区", "prefix" to "", "suffix" to ""))))
+    check(ContentChecks.plan(listOf(withSeed, f), detached, bases, restored = true).none { it.update })
+    val deletedRoot = ContentChecks.Version("deleted-root", "gone", emptyList(), null)
+    fun filtered(head: ContentChecks.Version, known: Set<String>) = ContentChecks.plan(
+        family + head, home, bases, restored = true, localTrash = known)
+    check(filtered(deletedRoot, setOf("gone")).size == family.size)
+    rejected { filtered(deletedRoot, emptySet()) }
+    rejected { filtered(deletedRoot.copy(node = "c"), setOf("c")) }
+    rejected { filtered(deletedRoot.copy(parents = listOf("missing")), setOf("gone")) }
+    rejected { ContentChecks.plan(family + deletedRoot + child("dangling", "gone"), home, bases,
+        restored = true, localTrash = setOf("gone")) }
     val inserts = ContentChecks.plan(family, home, bases, restored = true).filter { it.insert }
     check(inserts.size == 2 && inserts.all { it.folderId == "f" })
     rejected { ContentChecks.plan(family, home, bases) }

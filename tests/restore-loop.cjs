@@ -37,7 +37,7 @@ test('桌面离线跨两次回溯，安卓分片验证和失败重试',async t=>
  const channel=api.createRestoreChannel(()=>dir,async()=>assert.fail(),e=>assert.fail(String(e)))
  const verify=api.createSyncRequestVerifier(':memory:')
  let second=0
- const server=api.createSyncHttpServer({
+ const server=api.createSyncHttpServer({appCategory:'test',
   onError:e=>assert.fail(String(e)),contentSync:true,requirePriorityScale:true,passphrase:()=>'fixture',verify,
   waitForDatabase:async()=>{},getVersion:()=>'test',deviceId:route.targetId,
   sharing:{allow:grant.allow},

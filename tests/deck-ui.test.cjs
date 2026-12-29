@@ -12,7 +12,8 @@ function openPage() {
   const window = { KasaneriOfflineApi: { decks: pending, todoTree: pending, systemTree: pending } };
   const ctx = vm.createContext({ window, document, requestAnimationFrame() {}, console });
   vm.runInContext(source, ctx);
-  return { root, ctx, state: vm.runInContext('state', ctx), settings: vm.runInContext('zoneNode.settings', ctx) };
+  const app = ctx.KasaneriMobileApp;
+  return { root, ctx: Object.assign(ctx, app), state: app.state, settings: app.zoneNode.settings };
 }
 
 test('旧牌组改上限后保留显式版本、权重和其他未展示的设置', () => {
@@ -90,4 +91,23 @@ test('编辑路径按区域回溯，遇到环停止，超过三十个汉字时�
   const html = ctx.editorLocation({zone:'todo',containerId:'b',kind:'topic'},true);
   assert.ok(html.includes(title));
   assert.ok(html.includes(title.slice(0,29)+'…'));
+});
+
+test('待办建卡选检测卡不显示牌组选择，同弹窗重绘不重复触发入场动画', () => {
+  const { ctx, root, state } = openPage();
+  state.todoData.folders = [{ id: 'f', title: '学科' }];
+  state.deckData.decks = [{ id: 'review-deck:default', title: '默认牌组' }, { id: 'd', title: '力学' }];
+  ctx.handleQuickCreateCard('todo', { id: 'f', folder: true });
+  assert.match(root.innerHTML, /class="sheet create-plan is-entering"/);
+  assert.doesNotMatch(root.innerHTML, /data-pick="deck"|<span>牌组<\/span>/);
+  state.createPlan.kind = 'cloze';
+  root.querySelector = sel => sel === '.create-plan[data-plan-sheet="createPlan"]' ? {} : null;
+  ctx.renderOverlays();
+  assert.doesNotMatch(root.innerHTML, /data-pick="deck"|<span>牌组<\/span>/);
+  assert.doesNotMatch(root.innerHTML, /class="sheet create-plan is-entering"/);
+  state.createPlan = null;
+  root.querySelector = () => null;
+  ctx.handleQuickCreateCard('review', { id: 'd', folder: true });
+  assert.match(root.innerHTML, /data-pick="deck"/);
+  assert.match(root.innerHTML, /<span>牌组<\/span>/);
 });

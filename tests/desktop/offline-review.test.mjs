@@ -31,12 +31,16 @@ const card = (id, extra = {}) => ({
 const data = value => JSON.parse(JSON.stringify(value));
 function fixture(options = {}) {
   let saved = JSON.stringify({ decks, cards: [card('A'),card('B')], ...options });
-  const state = { now: new Date(2026, 2, 8, 5, 59).getTime(), read: () => JSON.parse(saved), ops: [] };
+  const state = { now: Date.UTC(2026, 2, 8, 5, 59), read: () => JSON.parse(saved), ops: [] };
   class Clock extends Date { static now() { return state.now; } }
   state.open = () => {
     const bridge = { loadSnapshot: () => saved, saveSnapshot: next => {
       if (state.fail) throw Error('模拟原生写入失败');
       saved = next;
+    }, commitHold(next, json) {
+      return this.commitReview(next, '[' + json + ']');
+    }, undoHold(next, id) {
+      return this.undoReview(next, JSON.stringify([id]));
     }, commitReading(next, json) {
       return this.commitReview(next, '[' + json + ']');
     }, undoReading(next, id) {
@@ -71,7 +75,7 @@ function profiles(db) {
 test('安卓逐项对照桌面牌组全局、父组和子组覆盖，保存失败不污染生效值', async () => {
   const f = fixture({ settings: { desiredRetention: .85, newPerDay: 9 }, deckSettings: { p: { maximumInterval: 22, reviewPerDay: 3 } } });
   const api = f.open();
-  for (const overrides of [{ desiredRetention: .93, learningSteps:['2m','8m'], newPerDay: 0 }, { fsrsVersion:'FSRS-7', reviewPerDay:null }, null]) {
+  for (const overrides of [{ desiredRetention: .93, learningSteps:['2m','8m'], newPerDay: 0 }, { fsrsVersion:'FSRS-6', reviewPerDay:null }, null]) {
     const result = await api.saveDeckConfig({ id:'c', overrides });
     const reference = profiles(f.read()).configuration('c');
     for (const key of ['inherited','effective','overrides','inheritedFrom']) assert.deepEqual(data(result[key]),reference[key]);
@@ -83,7 +87,7 @@ test('安卓逐项对照桌面牌组全局、父组和子组覆盖，保存失�
 });
 
 test('新卡使用桌面真实排程，分钟步跨自定义日界线、复习到期与日志版本一致', async () => {
-  for (const version of ['FSRS-6','FSRS-7']) for (const rating of [1,2,3,4]) {
+  for (const version of ['FSRS-6']) for (const rating of [1,2,3,4]) {
     const f = fixture({ settings: { dayStartHour:6, learningStepFuzz:false, reviewFuzz:false, loadBalance:false },
       deckSettings:{ p:{fsrsVersion:version, learningSteps:['3m','8m']}, c:{maximumInterval:8} } });
     const api=f.open();
@@ -134,14 +138,15 @@ test('对照桌面真实配额 SQL，复习和跨日学习消耗、日内步骤�
   const sql=new DatabaseSync(':memory:');
   t.after(()=>sql.close());
   sql.exec(`
-    CREATE TABLE review_log(node_id TEXT,reviewed_at INTEGER,undone_at INTEGER,before_stage INTEGER,before_state TEXT);
+    CREATE TABLE review_log(node_id TEXT,reviewed_at INTEGER,undone_at INTEGER,before_stage INTEGER,before_state TEXT,details TEXT);
     CREATE TABLE review_cards(node_id TEXT,review_deck_id TEXT);
     CREATE TABLE nodes(id TEXT,folder_id TEXT);
     CREATE TABLE reading_log(node_id TEXT,reviewed_at INTEGER,undone_at INTEGER,action TEXT,after_state TEXT);
   `);
-  const now=new Date(2026,2,8,7).getTime(), start=new Date(2026,2,8,6).getTime();
+  const now=Date.UTC(2026,2,8,7), start=Date.UTC(2026,2,8,6);
   const logs=[
     {nodeId:'a',reviewedAt:start,beforeStage:0},
+    {nodeId:'a',reviewedAt:now,beforeStage:2,shortTermRepeat:true},
     {nodeId:'a',reviewedAt:now,beforeStage:1,beforeDayLearning:0},
     {nodeId:'a',reviewedAt:now,beforeStage:3,beforeDayLearning:1},
     {nodeId:'a',reviewedAt:now,beforeStage:2},
@@ -149,8 +154,8 @@ test('对照桌面真实配额 SQL，复习和跨日学习消耗、日内步骤�
     {nodeId:'a',reviewedAt:now,beforeStage:0,undoneAt:now},
   ];
   sql.exec("INSERT INTO review_cards VALUES('a','c')");
-  for (const l of logs) sql.prepare('INSERT INTO review_log VALUES (?,?,?,?,?)').run(
-    l.nodeId,l.reviewedAt,l.undoneAt??null,l.beforeStage,JSON.stringify({dayLearning:l.beforeDayLearning??0}));
+  for (const l of logs) sql.prepare('INSERT INTO review_log VALUES (?,?,?,?,?,?)').run(
+    l.nodeId,l.reviewedAt,l.undoneAt??null,l.beforeStage,JSON.stringify({dayLearning:l.beforeDayLearning??0}),JSON.stringify({shortTermRepeat:l.shortTermRepeat}));
   const readingLogs = [
     {nodeId:'a',reviewedAt:start,action:'read'}, {nodeId:'a',reviewedAt:now,action:'later'},
     {nodeId:'b',reviewedAt:now,action:'read',source:'tree'},
@@ -217,6 +222,8 @@ test('轻松日、高负载与关联偏移逐卡对照桌面 LoadBalancer，已�
   sql.exec(`
     CREATE TABLE review_cards(node_id TEXT,review_deck_id TEXT,due_at INTEGER,stage INTEGER,enabled INTEGER,eligible INTEGER);
     CREATE TABLE card_relations(parent_id TEXT,child_id TEXT);
+    CREATE TABLE nodes(id TEXT,parent_id TEXT,deleted_at INTEGER);
+    CREATE TABLE card_dependency_overrides(prerequisite_id TEXT,dependent_id TEXT,mode TEXT);
   `);
   const settings=normalizeSettings({dayStartHour:6, loadBalance:true, reviewFuzz:true, learningStepFuzz:false});
   const deckSettings={ c:{ easyDays:[1,.1,.4,1,.01,.3,1] } };
@@ -224,7 +231,7 @@ test('轻松日、高负载与关联偏移逐卡对照桌面 LoadBalancer，已�
   const profile=ps.resolve('c');
   const scheduler=await DeckSchedulerPool.createScheduler(profile);
   const insert=sql.prepare('INSERT INTO review_cards VALUES(?,?,?,?,?,?)');
-  const day=n=>new Date(2026,2,8+n,6).getTime();
+  const day=n=>Date.UTC(2026,2,8+n,6);
   const cards=[], relations=[];
   const balancer=new LoadBalancer({db:sql,query:q=>sql.prepare(q)},()=>settings,
     id=>profileKey(ps.resolve(id)), id=>ps.resolve(id).easyDays);
@@ -240,7 +247,9 @@ test('轻松日、高负载与关联偏移逐卡对照桌面 LoadBalancer，已�
       }
     }
   }
-  const f=fixture({cards:[card('A'),...cards],relations,settings,deckSettings});
+  cards.find(c=>c.id==='load-2-1').parentId='A';
+  sql.exec("INSERT INTO nodes VALUES('load-2-1','A',NULL); INSERT INTO card_dependency_overrides VALUES('A','load-3-1','require')");
+  const f=fixture({cards:[card('A'),...cards],relations,prerequisites:[{prerequisiteId:'A',dependentId:'load-3-1'}],settings,deckSettings});
   f.now=day(0)+3600000;
   const api=f.open();
   const s=(await api.startStudy('c')).snapshot;
@@ -261,7 +270,7 @@ test('轻松日、高负载与关联偏移逐卡对照桌面 LoadBalancer，已�
   await assert.rejects(broken.open().startStudy(null),/缺少原复习排程/);
   assert.equal(broken.ops.length,0);
 });
-const at = new Date(2026,2,8,5,59).getTime();
+const at = Date.UTC(2026,2,8,5,59);
 function mature(id,dueAt=at) {
   return card(id,{stage:2,dueAt,state:{cardId:id,state:2,scheduleStatus:'review',stability:8,stabilityFast:8,
     difficulty:5,reps:4,lapses:0,scheduledDays:8,finalIntervalDays:8,learningStep:0,
@@ -418,4 +427,79 @@ test('跨组先修关系和暂停变更不沿用上一轮计数', async () => {
   assert.deepEqual(await counts(), [0, 0]);
   await api.setCardPaused('A', { enabled: true });
   assert.deepEqual(await counts(), [1, 0]);
+});
+
+test('留存与事件同事务，已确认的事件不可通过旧快照撤回',async()=>{
+  const f=fixture();
+  const api=f.open();
+  const {snapshot:s}=await api.startStudy(null);
+  const payload={id:s.item.id,hold:true,sessionId:s.sessionId};
+  const original=f.read();
+  f.rejectCommit=true;
+  await assert.rejects(api.setHold(payload),/留存写入失败/);
+  assert.deepEqual(f.read(),original);
+  assert.equal(f.ops.length,0);
+  f.rejectCommit=false;
+  await api.setHold(payload);
+  assert.equal(f.ops.length,1);
+  const held=f.read();
+  f.ops=[];
+  await assert.rejects(api.undo(s.sessionId),/留存已发送/);
+  assert.deepEqual(f.read(),held);
+});
+
+test('四类来源发送桌面排程快照，重复留存不多记事件，重开后按相反方向退出',async()=>{
+  for(const [source,kind,enabled,readingEnabled] of [
+    ['review','cloze',true,false],['pausedTodo','cloze',false,true],
+    ['todo','topic',false,true],['completed','material',false,false],
+  ]){
+    const original=card('A',{kind,enabled,readingEnabled,readingDueAt:123,readingReps:0,
+      readingIntervalMs:86400000,dueAt:456,readingOrigin:{paused:source==='pausedTodo'}});
+    const f=fixture({cards:[original]});
+    await f.open().setHold({id:'A',hold:true});
+    await f.open().setHold({id:'A',hold:true});
+    const [op]=f.ops;
+    assert.equal(op.kind,'schedule');
+    assert.match(op.id,/^schedule:[0-9a-f-]{36}$/);
+    const before=JSON.parse(op.beforeState),after=JSON.parse(op.afterState);
+    assert.equal(before.hold,false);
+    assert.equal(after.hold,true);
+    assert.equal(before.reading.enabled,Number(readingEnabled));
+    assert.equal(after.reading.enabled,0);
+    assert.equal(JSON.parse(op.details).operation,source==='completed'?'hold-disabled':'schedule');
+    assert.deepEqual(after.reading,{...before.reading,enabled:0});
+    if(kind==='cloze')assert.deepEqual(after.review,{...before.review,enabled:0});
+    await f.open().setHold({id:'A',hold:false});
+    assert.equal(f.ops.length,2);
+    assert.equal(f.ops[1].beforeState,op.afterState);
+    assert.equal(f.ops[1].afterState,op.beforeState);
+  }
+});
+
+test('留存检测卡改为主题后按当前设置新建待办，发送前后来源并保留旧复习历史',async()=>{
+  const previous={read:2,later:5,sort:7,paused:false};
+  const state={cardId:'A',state:2,reps:3,stability:8,dayLearning:0};
+  const original=card('A',{kind:'topic',enabled:false,readingEnabled:false,tags:['hold'],
+    retentionSource:'convertedReview',readingOrigin:previous,state,stage:2,dueAt:456,
+    readingDueAt:123,readingReps:0,readingIntervalMs:86400000});
+  const f=fixture({cards:[original],settings:{readingInitialDays:3,readingLaterDays:4,readingPendingDays:6}});
+  await f.open().setHold({id:'A',hold:false});
+  const [op]=f.ops;
+  const c=f.read().cards[0];
+  assert.deepEqual(c.state,state);
+  assert.equal(c.readingEnabled,true);
+  assert.equal(c.enabled,false);
+  assert.equal(c.readingIntervalMs,0);
+  assert.equal(c.readingOrigin.read,3);
+  assert.equal(c.readingOrigin.pending,6);
+  assert.deepEqual(JSON.parse(op.details).todoShift,{
+    previous:{origin:previous,pending:null},next:{origin:c.readingOrigin,pending:null},
+  });
+  const after=JSON.parse(op.afterState);
+  assert.deepEqual(after.review,JSON.parse(op.beforeState).review);
+  assert.deepEqual(JSON.parse(after.review.state),state);
+  assert.equal(after.reading.due_at,c.readingDueAt);
+  await f.open().setHold({id:'A',hold:true});
+  assert.equal(f.read().cards[0].retentionSource,'todo');
+  assert.deepEqual(JSON.parse(f.ops[1].beforeState),after);
 });

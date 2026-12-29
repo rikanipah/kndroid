@@ -14,6 +14,8 @@ class Cursor(val rows:JSONArray):AutoCloseable {
     fun moveToNext():Boolean {pos++;return pos<rows.length()}
     fun isNull(i:Int)=rows.getJSONArray(pos).isNull(i)
     fun getString(i:Int)=rows.getJSONArray(pos).getString(i)
+    fun getLong(i:Int)=rows.getJSONArray(pos).getLong(i)
+    fun getInt(i:Int)=rows.getJSONArray(pos).getInt(i)
     override fun close(){}
 }
 class SQLiteDatabase(private val file:String? = null):AutoCloseable {
@@ -31,6 +33,16 @@ class SQLiteDatabase(private val file:String? = null):AutoCloseable {
         println(JSONObject().put("file",file).put("sql",s).put("args",JSONArray(args)))
         return JSONObject(readln())
     }
+    inner class Statement(private val text:String):AutoCloseable {
+        private lateinit var key:String
+        fun bindString(i:Int,value:String){check(i==1);key=value}
+        fun simpleQueryForString():String? = rawQuery(text,arrayOf(key)).use {
+            check(it.moveToFirst())
+            if(it.isNull(0)) null else it.getString(0)
+        }
+        override fun close(){}
+    }
+    fun compileStatement(s:String)=Statement(s)
     fun execSQL(s:String){sql(s)}
     fun beginTransaction(){success=false;execSQL("BEGIN IMMEDIATE")}
     fun setTransactionSuccessful(){success=true}

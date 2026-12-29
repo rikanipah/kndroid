@@ -9,8 +9,8 @@ const { createInterface } = require('node:readline');
 const assets = path.resolve(__dirname, '../../app/src/main/assets/mobile');
 const qa = 'com.incremental.reading.qa';
 const files = new Map([
-  ['index.html', 'text/html'], ['styles.css', 'text/css'], ['katex/katex.min.css', 'text/css'],
-  ['offline-engine.js', 'text/javascript'], ['app.js', 'text/javascript'],
+  ['index.html', 'text/html'], ['styles.css', 'text/css'], ['statistics.css', 'text/css'], ['katex/katex.min.css', 'text/css'],
+  ['startup.js', 'text/javascript'], ['offline-engine.js', 'text/javascript'], ['app.js', 'text/javascript'],
 ]);
 for (const name of fs.readdirSync(path.join(assets, 'katex/fonts'))) {
   if (/^KaTeX_[\w-]+\.woff2$/.test(name)) files.set('katex/fonts/' + name, 'font/woff2');
@@ -31,12 +31,65 @@ function previewClient(usb, revision) {
         stage: 0, dueAt: 0, buriedUntil: 0, state: {},
       })),
     };
-    const save = snapshot => { sessionStorage.setItem(key, snapshot); return true; };
+    // 每个预览标签页只操作自己的合成资料库。
+    const store = key + ':registry';
+    const registry = JSON.parse(sessionStorage.getItem(store)) || {
+      activeId: 'default', items: [{ id: 'default', name: '默认资料库', path: '应用存储/databases/library.sqlite' }],
+    };
+    const snapshotKey = id => id === 'default' ? key : key + ':' + id;
+    const save = snapshot => { sessionStorage.setItem(snapshotKey(registry.activeId), snapshot); return true; };
+    const list = extra => {
+      sessionStorage.setItem(store, JSON.stringify(registry));
+      const { activeId, items } = registry;
+      return JSON.stringify({ activeId, libraries: items.filter(row => !row.detached).map(row =>
+        ({ ...row, active: row.id === activeId })), removed: items.filter(row => row.detached), ...extra });
+    };
+    const manage = (action, id, value) => {
+      const row = registry.items.find(item => item.id === id);
+      if (!row && action !== 'create') throw Error('目标资料库不存在。');
+      if (action === 'identity') return JSON.stringify({ id });
+      if (['move', 'detach', 'delete'].includes(action) && registry.activeId === id) throw Error('请先切换到其他资料库。');
+      if (action === 'create' || action === 'move') {
+        const folder = action === 'create' ? id : value;
+        if (folder.split('/').some(part => !part.trim() || part === '.' || part === '..')) throw Error('资料库路径无效。');
+        const path = '应用存储/资料库/' + folder;
+        if (registry.items.some(item => path === item.path || path.startsWith(item.path + '/') || item.path.startsWith(path + '/')))
+          throw Error('资料库目录重复或相互嵌套。');
+        if (action === 'create') {
+          const createdId = crypto.randomUUID();
+          registry.items.push({ id: createdId, name: value, path });
+          return list({ createdId });
+        }
+        row.path = path;
+      } else if (action === 'rename') row.name = value;
+      else if (action === 'switch' && !row.detached) registry.activeId = id;
+      else if (action === 'attach' || action === 'detach') row.detached = action === 'detach';
+      else if (action === 'delete') {
+        registry.items.splice(registry.items.indexOf(row), 1);
+        sessionStorage.removeItem(snapshotKey(id));
+      } else throw Error('无效的资料库操作。');
+      return list({ name: row.name });
+    };
+    const previewSync = new Map();
+    const syncView = () => JSON.stringify({ sync: {
+      enabled: false, peers: [], port: 38641, deviceName: '本地预览', deviceId: '模拟设备',
+      pulled: 0, pushed: 0, conflicts: 0, failures: 0, ...previewSync.get(registry.activeId),
+    } });
     const disabled = () => { throw Error('电脑预览仅支持本地合成库'); };
     window.KasaneriNative = {
-      loadSnapshot: () => sessionStorage.getItem(key) || JSON.stringify(seed),
+      listLibraries: () => list(), manageLibrary: manage,
+      switchLibrary: id => manage('switch', id), renameLibrary: (id, name) => manage('rename', id, name),
+      deleteLibrary: id => manage('delete', id),
+      loadSnapshot: () => sessionStorage.getItem(snapshotKey(registry.activeId)) ||
+        JSON.stringify(registry.activeId === 'default' ? seed : { ...seed, cards: [] }),
       saveSnapshot: save, commitReading: save, undoReading: save, commitReview: save, undoReview: save,
-      syncStatus: () => '{}', syncRun: disabled, syncSaveConfig: disabled,
+      syncStatus: syncView, syncRun: disabled,
+      syncSaveConfig(json) {
+        const { passphrase, ...patch } = JSON.parse(json);
+        if (passphrase !== undefined) patch.hasPassphrase = !!passphrase;
+        previewSync.set(registry.activeId, { ...previewSync.get(registry.activeId), ...patch });
+        return syncView();
+      },
     };
   }
   const request = window.fetch.bind(window);
@@ -90,8 +143,8 @@ async function serve(usb = false) {
     if (!files.has(file)) return reject();
     try {
       let data = fs.readFileSync(path.join(assets, file));
-      if (file === 'index.html') data = data.toString().replace('</head>', '<link rel="icon" href="data:,"></head>').replace('<script src="./offline-engine.js">',
-        '<script src="./preview.js"></script><script src="./offline-engine.js">');
+      if (file === 'index.html') data = data.toString().replace('</head>', '<link rel="icon" href="data:,"></head>').replace('<script src="./startup.js">',
+        '<script src="./preview.js"></script><script src="./startup.js">');
       send(files.get(file), data);
     } catch { reject(); }
   });
@@ -110,7 +163,7 @@ function attach(serial, host) {
   const run = (...args) => execFileSync(adb, ['-s', serial, ...args], { encoding: 'utf8', timeout: 15000 }).trim();
   const installed = run('shell', 'pm', 'path', qa);
   if (!/^package:\/data\/app\/[\w=~/-]+\/com\.incremental\.reading\.qa-[\w=-]+\/base\.apk$/.test(installed))
-    throw Error('未找到独立 QA');
+    throw Error('未找到独立 QA178');
   const digest = run('shell', 'sha256sum', installed.slice(8)).split(/\s+/)[0];
   if (digest !== '968944479dfb1356e2fd152eca42f96d887f35775dd11d1910bb302a053dc214')
     throw Error('请核对测试包版本后再启用 USB 预览');
@@ -126,8 +179,8 @@ function attach(serial, host) {
     host.setDevicePort(port);
     const url = 'http://127.0.0.1:' + port + host.prefix + 'index.html';
     const result = run('shell', 'am', 'start', '-W', '-n', qa + '/com.incremental.reading.MainActivity', '-e', 'debugUrl', url);
-    if (!result.includes('Status: ok')) throw Error('无法打开 QA');
-    console.log('QA 预览端口', port);
+    if (!result.includes('Status: ok')) throw Error('无法打开 QA178');
+    console.log('QA178 预览端口', port);
     return detach;
   } catch (err) { detach(); throw err; }
 }

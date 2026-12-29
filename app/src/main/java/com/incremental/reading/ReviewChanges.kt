@@ -7,14 +7,14 @@ import org.json.JSONObject
 internal object ReviewChanges {
     data class Undo(val change: JSONObject, val grade: JSONObject, val before: JSONObject, val after: JSONObject)
     data class Batch(val enrollments: List<JSONObject>, val undos: List<Undo>, val grades: List<JSONObject>,
-                     val readings: List<ReadingChanges.Entry>)
+                     val readings: List<ReadingChanges.Entry>, val holds: List<JSONObject> = emptyList())
 
     private fun details(op: JSONObject): JSONObject {
         val info = JSONObject(op.get("details") as String)
         check(op.get("kind") == "schedule" && op.getString("id").startsWith("schedule:") &&
             op.get("action") == info.get("action") && op.get("undoneAt") === JSONObject.NULL &&
             op.get("reviewedAt") is Number && op.get("nodeId") is String &&
-            !info.has("todoShift") && !info.has("reset")) { "排程事件不完整或含额外变更。" }
+            (!info.has("todoShift") || RetentionSync.accepts(info)) && !info.has("reset")) { "排程事件不完整或含额外变更。" }
         return info
     }
 
@@ -23,6 +23,7 @@ internal object ReviewChanges {
         for (op in ops) {
             if (op.opt("kind") != "schedule") continue
             val info = details(op)
+            if (RetentionSync.accepts(info)) continue
             if (info.get("action") == "queue" && info.opt("operation") == "enroll-review" &&
                 !info.has("target")) continue
             check(info.get("action") == "undo" && info.opt("operation") == "schedule") {
@@ -53,13 +54,15 @@ internal object ReviewChanges {
         return schedule
     }
 
-    fun prepare(ops: List<JSONObject>, pausedCards: Set<String> = emptySet()): Batch {
+    fun prepare(ops: List<JSONObject>, pausedCards: Set<String> = emptySet(),
+                previousModels: Map<String, String> = emptyMap()): Batch {
         val targets = targets(ops)
         val byId = ops.associateBy { it.get("id") as String }
         check(byId.size == ops.size)
         val enrollments = mutableListOf<JSONObject>()
         val undos = mutableListOf<Undo>()
         val grades = mutableListOf<JSONObject>()
+        val holds = mutableListOf<JSONObject>()
         val readings = mutableListOf<ReadingChanges.Entry>()
         for (op in ops) {
             if (op.opt("kind") != "schedule") {
@@ -68,6 +71,10 @@ internal object ReviewChanges {
                     else SyncProtocol.checkIncoming(op)
                     if (op.get("kind") == "fsrs") grades.add(op)
                 }
+                continue
+            }
+            if (RetentionSync.accepts(details(op))) {
+                holds.add(op)
                 continue
             }
             val target = details(op).optJSONObject("target")
@@ -92,7 +99,7 @@ internal object ReviewChanges {
                 before.getJSONObject("review").get("state") == grade.get("afterState") &&
                 after.getJSONObject("review").get("state") == grade.get("beforeState") &&
                 before.getJSONObject("review").get("algorithm_version") == grade.get("algorithmVersion") &&
-                after.getJSONObject("review").get("algorithm_version") == grade.get("algorithmVersion")) {
+                after.getJSONObject("review").get("algorithm_version") == (previousModels[id] ?: grade.get("algorithmVersion"))) {
                 "撤销事件与原评价不匹配，已保留本机排程。"
             }
             ReviewReplay.validate(JSONObject(grade.toString()).put("undoneAt", JSONObject.NULL))
@@ -101,7 +108,7 @@ internal object ReviewChanges {
         val nodes = readings.map { it.node }.toSet() - pausedCards
         check(ops.none { it.opt("kind") == "fsrs" && it.getString("nodeId") in nodes } &&
             enrollments.none { it.getString("nodeId") in nodes }) { "同一卡片同时变更待办和复习，需要完整重放。" }
-        return Batch(enrollments, undos.sortedBy { it.change.getLong("reviewedAt") }, grades, readings)
+        return Batch(enrollments, undos.sortedBy { it.change.getLong("reviewedAt") }, grades, readings, holds)
     }
 
     private fun matches(card: JSONObject, expected: JSONObject): Boolean {
@@ -183,7 +190,7 @@ internal object ReviewChanges {
     private data class Step(val time: Long, val grade: JSONObject, val undo: Undo? = null)
 
     fun replayRestored(root: JSONObject, cards: Map<String, JSONObject>, batch: Batch,
-        history: DesktopQueueHistory? = null): Set<String> {
+        history: DesktopQueueHistory? = null, previousModels: Map<String, String> = emptyMap()): Set<String> {
         check(batch.enrollments.isEmpty())
         val logs = root.optJSONArray("logs") ?: JSONArray()
         val steps = mutableListOf<Step>()
@@ -239,7 +246,7 @@ internal object ReviewChanges {
             history?.beforeStudy(node, step.time, card)
             val current = card.getJSONObject("state")
             val observed = JSONObject(grade.getString("details")).getJSONObject("clearObservation")
-            check(grade.get("algorithmVersion") == "ts-fsrs/6.0.0:FSRS-6" && observed.get("cardId") == node &&
+            check(ReviewReplay.supports(grade.get("algorithmVersion")) && observed.get("cardId") == node &&
                 observed.get("eventId") == id && observed.get("clearId") === JSONObject.NULL)
             if (undo != null) {
                 val reading = JSONObject(undo.change.getString("afterState")).getJSONObject("reading")
@@ -254,6 +261,9 @@ internal object ReviewChanges {
                 "复习历史前序评价不一致。"
             }
             val state = if (undo == null) {
+                if (history != null) check(previousModels[id] == card.get("algorithmVersion")) {
+                    "复习前的模型与上次排程不一致。"
+                }
                 check(current.toString() == JSONObject(grade.getString("beforeState")).toString() &&
                     card.get("kind") == "cloze" && card.get("enabled") == true && !card.optBoolean("readingEnabled") &&
                     card.optLong("buriedUntil") == 0L && card.get("stage") == current.get("state") &&
@@ -263,6 +273,7 @@ internal object ReviewChanges {
                 val tags = card.getJSONArray("tags")
                 check((0 until tags.length()).none { tags.get(it) in setOf("hold", "buried", "leech") })
                 val log = JSONObject().put("eventId", id).put("nodeId", node).put("rating", grade.get("rating"))
+                    .put("shortTermRepeat", ReviewMetrics.shortRepeat(grade.optString("details")))
                     .put("reviewedAt", step.time).put("beforeStage", current.get("state"))
                     .put("beforeDayLearning", current.optInt("dayLearning", 0))
                 logs.put(log)
@@ -273,6 +284,7 @@ internal object ReviewChanges {
             } else JSONObject(undo.after.getString("state"))
             val revision = card.getInt("revision")
             check(revision in 1 until Int.MAX_VALUE)
+            card.put("algorithmVersion", undo?.after?.getString("algorithm_version") ?: grade.getString("algorithmVersion"))
             card.put("state", state).put("stage", state.get("state")).put("lapses", state.get("lapses"))
                 .put("dueAt", ReviewReplay.millis(state.get("dueAt"))).put("revision", revision + 1)
         }

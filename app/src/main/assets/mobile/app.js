@@ -1,4527 +1,2460 @@
-// 本文件由 mobile/build-app.mjs 按 src/ 模块顺序拼接生成，修改请改 src/ 下的源文件。
-
-// 手机端图标：取自桌面端 src/ui/primitives/icons.ts 的 Lucide 同一套，统一 24 网格描边
-const MOBILE_ICONS = {
-  menu: '<path d="M4 6h16M4 12h16M4 18h16"/>',
-  'relation-tree':
-    '<circle cx="12" cy="5" r="2.75"/><path d="M12 8v3.5M5 16v-2.5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2V16"/><circle cx="5" cy="19" r="2.75"/><circle cx="19" cy="19" r="2.75"/>',
-  plus: '<path d="M5 12h14M12 5v14"/>',
-  'corner-up-left': '<path d="m9 14-5-5 5-5"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/>',
-  x: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
-  'chevrons-in': '<path d="m7 3 5 5 5-5M7 21l5-5 5 5"/>',
-  'more-vertical':
-    '<circle cx="12" cy="5" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="12" cy="19" r="1"/>',
-  pencil:
-    '<path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/><path d="m15 5 4 4"/>',
-  layers:
-    '<path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/>',
-  undo: '<path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/>',
-};
-
-/** 取一个 24 网格的描边图标；name 不在表里时返回空串，调用方可回落到文字。 */
-function svgIcon(name, size = 18) {
-  const body = MOBILE_ICONS[name];
-  if (!body) return '';
-  return `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
-}
-
-// 手机端共享状态、DOM 句柄与通用展示辅助
-
-const appEl = document.getElementById('app');
-const overlayRoot = document.getElementById('overlay-root');
-const toastEl = document.getElementById('toast');
-// 安卓离线引擎在 app.js 之前就把 env 写好了，这里读到的是最终值
-const ANDROID_APP = document.body.dataset.env === 'android';
-
-/** 通知原生侧状态栏 / 导航栏跟随主题；预览环境没有桥，静默跳过。 */
-function syncSystemBars() {
-  const theme = document.body.dataset.theme === 'dark' ? 'dark' : 'light';
-  try {
-    window.KasaneriNative?.setTheme?.(theme);
-  } catch {
-    // 预览环境无原生桥
-  }
-}
-
-let toastTimer = null;
-/** 提示条：默认 2.2 秒；带动作时留 6 秒并渲染一个按钮。 */
-function showToast(msg, options = {}) {
-  const { actionLabel = '', onAction = null, duration = 0 } = options;
-  clearTimeout(toastTimer);
-  toastEl.textContent = '';
-  const text = document.createElement('span');
-  text.className = 'toast-text';
-  text.textContent = msg;
-  toastEl.appendChild(text);
-  if (actionLabel && onAction) {
-    toastEl.classList.add('has-action');
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'toast-action';
-    btn.textContent = actionLabel;
-    btn.addEventListener('click', () => {
-      clearTimeout(toastTimer);
-      toastEl.hidden = true;
-      onAction();
-    });
-    toastEl.appendChild(btn);
-  } else {
-    toastEl.classList.remove('has-action');
-  }
-  toastEl.hidden = false;
-  toastTimer = setTimeout(() => { toastEl.hidden = true; }, duration || (actionLabel ? 6000 : 2200));
-}
-
-const state = {
-  screen: 'decks', // 'todo' | 'todo-study' | 'decks' | 'overview' | 'browse' | 'review' | 'system' | 'sync'
-  deckData: { totals: { new: 0, learning: 0, review: 0, total: 0 }, decks: [] },
-  collapsedDecks: new Set(),
-
-  // 待办区（Todo）状态
-  todoData: { totals: { due: 0, total: 0, folders: 0 }, folders: [], cards: [] },
-  collapsedTodoFolders: new Set(),
-  todoSnapshot: null,
-  todoFolderId: '__all__',
-  selectedTodoId: null,
-  selectedSystemId: null,
-  systemRowLimit: 300,
-  librarySheetOpen: false,
-  libraries: { activeId: '', items: [] },
-  todoRowLimit: 300,
-  zoneMenuOpen: false,
-
-  // 体系区（System）状态
-  systemData: { totals: { folders: 0, cards: 0 }, containers: [], cards: [] },
-  collapsedSystemFolders: new Set(),
-
-  selectedDeckId: '__all__',
-  selectedDeckTitle: '全部牌组',
-
-  // AnkiDroid CardBrowser 状态
-  browseDeckId: '__all__',
-  browseReturnScreen: 'decks',
-  browseCards: [],
-  browseSearchOpen: false,
-  browseQuery: '',
-  browseCol1: 'title',
-  browseCol2: 'due',
-  browseSort: 'default',
-  browseFilter: 'all',
-  browsePopup: null, // null | 'deck' | 'col1' | 'col2' | 'sort' | 'filter'
-
-  // 同步设置页状态
-  sync: null,
-  syncFullConfirm: false,
-  syncNewPeerName: '',
-  syncNewPeerAddr: '',
-
-  // Reviewer 状态
-  snapshot: null,
-  answerShown: false,
-  busy: false,
-
-  // 浮层
-  drawerOpen: false,
-  overflowOpen: false,
-  viewOverflowOpen: false,
-  editOverflowOpen: false,
-  memorySheet: null,
-  againSheet: null,
-  createSheet: null,
-  zoneNodeMenu: null,
-  renameSheet: null,
-  revealNodeId: null,
-  childSheet: null,
-  removeSheet: null,
-  cardView: null,
-  cardNodeMenu: null,
-  cardEdit: null,
-};
-
-function esc(str) {
-  return String(str ?? '')
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;');
-}
-
-function kindLabel(kind) {
-  if (kind === 'topic') return '主题';
-  if (kind === 'material') return '提取';
-  return '检测';
-}
-
-function ankiCounts(c) {
-  return `
-    <span class="anki-counts">
-      <span class="${c.new ? 'c-new' : 'c-zero'}">${c.new}</span>
-      <span class="${c.learning ? 'c-learn' : 'c-zero'}">${c.learning}</span>
-      <span class="${c.review ? 'c-rev' : 'c-zero'}">${c.review}</span>
-    </span>
-  `;
-}
-
-// 编辑页工具只改当前字段，不重绘整页，保留输入法焦点和光标。
-function bindMarkdownTools(body, answer) {
-  const bar = document.getElementById('format-bar');
-  if (!body || !bar) return;
-  const key = 'kasaneri.markdown-tools';
-  let custom = [];
-  try {
-    const saved = JSON.parse(localStorage.getItem(key));
-    if (Array.isArray(saved)) custom = saved.filter(item =>
-      Array.isArray(item) && item.length === 3 && item.every(s => typeof s === 'string')).slice(0, 12);
-  } catch {}
-  const row = bar.querySelector('.format-buttons');
-  const choices = bar.querySelector('.format-options');
-  const fields = [body, answer].filter(Boolean);
-  let current = state.cardEdit.activeField === 'answer' && answer ? answer : body;
-  const builtins = [
-    ['bold','粗体','<b>B</b>','**','**'], ['italic','斜体','<i>I</i>','*','*'],
-    ['strike','删除线','<s>S</s>','~~','~~'], ['heading','标题','H'],
-    ['list','列表与引用','☷'], ['code','行内代码','&lt;/&gt;','`','`'],
-    ['math','公式','∑','$','$'], ['rule','分隔线','―']
-  ];
-  function refresh() {
-    row.innerHTML = builtins.map(([id,name,icon]) =>
-      '<button type="button" data-format="'+id+'" aria-label="'+name+'" title="'+name+'">'+icon+'</button>').join('') +
-      custom.map(([label],i) => '<button type="button" data-custom="'+i+'" title="长按编辑">'+esc(label)+'</button>').join('') +
-      '<button type="button" data-format="add" aria-label="自定义按钮">'+svgIcon('plus',18)+'</button>';
-  }
-  function hide() { choices.hidden = true; choices.replaceChildren(); }
-  function target() {
-    if (current.hidden) current = fields.find(field => !field.hidden) || body;
-    return current;
-  }
-  function insert(prefix, suffix, line = false) {
-    hide();
-    const field = target();
-    if (field.hidden) return;
-    const value = field.value;
-    let a = field.selectionStart, b = field.selectionEnd;
-    const empty = a === b;
-    let text, caret;
-    if (line) {
-      a = a ? value.lastIndexOf('\n', a - 1) + 1 : 0;
-      const end = value.indexOf('\n', b > a && value[b-1] === '\n' ? b-1 : b);
-      b = end === -1 ? value.length : end;
-      const lines = value.slice(a,b).split('\n');
-      const off = prefix && lines.every(s => s.startsWith(prefix));
-      text = lines.map(s => (off ? '' : prefix) + s.replace(/^(?:#{1,6} |- \[[ xX]\] |[-*+] |\d+\. |> )/, '')).join('\n');
-      caret = Math.max(a, field.selectionStart + text.length - (b-a));
-    } else {
-      text = prefix + value.slice(a,b) + suffix;
-      caret = a + prefix.length;
-    }
-    field.focus({preventScroll:true});
-    field.setSelectionRange(a,b);
-    if (!document.execCommand('insertText',false,text)) {
-      field.setRangeText(text,a,b,'end');
-      field.dispatchEvent(new Event('input',{bubbles:true}));
-    }
-    field.setSelectionRange(empty ? caret : a, empty ? caret : a + text.length);
-  }
-  function selectOptions(type, items) {
-    if (!choices.hidden && choices.dataset.type === type) return hide();
-    choices.dataset.type = type;
-    choices.replaceChildren();
-    for (const [name,prefix,suffix,line] of items) {
-      const button = document.createElement('button');
-      button.type = 'button';
-      button.textContent = name;
-      button.onclick = () => insert(prefix,suffix,line);
-      choices.append(button);
-    }
-    choices.hidden = false;
-  }
-  function customize(index) {
-    hide();
-    if (index < 0 && custom.length >= 12) return showToast('最多 12 个按钮，长按已有按钮可修改');
-    const dialog = document.createElement('dialog');
-    dialog.id = 'format-dialog';
-    dialog.innerHTML = '<form><strong>自定义格式按钮</strong>' +
-      ['按钮名称','选区前','选区后'].map((label,i) =>
-        '<label>'+label+'<input class="text-input" maxlength="'+(i ? 120 : 8)+'"></label>').join('') +
-      '<div>'+(index >= 0 ? '<button type="button" data-remove>移除</button>' : '')+
-      '<button type="button" data-cancel>取消</button><button type="submit">保存</button></div></form>';
-    const inputs = [...dialog.querySelectorAll('input')];
-    inputs.forEach((input,i) => input.value = custom[index]?.[i] || '');
-    function save(next) {
-      try { localStorage.setItem(key, JSON.stringify(next)); }
-      catch { return showToast('无法保存工具栏设置'); }
-      custom = next;
-      refresh();
-      dialog.close();
-      row.scrollLeft = row.scrollWidth;
-    }
-    dialog.querySelector('[data-cancel]').onclick = () => dialog.close();
-    dialog.querySelector('[data-remove]')?.addEventListener('click', () => save(custom.filter((_,i) => i !== index)));
-    dialog.querySelector('form').onsubmit = event => {
-      event.preventDefault();
-      const item = inputs.map(input => input.value);
-      item[0] = item[0].trim();
-      if (!item[0] || !(item[1] || item[2])) {
-        const invalid = !item[0] ? inputs[0] : inputs[1];
-        invalid.setCustomValidity('请填写名称和至少一侧标记');
-        invalid.reportValidity();
-        return;
-      }
-      const next = custom.slice();
-      next[index < 0 ? next.length : index] = item;
-      save(next);
-    };
-    dialog.oninput = () => inputs.forEach(input => input.setCustomValidity(''));
-    dialog.onclose = () => dialog.remove();
-    overlayRoot.append(dialog);
-    dialog.showModal();
-  }
-  for (const field of fields) {
-    field.addEventListener('focus', () => { current = field; bar.hidden = false; });
-    field.addEventListener('input', hide);
-    const button = document.querySelector('[aria-controls="'+field.id+'"]');
-    if (window.CardImages?.pick) {
-      const clip = document.createElement('button');
-      clip.type = 'button';
-      clip.className = 'image-picker';
-      clip.setAttribute('aria-label', field === body ? '正文添加附件' : '答案添加附件');
-      clip.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M21 11 12 20a6 6 0 0 1-8.5-8.5L13 2a4 4 0 0 1 5.7 5.7L9 17.4a2 2 0 0 1-2.8-2.8L15 5.8"/></svg>';
-      clip.onclick = () => chooseAttachment(field, button);
-      button.before(clip);
-    }
-    button.onclick = () => {
-      hide();
-      field.hidden = !field.hidden;
-      button.setAttribute('aria-expanded',String(!field.hidden));
-      bar.hidden = fields.every(f => f.hidden);
-    };
-  }
-  for (const id of ['edit-title','edit-tags']) {
-    document.getElementById(id)?.addEventListener('focus', () => { hide(); bar.hidden = true; });
-  }
-  bar.onmousedown = e => e.preventDefault();
-  let timer, held;
-  function cancel() { clearTimeout(timer); }
-  row.onpointerdown = e => {
-    held = null;
-    const btn = e.target.closest('[data-custom],[data-format="math"]');
-    if (!btn) return;
-    timer = setTimeout(() => {
-      held = btn;
-      if (btn.dataset.custom != null) customize(Number(btn.dataset.custom));
-      else selectOptions('math',[['行内公式','$','$'],['独立公式','\n$$\n','\n$$\n']]);
-    },550);
-  };
-  row.onpointerup = row.onpointercancel = row.onscroll = cancel;
-  row.oncontextmenu = e => e.preventDefault();
-  row.onclick = e => {
-    const btn = e.target.closest('button');
-    if (!btn || held === btn) return;
-    if (btn.dataset.custom != null) return insert(...custom[Number(btn.dataset.custom)].slice(1));
-    const id = btn.dataset.format;
-    if (id === 'add') return customize(-1);
-    if (id === 'heading') return selectOptions(id,[['正文','', '',true], ...[1,2,3,4,5,6].map(i=>['H'+i,'#'.repeat(i)+' ','',true])]);
-    if (id === 'list') return selectOptions(id,[['无序','- ','',true],['有序','1. ','',true],['引用','> ','',true],['任务','- [ ] ','',true]]);
-    if (id === 'rule') return insert('\n\n---\n\n','');
-    const tool = builtins.find(t=>t[0]===id);
-    if (tool) insert(tool[3],tool[4]);
-  };
-  refresh();
-}
-
-// 选择器返回时核对草稿、字段和原始选区，避免切卡后误插入。
-let pendingAttachment;
-const attachmentTokens = new WeakMap();
-function releaseAttachments(draft) {
-  for (const token of attachmentTokens.get(draft) || []) window.CardImages?.releaseDraft?.(token);
-  attachmentTokens.delete(draft);
-}
-function chooseAttachment(field, fold) {
-  if (pendingAttachment) return showToast('正在添加附件');
-  const token = String(Date.now());
-  pendingAttachment = { field, fold, token, draft: state.cardEdit, value: field.value,
-    start: field.selectionStart, end: field.selectionEnd };
-  try { window.CardImages.pick(token); }
-  catch { window.cardImageResult(token, 'error'); }
-}
-
-window.cardImageResult = (token, id, name) => {
-  if (!pendingAttachment || pendingAttachment.token !== token) return;
-  const { draft, field, fold, value, start, end } = pendingAttachment;
-  pendingAttachment = null;
-  if (id === 'cancel') return;
-  if (!/^[a-f0-9]{64}$/.test(id)) return showToast('无法添加附件，请检查文件类型和大小（最多 200 MB）');
-  if (state.cardEdit !== draft || !field.isConnected || field.value !== value) {
-    window.CardImages?.releaseDraft?.(token);
-    return showToast('编辑内容已变化，未插入附件');
-  }
-  if (!attachmentTokens.has(draft)) attachmentTokens.set(draft, []);
-  attachmentTokens.get(draft).push(token);
-  let suffix = '';
-  if (name) {
-    const clean = String(name || '附件').replace(/[\u0000-\u001f\u007f/\\]/g,'').trim();
-    let encoded = '';
-    for (const ch of clean) {
-      const part = encodeURIComponent(/^[\ud800-\udfff]$/.test(ch) ? '_' : ch);
-      if (encoded.length + part.length > 255) break;
-      encoded += part;
-    }
-    suffix = '|ir-name=' + (encoded || 'file');
-  }
-  if (field.hidden) fold.click();
-  field.focus();
-  field.setRangeText('![[asset:' + id + suffix + ']]', start, end, 'end');
-  field.dispatchEvent(new Event('input', { bubbles: true }));
-  showToast('保存卡片后可在同步时核对附件');
-};
-
-// 手机端数据接口层：预览后端 HTTP 接口与安卓离线引擎接口的统一封装
-
-const httpApi = {
-  async req(path, opts = {}) {
-    const res = await fetch(path, {
-      headers: { 'Content-Type': 'application/json' },
-      ...opts,
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || `请求失败 (${res.status})`);
-    return data;
-  },
-  decks: () => httpApi.req('/api/decks'),
-  deckCards: (deckId) => httpApi.req(`/api/decks/${encodeURIComponent(deckId)}/cards`),
-  startStudy: (deckId) => httpApi.req('/api/study/start', { method: 'POST', body: JSON.stringify({ deckId }) }),
-  againDependents: (payload) => httpApi.req('/api/study/again-dependents', { method: 'POST', body: JSON.stringify(payload) }),
-  grade: (payload) => httpApi.req('/api/study/grade', { method: 'POST', body: JSON.stringify(payload) }),
-  pauseActive: (payload) => httpApi.req('/api/study/pause', { method: 'POST', body: JSON.stringify(payload) }),
-  buryActive: (payload) => httpApi.req('/api/study/bury', { method: 'POST', body: JSON.stringify(payload) }),
-  setHold: (payload) => httpApi.req('/api/study/hold', { method: 'POST', body: JSON.stringify(payload) }),
-  undo: (sessionId) => httpApi.req('/api/study/undo', { method: 'POST', body: JSON.stringify({ sessionId }) }),
-  cardDetail: (id) => httpApi.req(`/api/cards/${encodeURIComponent(id)}`),
-  saveCard: (id, payload) => httpApi.req(`/api/cards/${encodeURIComponent(id)}/save`, { method: 'POST', body: JSON.stringify(payload) }),
-  setCardPaused: (id, payload) => httpApi.req(`/api/cards/${encodeURIComponent(id)}/pause`, { method: 'POST', body: JSON.stringify(payload) }),
-  memoryTree: (id, branch) => httpApi.req(`/api/cards/${encodeURIComponent(id)}/memory-tree?branch=${encodeURIComponent(branch)}`),
-  renderMd: (content, answer) => httpApi.req('/api/render', { method: 'POST', body: JSON.stringify({ content, answer }) }),
-  syncStatus: () => httpApi.req('/api/sync/status'),
-  syncConfig: (payload) => httpApi.req('/api/sync/config', { method: 'POST', body: JSON.stringify(payload) }),
-  syncRun: (full = false) => httpApi.req('/api/sync/run', { method: 'POST', body: JSON.stringify({ full }) }),
-  resetDemo: () => httpApi.req('/api/reset', { method: 'POST' }),
-  todoTree: () => httpApi.req('/api/todo/tree'),
-  startTodo: (folderId) => httpApi.req('/api/todo/start', { method: 'POST', body: JSON.stringify({ folderId }) }),
-  todoAction: (payload) => httpApi.req('/api/todo/action', { method: 'POST', body: JSON.stringify(payload) }),
-  todoUndo: (sessionId) => httpApi.req('/api/todo/undo', { method: 'POST', body: JSON.stringify({ sessionId }) }),
-  systemTree: () => httpApi.req('/api/system/tree'),
-  createCard: (payload) => httpApi.req('/api/cards/create', { method: 'POST', body: JSON.stringify(payload) }),
-  removeCard: (id) => httpApi.req('/api/cards/remove', { method: 'POST', body: JSON.stringify({ id }) }),
-};
-
-const api = window.KasaneriOfflineApi || httpApi;
-
-// 待办/体系共用的目录树行渲染与区域切换浮层
-
-const FOLDER_ICON =
-  '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>';
-
-/** 与桌面待办树一致的行：折叠方块 + 类型徽标 + 标题 + 计数 + 树脊线。 */
-function renderTreeRow(node, depth, kids, collapsed, selected, last, ancestors) {
-  const rails = [];
-  for (let level = 1; level < depth; level += 1) {
-    if (ancestors[level]) continue;
-    rails.push(`<span class="tree-rail" style="left:${level * 20 - 7}px"></span>`);
-  }
-  const elbow = depth
-    ? `<span class="tree-elbow${last ? ' is-last' : ''}" style="left:${depth * 20 - 7}px"></span>`
-    : '';
-  const toggle = kids
-    ? `<button type="button" class="tree-toggle" data-toggle-node="${esc(node.id)}" aria-expanded="${!collapsed}">${collapsed ? '+' : '−'}</button>`
-    : '<button type="button" class="tree-toggle" disabled></button>';
-  const badge =
-    node.kind === 'folder'
-      ? `<span class="tree-type tree-type-folder">${FOLDER_ICON}</span>`
-      : `<span class="tree-type tree-type-${esc(node.kind)}">${node.kind === 'cloze' ? 'L' : 'T'}</span>`;
-  const counts =
-    node.trailing !== undefined
-      ? node.trailing
-      : node.kind === 'folder'
-        ? `<span class="folder-counts"><span>${node.total}</span></span>`
-        : '';
-  return `<div class="tree-row${selected ? ' is-active' : ''}" style="padding-left:${depth * 20 + 3}px"
-    data-tree-node="${esc(node.id)}" data-kind="${esc(node.kind)}" data-has-kids="${kids ? '1' : '0'}">
-    ${rails.join('')}${elbow}${toggle}
-    <button type="button" class="tree-label" title="${esc(node.title)}">${badge}<span class="tree-name">${esc(node.title)}</span>${counts}</button>
-  </div>`;
-}
-
-/** 只拼接当前页的行。需要展示页外新节点时，第二次遍历仅补到该行。 */
-function treePage(children, collapsedIds, selectedId, limit) {
-  const shown = [];
-  let revealEnd = 0;
-  const walk = (drawEnd, stop = Infinity) => {
-    const stack = [{ list: children.get(null) || [], index: 0 }];
-    const ancestors = [];
-    let count = 0;
-    while (stack.length && count < stop) {
-      const depth = stack.length - 1;
-      const frame = stack[depth];
-      if (frame.index === frame.list.length) {
-        stack.pop();
-        continue;
-      }
-      const node = frame.list[frame.index++];
-      const last = frame.index === frame.list.length;
-      const kids = children.get(node.id);
-      const collapsed = collapsedIds.has(node.id);
-      if (count === shown.length && count < drawEnd) {
-        shown.push(renderTreeRow(node, depth, !!kids?.length, collapsed, selectedId === node.id, last, ancestors));
-      }
-      count += 1;
-      if (state.revealNodeId === node.id) revealEnd = count;
-      if (kids?.length && !collapsed) {
-        ancestors[depth] = last;
-        stack.push({ list: kids, index: 0 });
-      }
-    }
-    return count;
-  };
-  const total = walk(limit);
-  if (revealEnd > shown.length) walk(revealEnd, revealEnd);
-  return { shown, remaining: total - shown.length };
-}
-
-/** 区域切换浮层：三个区共用同一份。 */
-function renderZoneSheet() {
-  if (!state.zoneMenuOpen) return '';
-  const current = state.screen === 'decks' ? 'decks' : state.screen;
-  return `<div class="sheet-mask" data-sheet-close="1"></div>
-    <div class="zone-switch-sheet">
-      <div class="sheet-title">切换区域</div>
-      <button type="button" class="sheet-item ${current === 'todo' ? 'is-active' : ''}" data-zone="todo">待办区</button>
-      <button type="button" class="sheet-item ${current === 'decks' ? 'is-active' : ''}" data-zone="decks">复习区</button>
-      <button type="button" class="sheet-item ${current === 'system' ? 'is-active' : ''}" data-zone="system">体系区</button>
-      <button type="button" class="sheet-cancel" data-sheet-close="1">取消</button>
-    </div>`;
-}
-
-/** 区域对应的折叠集合与选中字段：三区各有一份，未选中即全局视角。 */
-function treeZone() {
-  if (state.screen === 'system') return { collapsed: state.collapsedSystemFolders, selection: 'selectedSystemId' };
-  if (state.screen === 'decks') return { collapsed: state.collapsedDecks, selection: 'selectedDeckId' };
-  return { collapsed: state.collapsedTodoFolders, selection: 'selectedTodoId' };
-}
-
-/** 展开/收起一个树节点，两个区各自记在自己的折叠集合里。 */
-function toggleTreeNode(id) {
-  const { collapsed } = treeZone();
-  if (collapsed.has(id)) collapsed.delete(id);
-  else collapsed.add(id);
-  render();
-}
-
-/** 目录树行的单击选中、双击展开收起与长按钩子。 */
-function bindTreeRows() {
-  const { selection } = treeZone();
-  appEl.querySelectorAll('[data-toggle-node]').forEach((btn) => {
-    btn.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      toggleTreeNode(btn.getAttribute('data-toggle-node'));
-    });
-  });
-  appEl.querySelectorAll('[data-tree-node]').forEach((row) => {
-    const id = row.getAttribute('data-tree-node');
-    let pressTimer = null;
-    let longPressed = false;
-    const cancelPress = () => {
-      if (pressTimer) {
-        clearTimeout(pressTimer);
-        pressTimer = null;
-      }
-    };
-    row.addEventListener('pointerdown', () => {
-      longPressed = false;
-      cancelPress();
-      if (treePicker) return;
-      pressTimer = setTimeout(() => {
-        longPressed = true;
-        const title = row.querySelector('.tree-name')?.textContent || '';
-        const zone = state.screen === 'system' ? 'system' : state.screen === 'decks' ? 'review' : 'todo';
-        const kind = row.getAttribute('data-kind');
-        // 文件夹与牌组长按出节点操作菜单，卡片长按是新建浮层
-        if (kind === 'folder') {
-          state.zoneNodeMenu = { zone, id, kind, title };
-          renderOverlays();
-          return;
-        }
-        void openCardMenu({ id, title, kind, zone });
-      }, 550);
-    });
-    // WebView 会把长按松手合成为对新弹出菜单的点击，不能让它误选指下的操作。
-    row.addEventListener('touchend', (ev) => {
-      if (longPressed && ev.cancelable) ev.preventDefault();
-    }, { passive: false });
-    row.addEventListener('pointerup', cancelPress);
-    row.addEventListener('pointercancel', cancelPress);
-    row.addEventListener('pointerleave', cancelPress);
-    row.addEventListener('click', (ev) => {
-      if (longPressed) {
-        longPressed = false;
-        return;
-      }
-      if (ev.target.closest('[data-toggle-node]')) return;
-      state[selection] = state[selection] === id ? null : id;
-      appEl.querySelectorAll('[data-tree-node]').forEach((el) => {
-        el.classList.toggle('is-active', el.getAttribute('data-tree-node') === state[selection]);
-      });
-    });
-    // 双击只负责展开 / 收起；打开卡片与牌组概览一律走底部「查看」键，避免误触
-    row.addEventListener('dblclick', (ev) => {
-      if (ev.target.closest('[data-toggle-node]')) return;
-      if (row.getAttribute('data-has-kids') === '1') toggleTreeNode(id);
-    });
-  });
-}
-
-
-// 选归属和移动共用当前树。移动结束后回到上一级选择，不会提交新卡。
-let treePicker = null;
-
-function selectedNode() {
-  const id = state[treeZone().selection];
-  const row = [...appEl.querySelectorAll('[data-tree-node]')].find(el => el.dataset.treeNode === id);
-  return row && { id, title: row.querySelector('.tree-name').textContent, folder: row.dataset.kind === 'folder' };
-}
-
-function pickOwner(deck) {
-  const plan = state.createPlan;
-  const screen = state.screen;
-  state.createPlan = null;
-  if (deck) state.screen = 'decks';
-  const key = treeZone().selection;
-  treePicker = { screen, plan, deck, previous: state[key] };
-  state[key] = deck ? plan.deckId : plan.refId || plan.containerId;
-  const folders = deck ? state.deckData.decks : state.screen === 'system' ? state.systemData.containers : state.todoData.folders;
-  const parents = new Map(folders.map(f => [f.id, f.parentId]));
-  let parent = parents.get(state[key]);
-  const visited = new Set();
-  while (parent && !visited.has(parent)) {
-    visited.add(parent);
-    treeZone().collapsed.delete(parent);
-    parent = parents.get(parent);
-  }
-  render();
-}
-
-function beginMove() {
-  const node = selectedNode();
-  if (!node) return showToast('请先选中卡片或文件夹');
-  treePicker = { outer: treePicker, node, previous: node.id, screen: state.screen };
-  state[treeZone().selection] = null;
-  render();
-}
-
-function leavePicker() {
-  if (treePicker.busy) return;
-  const { previous, screen, plan, outer } = treePicker;
-  state[treeZone().selection] = previous;
-  state.screen = screen;
-  if (plan) state.createPlan = plan;
-  treePicker = outer || null;
-  render();
-}
-
-async function acceptPicker(top = false) {
-  const picker = treePicker;
-  if (!picker || picker.busy) return;
-  const target = top ? null : selectedNode();
-  if (!top && !target) return showToast('请先选中目标');
-  const { plan, deck, node } = picker;
-  if (plan) {
-    if (deck) {
-      plan.deckId = target.id;
-      plan.deckTitle = target.title;
-    } else Object.assign(plan, locationOf(plan.zone, target));
-    return leavePicker();
-  }
-  if (target && !target.folder) return showToast('请选择目标文件夹');
-  picker.busy = true;
-  try {
-    const zone = state.screen === 'decks' ? 'review' : state.screen;
-    await api.moveNode({ zone, id: node.id, folder: node.folder, target: target?.id || null });
-    if (target) treeZone().collapsed.delete(target.id);
-    if (zone === 'review') state.deckData = await api.decks();
-    else if (zone === 'todo') state.todoData = await api.todoTree();
-    else state.systemData = await api.systemTree();
-    const pending = picker.outer?.plan;
-    if (pending?.refId && zone === pending.zone) {
-      Object.assign(pending, locationOf(zone, { id: pending.refId, title: pending.refTitle }));
-    }
-    picker.busy = false;
-    leavePicker();
-    showToast('已移动');
-  } catch (err) {
-    picker.busy = false;
-    showToast(err.message);
-  }
-}
-
-function bindPicker() {
-  const { node, deck } = treePicker;
-  const title = node ? '移至 · ' + node.title : deck ? '选择牌组' : '选择归属';
-  appEl.querySelector('.appbar').innerHTML = '<div class="appbar-title">' + esc(title) + '</div>';
-  const bar = appEl.querySelector('.todo-toolbar');
-  bar.setAttribute('aria-label', title);
-  bar.innerHTML = '<button data-accept>' + (node ? '确认移至' : '确认') + '</button>' +
-    (!node ? '<button data-move>移至</button>' : node.folder ? '<button data-top>移至顶层</button>' : '<span></span>') +
-    '<button data-cancel>取消</button>';
-  bar.querySelector('[data-accept]').onclick = () => acceptPicker();
-  bar.querySelector('[data-move]')?.addEventListener('click', beginMove);
-  bar.querySelector('[data-top]')?.addEventListener('click', () => acceptPicker(true));
-  bar.querySelector('[data-cancel]').onclick = leavePicker;
-}
-
-// 手机端页面动作：区切换、会话开始、评分、卡片查看与编辑保存
-
-async function loadDecks() {
-  state.deckData = await api.decks();
-  render();
-}
-
-async function loadLibraries() {
-  try {
-    const res = await fetch('/api/libraries');
-    const data = await res.json();
-    if (!res.ok) return;
-    state.libraries = { activeId: data.activeId || '', items: data.libraries || [] };
-  } catch {
-    // 预览后端未就绪时保持默认库名，不阻塞界面
-  }
-}
-
-async function loadTodo() {
-  state.todoData = await api.todoTree();
-  render();
-}
-
-async function loadSystem() {
-  state.systemData = await api.systemTree();
-  render();
-}
-
-async function switchZone(zone) {
-  state.drawerOpen = false;
-  state.revealNodeId = null;
-  state.todoRowLimit = 300;
-  state.systemRowLimit = 300;
-  state.screen = zone;
-  render();
-  try {
-    if (zone === 'todo') await loadTodo();
-    else if (zone === 'system') await loadSystem();
-    else await loadDecks();
-  } catch (err) {
-    showToast(err.message);
-  }
-}
-
-async function startTodoStudy(folderId = '__all__') {
-  if (state.busy) return;
-  state.busy = true;
-  state.todoFolderId = folderId || '__all__';
-  try {
-    const res = await api.startTodo(folderId === '__all__' ? null : folderId);
-    state.todoSnapshot = res.snapshot;
-    state.screen = 'todo-study';
-    render();
-  } catch (err) {
-    showToast(err.message);
-  } finally {
-    state.busy = false;
-  }
-}
-
-async function handleTodoAction(action) {
-  const snap = state.todoSnapshot;
-  if (state.busy || !snap?.item) return;
-  state.busy = true;
-  try {
-    const res = await api.todoAction({
-      sessionId: snap.sessionId,
-      token: snap.item.token,
-      revision: snap.item.revision,
-      action,
-    });
-    state.todoSnapshot = res.snapshot;
-    render();
-  } catch (err) {
-    showToast(err.message);
-  } finally {
-    state.busy = false;
-  }
-}
-
-async function handleTodoUndo() {
-  const snap = state.todoSnapshot;
-  if (state.busy || !snap?.canUndo) return;
-  state.busy = true;
-  try {
-    const res = await api.todoUndo(snap.sessionId);
-    if (res.snapshot) {
-      state.todoSnapshot = res.snapshot;
-      showToast('已撤销');
-      render();
-    }
-  } catch (err) {
-    showToast(err.message);
-  } finally {
-    state.busy = false;
-  }
-}
-
-/** 打开新建卡片浮层：带 refId 时是相对某张卡建直属/关联卡，否则在指定区与容器里建卡。 */
-function openCreateSheet(payload) {
-  const zone = payload.zone === 'review' ? 'review' : payload.zone === 'system' ? 'system' : 'todo';
-  state.createSheet = {
-    title: '',
-    content: '',
-    answer: '',
-    mode: 'child',
-    kind: zone === 'review' ? 'cloze' : zone === 'system' ? 'material' : 'topic',
-    ...payload,
-  };
-  rememberDraft(state.createSheet);
-  renderOverlays();
-  requestAnimationFrame(() => document.getElementById('create-title')?.focus());
-}
-
-async function submitCreateSheet(kind) {
-  const sheet = state.createSheet;
-  if (!sheet || sheet.saving) return;
-  sheet.saving = true;
-  const title = (sheet.title || '').trim();
-  const zone = sheet.zone === 'system' ? 'system' : sheet.zone === 'review' ? 'review' : 'todo';
-  const body = {
-    zone,
-    containerId: sheet.containerId,
-    deckId: sheet.deckId,
-    title: title || '新建卡片',
-    kind: sheet.kind,
-    content: sheet.content || '',
-    answer: sheet.answer || '',
-  };
-  let path = '/api/cards/create';
-  if (sheet.refId && kind === 'relative') {
-    path = '/api/cards/create-relative';
-    body.cardId = sheet.refId;
-    body.mode = sheet.mode || 'child';
-  } else if (sheet.refId && kind === 'related') {
-    path = '/api/cards/create-related';
-    body.cardId = sheet.refId;
-  }
-  try {
-    const res = await fetch(path, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || '新建失败');
-    if (state.createSheet !== sheet) return;
-    state.createSheet = null;
-    if (zone !== 'review' && data.card?.id) {
-      state[treeZone().selection] = data.card.id;
-      state.revealNodeId = data.card.id;
-      if (kind === 'relative' && sheet.mode === 'child') {
-        const collapsed = zone === 'system' ? state.collapsedSystemFolders : state.collapsedTodoFolders;
-        collapsed.delete(sheet.refId);
-      }
-    }
-    if (zone === 'system') await loadSystem();
-    else if (zone === 'review') await loadDecks();
-    else await loadTodo();
-    showToast(kind === 'related' ? '已新建关联卡片' : '已新建卡片');
-
-  } catch (err) {
-    showToast(String(err.message || err));
-  } finally {
-    sheet.saving = false;
-  }
-}
-
-function locationOf(zone, node) {
-  const system = zone === 'system';
-  const data = system ? state.systemData : state.todoData;
-  const folders = system ? data.containers : data.folders;
-  const ref = node && !node.folder ? data.cards.find(c => c.id === node.id) : null;
-  const byId = new Map(data.cards.map(c => [c.id, c]));
-  let id = ref ? system ? ref.containerId : ref.folderId : node?.id;
-  const seen = new Set();
-  while (system && byId.has(id) && !seen.has(id)) {
-    seen.add(id);
-    id = byId.get(id).containerId;
-  }
-  const folder = folders.find(f => f.id === id) ||
-    folders.find(f => f.id === (system ? 'system-folder:default' : 'folder:unfiled')) || folders[0];
-  return { containerId: folder?.id, containerTitle: folder?.title, refId: ref?.id, refTitle: ref?.title };
-}
-
-function handleQuickCreateCard(zone, node = selectedNode()) {
-  const review = zone === 'review';
-  const decks = state.deckData.decks;
-  const deck = (review && decks.find(d => d.id === node?.id)) ||
-    decks.find(d => d.id === 'review-deck:default') || decks[0];
-  state.createPlan = {
-    zone, kind: review ? 'cloze' : zone === 'system' ? 'material' : 'topic',
-    mode: 'child', deckId: deck?.id, deckTitle: deck?.title,
-    ...(!review ? locationOf(zone, node) : {}),
-  };
-  renderOverlays();
-}
-
-async function openOverview(deckId, title) {
-  state.selectedDeckId = deckId;
-  state.selectedDeckTitle = title;
-  state.screen = 'overview';
-  render();
-  try {
-    state.deckData = await api.decks();
-    render();
-  } catch (err) {
-    showToast(err.message);
-  }
-}
-
-async function openBrowse(deckId, returnScreen = 'decks') {
-  state.browseDeckId = deckId || '__all__';
-  state.browseReturnScreen = returnScreen;
-  state.drawerOpen = false;
-  state.browsePopup = null;
-  state.screen = 'browse';
-  render();
-  try {
-    const [decksRes, cardsRes] = await Promise.all([api.decks(), api.deckCards(state.browseDeckId)]);
-    state.deckData = decksRes;
-    state.browseCards = cardsRes.cards;
-    render();
-  } catch (err) {
-    showToast(err.message);
-  }
-}
-
-async function reloadBrowseCards() {
-  const cardsRes = await api.deckCards(state.browseDeckId);
-  state.browseCards = cardsRes.cards;
-}
-
-async function openSyncScreen() {
-  state.drawerOpen = false;
-  state.syncFullConfirm = false;
-  state.screen = 'sync';
-  render();
-  try {
-    const res = await api.syncStatus();
-    state.sync = res.sync;
-    render();
-  } catch (err) {
-    showToast(err.message);
-  }
-}
-
-async function startReview(deckId) {
-  if (state.busy) return;
-  state.busy = true;
-  try {
-    const res = await api.startStudy(deckId === '__all__' ? null : deckId);
-    state.snapshot = res.snapshot;
-    state.answerShown = false;
-    state.screen = 'review';
-    render();
-  } catch (err) {
-    showToast(err.message);
-  } finally {
-    state.busy = false;
-  }
-}
-
-async function handleGrade(rating, againChildren) {
-  const snap = state.snapshot;
-  if (state.busy || !snap?.item) return;
-  const sub = {
-    sessionId: snap.sessionId,
-    token: snap.item.token,
-    revision: snap.item.revision,
-  };
-  state.busy = true;
-  try {
-    if (rating === 1 && !againChildren) {
-      const { choices } = await api.againDependents(sub);
-      if (choices && choices.length > 0) {
-        state.againSheet = { choices, selected: new Set() };
-        renderOverlays();
-        return;
-      }
-    }
-    const res = await api.grade({
-      ...sub,
-      rating,
-      ...(againChildren ? { againChildren } : {}),
-    });
-    state.snapshot = res.snapshot;
-    state.answerShown = false;
-    state.againSheet = null;
-    render();
-  } catch (err) {
-    showToast(err.message);
-  } finally {
-    state.busy = false;
-  }
-}
-
-async function handleUndo() {
-  if (state.busy || !state.snapshot?.canUndo) return;
-  state.busy = true;
-  try {
-    const res = await api.undo(state.snapshot.sessionId);
-    if (res.snapshot) {
-      state.snapshot = res.snapshot;
-      state.answerShown = false;
-      showToast('已撤销');
-      render();
-    }
-  } catch (err) {
-    showToast(err.message);
-  } finally {
-    state.busy = false;
-  }
-}
-
-async function handleReviewAction(action) {
-  const snap = state.snapshot;
-  if (state.busy || !snap?.item) return;
-  state.overflowOpen = false;
-  state.busy = true;
-  try {
-    const sub = {
-      sessionId: snap.sessionId,
-      token: snap.item.token,
-      revision: snap.item.revision,
-    };
-    if (action === 'pause') {
-      const res = await api.pauseActive(sub);
-      state.snapshot = res.snapshot;
-      state.answerShown = false;
-      showToast('已待办暂停');
-    } else if (action === 'bury') {
-      const res = await api.buryActive(sub);
-      state.snapshot = res.snapshot;
-      state.answerShown = false;
-      showToast('已记忆搁置');
-    } else if (action === 'hold') {
-      const isHold = Boolean(snap.item.card?.state?.hold);
-      const res = await api.setHold({ id: snap.item.id, hold: !isHold, sessionId: snap.sessionId });
-      if (res.snapshot) {
-        state.snapshot = res.snapshot;
-        state.answerShown = false;
-      }
-      showToast(!isHold ? '已标记留存判断' : '已取消留存判断');
-    }
-    render();
-  } catch (err) {
-    showToast(err.message);
-  } finally {
-    state.busy = false;
-  }
-}
-
-async function openMemoryTree(cardId, cardTitle, branch = 'prerequisite') {
-  try {
-    const { tree } = await api.memoryTree(cardId, branch);
-    if (branch === 'memory' && tree.rows.length === 1 && state.memorySheet == null) {
-      const directory = state.screen === 'system' ? 'system' : 'todo';
-      const result = await api.memoryTree(cardId, directory);
-      if (result.tree.rows.length > 1) {
-        state.memorySheet = { cardId, cardTitle, branch: directory, tree: result.tree };
-        renderOverlays();
-        return;
-      }
-    }
-    state.memorySheet = { cardId, cardTitle, branch, tree };
-    renderOverlays();
-  } catch (err) {
-    showToast(err.message);
-  }
-}
-
-/** 卡片长按菜单：先取详情拿到暂停 / 留存状态，再渲染。 */
-async function openCardMenu({ id, title, kind, zone }) {
-  try {
-    const { card } = await api.cardDetail(id);
-    state.cardNodeMenu = { id, title, kind, zone, card };
-    renderOverlays();
-  } catch (err) {
-    showToast(err.message);
-  }
-}
-
-/** 长按菜单里切暂停 / 留存：复用同一套接口，改完就地刷新树。 */
-async function toggleCardPauseFromMenu(menu, enabled) {
-  try {
-    await api.setCardPaused(menu.id, { enabled });
-    state.cardNodeMenu = null;
-    showToast(enabled ? '已恢复复习' : '已待办暂停');
-    if (state.screen === 'browse') await reloadBrowseCards();
-    else if (state.screen === 'system') await loadSystem();
-    else if (state.screen === 'todo') await loadTodo();
-    else await loadDecks();
-  } catch (err) {
-    showToast(err.message);
-  }
-}
-
-async function toggleCardHoldFromMenu(menu, hold) {
-  try {
-    await api.setHold({ id: menu.id, hold });
-    state.cardNodeMenu = null;
-    showToast(hold ? '已标记留存判断' : '已取消留存判断');
-    if (state.screen === 'browse') await reloadBrowseCards();
-    else if (state.screen === 'system') await loadSystem();
-    else if (state.screen === 'todo') await loadTodo();
-    else await loadDecks();
-  } catch (err) {
-    showToast(err.message);
-  }
-}
-
-/** 从长按菜单删卡：删完给撤销入口。 */
-async function removeCardFromMenu() {
-  const menu = state.cardNodeMenu;
-  if (!menu) return;
-  state.cardNodeMenu = null;
-  renderOverlays();
-  try {
-    const res = await api.removeCard(menu.id);
-    showToast('已删除', res.undoToken ? { actionLabel: '撤销', onAction: () => void undoZoneRemove(res.undoToken) } : {});
-    if (state.screen === 'browse') await reloadBrowseCards();
-    else if (state.screen === 'system') await loadSystem();
-    else if (state.screen === 'todo') await loadTodo();
-    else await loadDecks();
-  } catch (err) {
-    showToast(err.message);
-  }
-}
-
-async function openCardView(cardId) {
-  try {
-    const { card } = await api.cardDetail(cardId);
-    state.cardView = card;
-    renderOverlays();
-  } catch (err) {
-    showToast(err.message);
-  }
-}
-
-async function openCardEditById(cardId) {
-  try {
-    const { card } = await api.cardDetail(cardId);
-    openCardEdit(card);
-  } catch (err) {
-    showToast(err.message);
-  }
-}
-
-function openCardEdit(card) {
-  if (card.state?.hold) return showToast('请先取消留存判断');
-  state.overflowOpen = false;
-  state.editOverflowOpen = false;
-  state.cardEdit = {
-    card,
-    title: card.title,
-    content: card.content || '',
-    answer: card.answer || '',
-    tagsText: (card.tags || []).map((t) => t.raw === 'leech' ? t.raw : t.label).join(' '),
-    previewMode: false,
-    previewHtml: { contentHtml: card.contentHtml, answerHtml: card.answerHtml },
-    activeField: 'content',
-  };
-  rememberDraft(state.cardEdit);
-  renderOverlays();
-}
-
-async function saveCardEdit() {
-  const edit = state.cardEdit;
-  if (!edit || state.busy) return;
-  state.busy = true;
-  try {
-    const res = await api.saveCard(edit.card.id, {
-      title: edit.title,
-      content: edit.content,
-      answer: edit.card.kind === 'cloze' ? edit.answer : '',
-      tagsText: edit.tagsText,
-      sessionId: state.screen === 'review' ? state.snapshot?.sessionId : undefined,
-    });
-    if (res.snapshot) state.snapshot = res.snapshot;
-    if (state.cardView?.id === edit.card.id) state.cardView = res.card;
-    if (state.screen === 'todo' || state.screen === 'system') {
-      const tree = state.screen === 'todo' ? state.todoData : state.systemData;
-      const row = tree.cards.find((item) => item.id === edit.card.id);
-      if (row) row.title = res.card.title;
-    }
-    if (state.screen === 'browse') await reloadBrowseCards();
-    releaseAttachments(edit);
-    if (state.cardEdit === edit) state.cardEdit = null;
-    showToast('已保存');
-    render();
-  } catch (err) {
-    showToast(err.message);
-  } finally {
-    state.busy = false;
-  }
-}
-
-// 待办区：目录树建树、首页渲染、阅读会话与底部功能键交互
-
-function buildTodoTree() {
-  const { folders, cards } = state.todoData;
-  const nodes = new Map();
-  for (const f of folders) {
-    nodes.set(f.id, {
-      id: f.id,
-      kind: 'folder',
-      title: f.title,
-      parentId: f.parentId || null,
-      position: Number(f.position ?? 0),
-      due: Number(f.due || 0),
-      total: Number(f.total || 0),
-    });
-  }
-  for (const c of cards) {
-    nodes.set(c.id, {
-      id: c.id,
-      kind: c.kind,
-      title: c.title,
-      parentId: c.parentId || c.folderId || null,
-      position: Number(c.position ?? 0),
-      due: c.due ? 1 : 0,
-      total: 1,
-    });
-  }
-  for (const node of nodes.values()) {
-    if (node.parentId && !nodes.has(node.parentId)) node.parentId = null;
-  }
-  const children = new Map();
-  for (const node of nodes.values()) {
-    const list = children.get(node.parentId) || [];
-    list.push(node);
-    children.set(node.parentId, list);
-  }
-  for (const list of children.values()) {
-    list.sort((a, b) => a.position - b.position || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-  }
-  return { nodes, children };
-}
-
-function renderTodoScreen() {
-  const { totals, folders } = state.todoData;
-  const { children } = buildTodoTree();
-  const { shown, remaining } = treePage(children, state.collapsedTodoFolders, state.selectedTodoId, state.todoRowLimit);
-  const more = remaining
-    ? `<button type="button" class="tree-more" data-todo-more="1">还有 ${remaining} 项，点击继续展开</button>`
-    : '';
-
-  const zoneSheet = renderZoneSheet();
-  return `
+"use strict";var KasaneriMobileApp=(()=>{var Ws=Object.defineProperty;var zc=Object.getOwnPropertyDescriptor;var _c=Object.getOwnPropertyNames;var jc=Object.prototype.hasOwnProperty;var Vc=(e,t)=>{for(var r in t)Ws(e,r,{get:t[r],enumerable:!0})},Kc=(e,t,r,s)=>{if(t&&typeof t=="object"||typeof t=="function")for(let i of _c(t))!jc.call(e,i)&&i!==r&&Ws(e,i,{get:()=>t[i],enumerable:!(s=zc(t,i))||s.enumerable});return e};var Zc=e=>Kc(Ws({},"__esModule",{value:!0}),e);var dp={};Vc(dp,{activeDeckFields:()=>un,api:()=>v,applyDeckConfig:()=>pn,applyLocalPrefs:()=>yn,attachPinchZoom:()=>Cn,availableLan:()=>Gt,bhApplyForce:()=>Nr,bhInsert:()=>Rr,bindLongPress:()=>Ke,bindMarkdownTools:()=>vr,bindSettingsEvents:()=>ms,bindShellEvents:()=>ha,bindSyncEvents:()=>ps,browseSelectedCount:()=>Dn,buildDeckTree:()=>lt,buildTodoTree:()=>Ee,closeCardViewOrPop:()=>mn,closeDraft:()=>Qn,collectBrowseSelectionIds:()=>Hs,collectDeckOverrides:()=>Ur,confirmLinkHighlightSelection:()=>xt,diaryFolderForLibrary:()=>Pc,drawerKeys:()=>xn,editorLocation:()=>fa,editorPath:()=>nt,esc:()=>m,extractOutlineHeadingsFromMarkdown:()=>kt,focusCardInTodoTree:()=>jn,handleHighlightMarkClick:()=>An,handleQuickCreateCard:()=>we,isAnyHighlightHidden:()=>On,libraryAdmin:()=>te,libraryAssets:()=>$s,libraryDialog:()=>Y,loadDecks:()=>Q,navigateBack:()=>er,openBrowseCardMenu:()=>Or,openCardEdit:()=>Re,openCardOutline:()=>En,openCreateSheet:()=>In,openLinkHighlightPlan:()=>Xe,openTagPicker:()=>hr,rememberDraft:()=>Xn,render:()=>x,renderBrowseScreen:()=>Os,renderDecksScreen:()=>Br,renderOverlays:()=>q,renderReviewScreen:()=>Rs,renderSettingsScreen:()=>bs,renderSplitCardPane:()=>Fs,renderSyncScreen:()=>us,renderSystemScreen:()=>Ms,renderTodoScreen:()=>zs,renderTodoStudyScreen:()=>_s,resolveRestoredScreen:()=>fn,runtime:()=>C,sameZoneData:()=>nn,saveCardEdit:()=>Cs,saveLocalPrefs:()=>ge,showToast:()=>w,startTriage:()=>Ts,state:()=>n,submitCreateSheet:()=>gr,switchFocusedZone:()=>js,switchZone:()=>ce,toggleHighlightFilter:()=>Is,treeCompare:()=>ct,treeMode:()=>ve,uiHooks:()=>pe,zoneDataSignature:()=>Ns,zoneNode:()=>G});var Gc={folder:'<path d="M3 5h7l2 2h9v13H3zM3 10h18"/>',copy:'<rect x="8" y="8" width="13" height="13" rx="2"/><path d="M4 16H3V3h13v1"/>',download:'<path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/>',move:'<path d="M3 5h7l2 2h9v13H3zM8 13h8m-3-3 3 3-3 3"/>',trash:'<path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7"/>',sync:'<path d="M3 11a9 9 0 0 1 15-6l3 3m0-5v5h-5M21 13a9 9 0 0 1-15 6l-3-3m0 5v-5h5"/>',menu:'<path d="M4 6h16M4 12h16M4 18h16"/>',"relation-tree":'<circle cx="12" cy="5" r="2.75"/><path d="M12 8v3.5M5 16v-2.5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2V16"/><circle cx="5" cy="19" r="2.75"/><circle cx="19" cy="19" r="2.75"/>',outline:'<path d="M8 6h12M12 12h8M8 18h12M4 6h.01M8 12h.01M4 18h.01"/>',plus:'<path d="M5 12h14M12 5v14"/>',"corner-up-left":'<path d="m9 14-5-5 5-5"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/>',x:'<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',"chevrons-in":'<path d="m7 3 5 5 5-5M7 21l5-5 5 5"/>',"more-vertical":'<circle cx="12" cy="5" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="12" cy="19" r="1"/>',pencil:'<path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/><path d="m15 5 4 4"/>',eye:'<path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/>',layers:'<path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/>',undo:'<path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/>',search:'<circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/>',link:'<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M8 12h8M12 8v8"/>',jump:'<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>',"list-checks":'<path d="m3 17 2 2 4-4"/><path d="m3 7 2 2 4-4"/><path d="M13 6h8"/><path d="M13 12h8"/><path d="M13 18h8"/>',check:'<path d="M20 6 9 17l-5-5"/>',filter:'<polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/>',star:'<polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>',"arrow-up":'<path d="M12 3 4 11h5v9h6v-9h5z"/>',"arrow-left":'<path d="m12 19-7-7 7-7"/><path d="M19 12H5"/>',tag:'<path d="M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z"/><circle cx="7.5" cy="7.5" r=".5" fill="currentColor"/>',sliders:'<path d="M21 4h-7M10 4H3M21 12h-9M8 12H3M21 20h-5M12 20H3M14 2v4M8 10v4M16 18v4"/>',info:'<circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/>'};function O(e,t=18){let r=Gc[e];return r?`<svg viewBox="0 0 24 24" width="${t}" height="${t}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${r}</svg>`:""}var C={localPrefs:{theme:"dark",darkGradeStyle:"s3",fontSize:16,letterSpacing:0,treeZoomMax:100,treeZoomMin:50,fontFamily:"",customCss:"",diaryFolderId:"",audioAutoplay:!0,videoAutoplay:!0,confirmDelete:!1,confirmZoneDelete:!0,confirmTodoReset:!0,showHardRating:!0,showEasyRating:!0},pendingAttachment:null,treeWindow:null,treePicker:null,zoneFocus:null,zoneRequest:0,pendingViewSelection:null,browseWindow:null,chosenFolder:null},pe={showToast:()=>{},render:()=>{},renderOverlays:()=>{},loadDecks:async()=>{},libraryAdmin:()=>null,libraryDialog:()=>null};function w(e,t){pe.showToast(e,t)}function x(){pe.render()}function q(){pe.renderOverlays()}function Q(e){return pe.loadDecks(e)}function te(e,t,r){return pe.libraryAdmin(e,t,r)}function Y(e,t){return pe.libraryDialog(e,t)}var Aa="kn.createPins.v1",Ma=["title","content","answer","tagsText"];function Pa(){let e={title:!1,content:!1,answer:!1,tagsText:!1,values:{title:"",content:"",answer:"",tagsText:""}};try{let t=JSON.parse(localStorage.getItem(Aa)||"null");for(let r of Ma)t?.[r]!==!0||typeof t.values?.[r]!="string"||(e[r]=!0,e.values[r]=t.values[r])}catch{}return e}function it(e,t,r=!1){let s=Ma.find(o=>o===t),i=e.createSheet;if(!s||!i||s==="answer"&&i.kind!=="cloze")return;let a=e.pinnedCreate;if(r&&(a[s]=!a[s]),!(!r&&!a[s])){a.values[s]=a[s]?String(i[s]??""):"";try{localStorage.setItem(Aa,JSON.stringify(a))}catch{w("固定内容未能保存到本机。")}}}var qe={};for(let[e,t]of Object.entries({todo:"待办树",review:"复习树",system:"体系树"})){let r=e==="todo",s=e==="review",i=s?"牌组":"文件夹";qe[`${e}.blank`]={title:t+"空白处",labels:{create:"新建"+i}},qe[`${e}.folder`]={title:t+i,labels:{create:"新建卡片",browse:"浏览卡片",...!r&&{triage:"遍历整理"},...e==="system"?{graph:"局部图谱"}:{study:s?"开始复习":"开始待办"},rename:"重命名",newChild:"新建子"+i,...e!=="system"&&{settings:s?"牌组选项":"文件夹设置"},stats:"统计",removeSingle:r?"仅删除文件夹":"取消分类",remove:r?"删除整个文件夹":"取消所有分类",...r&&{clear:"清空"}}}}for(let[e,t]of Object.entries({topic:"主题",material:"提取",cloze:"检测卡"}))qe[e]={title:"树中"+t,labels:{view:"查看卡片",edit:"编辑",todoEval:"待办评价",memory:"关联树",...e==="cloze"&&{pause:"待办暂停／恢复复习"},hold:"留存判断／取消留存判断",relate:"添加关联卡片",...e==="material"&&{attachSystem:"加入体系…"},move:"调整…",removeSingle:"仅删除此卡",remove:"删除全部卡片"}};qe.browser={title:"浏览卡片",labels:{focusTodo:"在待办树聚焦",enrollReview:"加入复习",todoEval:"待办评价",tagAdd:"加标签",tagRemove:"去标签",hold:"留存判断／取消留存判断",move:"移至",delete:"删除"}};qe["browse.batch"]={title:"浏览多选批处理",labels:{todoEval:"待办评价",tagAdd:"加标签",tagRemove:"去标签",hold:"留存判断",unhold:"取消留存",move:"移至",delete:"删除"}};qe.relation={title:"关联树",labels:{open:"打开",focusTodo:"在待办树聚焦",cardInfo:"卡片信息",addPrereq:"添加先修卡片",direct:"定向直属卡片",addRelated:"添加关联卡片",convertTopic:"转换为主题",convertMaterial:"转换为提取",convertCloze:"转换为检测卡",remove:"仅移除当前关联"}};for(let[e,t]of Object.entries({image:"图片",video:"视频",audio:"音频",file:"附件"}))qe[`asset.${e}`]={title:t,labels:{edit:"编辑"+t,replace:"更换附件"}};function Us(e,t){let r=Object.keys(qe[t].labels),s=e?.[t],i=a=>Array.isArray(a)?a.filter(o=>r.includes(o)):[];return{order:[...new Set([...i(s?.order),...r])],hidden:new Set(i(s?.hidden))}}function Te(e,t,r,s=!1){if(!Object.prototype.hasOwnProperty.call(qe,t)||!e?.[t])return r;let{order:i,hidden:a}=Us(e,t),o=({action:c})=>s&&c==="remove"?"clear":c==="unhold"?"hold":c,l=c=>i.includes(o(c))?i.indexOf(o(c)):i.length;return r.filter(c=>!a.has(o(c))).sort((c,d)=>l(c)-l(d))}function Jc(e,t,r,s=0){let i={...e};if(r==="reset")return delete i[t],i;let{order:a,hidden:o}=Us(e,t),l=a[s];if(!l)return i;if(r==="toggle")o.has(l)?o.delete(l):o.add(l);else{let c=s+(r==="up"?-1:1);if(!a[c])return i;[a[s],a[c]]=[a[c],l]}return i[t]={order:a,hidden:[...o]},i}var zn="todo.folder";function qa(e){let{order:t,hidden:r}=Us(e,zn);return`<div class="settings-group drawer-prefs">
+<div class="settings-group-title">长按菜单自定义<button type="button" data-layout="reset">恢复当前菜单默认布局</button></div>
+<label class="settings-row">使用场景<select id="layout-scene">${Object.entries(qe).map(([s,i])=>`<option value="${s}" ${s===zn?"selected":""}>${i.title}</option>`).join("")}</select></label>
+<div class="drawer-pref-list">${t.map((s,i)=>{let a=qe[zn].labels[s];return`<div class="drawer-pref-row">
+<button type="button" class="btn-flat" data-layout="up" data-index="${i}" aria-label="上移${a}" ${i?"":"disabled"}>上移</button>
+<button type="button" class="btn-flat" data-layout="down" data-index="${i}" aria-label="下移${a}" ${i===t.length-1?"disabled":""}>下移</button>
+<label><span>${a}</span><input type="checkbox" data-layout="toggle" data-index="${i}" ${r.has(s)?"":"checked"}></label>
+</div>`}).join("")}</div></div>`}function Da(e,t,r,s){let i=e.querySelector("#layout-scene");i&&(i.onchange=()=>{zn=i.value,s()},e.querySelectorAll("[data-layout]").forEach(a=>{a.onclick=()=>{let o=e.querySelector(".scroll-area")?.scrollTop||0;r({menuLayouts:Jc(t,zn,a.dataset.layout||"toggle",Number(a.dataset.index))}),s();let l=e.querySelector(".scroll-area");l&&(l.scrollTop=o)}}))}var Z={async req(e,t={}){let r=await fetch(e,{headers:{"Content-Type":"application/json"},...t}),s=await r.json().catch(()=>({}));if(!r.ok)throw new Error(s.error||`请求失败 (${r.status})`);return s},decks:()=>Z.req("/api/decks"),deckCards:e=>Z.req(`/api/decks/${encodeURIComponent(e)}/cards`),browseCards:(e={})=>{let t=new URLSearchParams;e.scope&&t.set("scope",e.scope),e.containerId&&e.containerId!=="__all__"?t.set("containerId",e.containerId):e.deckId&&e.deckId!=="__all__"&&t.set("deckId",e.deckId),e.query&&t.set("q",e.query),e.afterUpdated!=null&&e.afterUpdated!==""&&t.set("afterUpdated",String(e.afterUpdated)),e.afterNid!=null&&e.afterNid!==""&&t.set("afterNid",String(e.afterNid)),e.limit&&t.set("limit",String(e.limit));let r=t.toString();return Z.req(r?`/api/browse?${r}`:"/api/browse")},scaleTreePage:(e={})=>{let t=new URLSearchParams;return e.zone&&t.set("zone",e.zone),e.containerId&&t.set("containerId",e.containerId),e.parentId&&t.set("parentId",e.parentId),e.sortMode&&t.set("sortMode",e.sortMode),e.afterSort!=null&&e.afterSort!==""&&t.set("afterSort",String(e.afterSort)),e.afterTitle&&t.set("afterTitle",e.afterTitle),e.afterNid!=null&&e.afterNid!==""&&t.set("afterNid",String(e.afterNid)),e.limit&&t.set("limit",String(e.limit)),Z.req(`/api/scale/tree?${t.toString()}`)},batchCards:e=>Z.req("/api/cards/batch",{method:"POST",body:JSON.stringify(e)}),previewSelectiveExport:e=>Z.req("/api/transfer/preview",{method:"POST",body:JSON.stringify(e||{})}),reloadSnapshot:()=>Z.req("/api/transfer/reload",{method:"POST",body:JSON.stringify({})}),startStudy:e=>Z.req("/api/study/start",{method:"POST",body:JSON.stringify({deckId:e})}),againDependents:e=>Z.req("/api/study/again-dependents",{method:"POST",body:JSON.stringify(e)}),grade:e=>Z.req("/api/study/grade",{method:"POST",body:JSON.stringify(e)}),pauseActive:e=>Z.req("/api/study/pause",{method:"POST",body:JSON.stringify(e)}),buryActive:e=>Z.req("/api/study/bury",{method:"POST",body:JSON.stringify(e)}),setHold:e=>Z.req("/api/study/hold",{method:"POST",body:JSON.stringify(e)}),undo:e=>Z.req("/api/study/undo",{method:"POST",body:JSON.stringify({sessionId:e})}),cardDetail:e=>Z.req(`/api/cards/${encodeURIComponent(e)}`),cardHistory:(e,t="all")=>Z.req(`/api/cards/${encodeURIComponent(e)}/history?category=${encodeURIComponent(t)}`),saveCard:(e,t)=>Z.req(`/api/cards/${encodeURIComponent(e)}/save`,{method:"POST",body:JSON.stringify(t)}),setCardPaused:(e,t)=>Z.req(`/api/cards/${encodeURIComponent(e)}/pause`,{method:"POST",body:JSON.stringify(t)}),setCardPriority:(e,t)=>Z.req(`/api/cards/${encodeURIComponent(e)}/priority`,{method:"POST",body:JSON.stringify(t)}),setCardBuried:(e,t)=>Z.req(`/api/cards/${encodeURIComponent(e)}/bury`,{method:"POST",body:JSON.stringify(t)}),setCardDue:(e,t)=>Z.req(`/api/cards/${encodeURIComponent(e)}/due`,{method:"POST",body:JSON.stringify(t)}),resetCardTodo:(e,t)=>Z.req(`/api/cards/${encodeURIComponent(e)}/reset-todo`,{method:"POST",body:JSON.stringify(t||{})}),resetCardReview:(e,t)=>Z.req(`/api/cards/${encodeURIComponent(e)}/reset-review`,{method:"POST",body:JSON.stringify(t||{})}),clearCardAlgorithm:(e,t)=>Z.req(`/api/cards/${encodeURIComponent(e)}/clear-algorithm`,{method:"POST",body:JSON.stringify(t||{})}),changeCardKind:(e,t,r)=>Z.req(`/api/cards/${encodeURIComponent(e)}/kind`,{method:"POST",body:JSON.stringify({kind:t,...r||{}})}),setRelatedEdge:e=>Z.req("/api/relations/related",{method:"POST",body:JSON.stringify(e)}),removeRelatedEdge:e=>Z.req("/api/relations/related/remove",{method:"POST",body:JSON.stringify(e)}),setPrerequisite:e=>Z.req("/api/relations/prerequisite",{method:"POST",body:JSON.stringify(e)}),linkHighlight:e=>Z.req("/api/cards/link-highlight",{method:"POST",body:JSON.stringify(e)}),addReadingPoint:e=>Z.req("/api/cards/reading-point/add",{method:"POST",body:JSON.stringify(e)}),removeReadingPoint:e=>Z.req("/api/cards/reading-point/remove",{method:"POST",body:JSON.stringify(e)}),listLinkTargets:e=>Z.req(`/api/cards/${encodeURIComponent(e.cardId)}/link-targets?kind=${encodeURIComponent(e.kind||"all")}`),allTags:()=>Z.req("/api/tags"),getSettings:()=>Z.req("/api/settings"),saveSettings:e=>Z.req("/api/settings",{method:"POST",body:JSON.stringify(e)}),openDiary:e=>Z.req("/api/diary/open",{method:"POST",body:JSON.stringify(e||{})}),listLibraries:()=>Z.req("/api/libraries"),createLibrary:e=>Z.req("/api/libraries/create",{method:"POST",body:JSON.stringify({name:e})}),switchLibrary:e=>Z.req("/api/libraries/switch",{method:"POST",body:JSON.stringify({id:e})}),renameLibrary:(e,t)=>Z.req("/api/libraries/rename",{method:"POST",body:JSON.stringify({id:e,name:t})}),deleteLibrary:e=>Z.req("/api/libraries/delete",{method:"POST",body:JSON.stringify({id:e})}),memoryTree:(e,t)=>Z.req(`/api/cards/${encodeURIComponent(e)}/memory-tree?branch=${encodeURIComponent(t)}`),renderMd:(e,t)=>Z.req("/api/render",{method:"POST",body:JSON.stringify({content:e,answer:t})}),syncStatus:()=>Z.req("/api/sync/status"),syncConfig:e=>Z.req("/api/sync/config",{method:"POST",body:JSON.stringify(e)}),syncRun:(e=!1)=>Z.req("/api/sync/run",{method:"POST",body:JSON.stringify({full:e})}),syncDiscoverLan:()=>Z.req("/api/sync/discover"),syncProbePeers:()=>Z.req("/api/sync/probe"),resetDemo:()=>Z.req("/api/reset",{method:"POST"}),todoTree:()=>Z.req("/api/todo/tree"),startTodo:e=>Z.req("/api/todo/start",{method:"POST",body:JSON.stringify({folderId:e})}),todoAction:e=>Z.req("/api/todo/action",{method:"POST",body:JSON.stringify(e)}),todoUndo:e=>Z.req("/api/todo/undo",{method:"POST",body:JSON.stringify({sessionId:e})}),systemTree:()=>Z.req("/api/system/tree"),createCard:e=>Z.req("/api/cards/create",{method:"POST",body:JSON.stringify(e)}),removeCard:e=>Z.req("/api/cards/remove",{method:"POST",body:JSON.stringify({id:e})})},v=window.KasaneriOfflineApi||Z;function cn(e=document){v.fitAppbars?.(e)}var Wc=9007199254740991n,Uc=18446744073709551615n,Oa="\\t\\n\\u000b\\f\\r \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000",Yc=new RegExp(`^[${Oa}]+|[${Oa}]+$`,"g");function Pr(e){return e.replace(Yc,"")}function Xc(e,t,r){let s=typeof globalThis<"u"?globalThis.KasaneriCore:void 0;if(!s||typeof s.domainCallJson!="function")return;let i={desired:e,existing:t};r!==void 0&&(i.maxLength=r);let a=JSON.parse(s.domainCallJson(JSON.stringify({op:"uniqueName",args:i})));if(!a.ok)throw new Error(a.error?.message||"Rust 核心调用失败：uniqueName");return a.data}function Ha(e,t){if(!Number.isFinite(t))return e;let r=0,s="";for(let i of e){if(i.length>t-r)return s;r+=i.length,s+=i}return s}function Ys(e){if(!e.endsWith(")"))return null;let t=e.slice(0,-1),r=t.lastIndexOf("(");if(r<0)return null;let s=t.slice(r+1);return/^[0-9]+$/.test(s)?{base:t.slice(0,r),digits:s}:null}function Qc(e){if(e===null)return 2n;let t=BigInt(e)+1n;return t>=2n&&t<=Wc?t:2n}function ed(e,t,r,s){if(t===0)return null;let i=Pr(Ha(Pr(e),t));if(!s(i))return i;let a=Ys(i),o=a?a.base:i,l=Qc(a?a.digits:null);for(let c=0;c<=r;c+=1){let d=l+BigInt(c);if(d>Uc)return null;let u=`(${d})`,b=t-u.length;if(!(b>=0))return null;let f=`${Ha(o,b)}${u}`;if(!s(f))return f}return null}function td(e,t){let r=e.toLowerCase(),s=Xc(r,t.map(o=>o.toLowerCase()));if(s===void 0)return;if(s===r)return e;let i=Ys(s);if(!i)return e;let a=Ys(e);return`${a?a.base:e}(${i.digits})`}function nd(e,t){let r=new Set(t.map(i=>i.toLowerCase()));return ed(e,Number.POSITIVE_INFINITY,r.size,i=>r.has(i.toLowerCase()))??Pr(e)}function qr(e,t){let r=[...t],s=Pr(e),i=td(s,r);return i!==void 0?i:nd(e,r)}function Dr(e){let t=te("retentionRead",e),r=[["snapshotHours","单文件快照保留小时数",87600],["archiveDays","自动存档保留天数",3650],["protectionCount","操作前存档最少保留份数",1e3]],s=Y('<strong>历史保留范围</strong><small>仅对本库生效。每天按 24 小时计算，与学习日无关。缩短保留范围后，下次清理将删除过期历史。回收站天数在回收站内设置。</small><form><div role="alert"></div><footer><button type="button" class="btn-flat">取消</button><button type="submit">保存</button></footer></form>'),i=s.querySelector("form");for(let[c,d,u]of r){let b=document.createElement("label"),f=document.createElement("input");Object.assign(f,{type:"number",name:c,required:!0,min:"1",max:String(u),step:"1",value:String(t[c])}),b.append(d,f),i.insertBefore(b,i.querySelector("[role=alert]"))}let a=document.createElement("input"),o=document.createElement("label");a.type="time",a.required=!0;let l=new Date().getTimezoneOffset();a.valueAsNumber=((t.archiveDayStartMinutes??0)-l+1440)%1440*6e4,o.append("存档日分界时间",a),i.insertBefore(o,i.querySelector("[role=alert]")),i.querySelector("button").onclick=()=>s.close(),i.onsubmit=c=>{c.preventDefault();try{let d=Object.fromEntries(r.map(([u])=>[u,i.elements.namedItem(u).valueAsNumber]));te("retentionSave",e,JSON.stringify({...d,archiveDayStartMinutes:(a.valueAsNumber/6e4+l+1440)%1440})),s.close(),w("保留范围已保存")}catch(d){i.querySelector("[role=alert]").textContent=d instanceof Error?d.message:String(d)}}}function Ke(e,t,r,s=450){let i=null,a=!1,o=!1,l=0,c=0,d=()=>{o=!1,i&&(clearTimeout(i),i=null)},u=()=>{d(),!(a||t())&&(a=!0,r())};return e.addEventListener("pointerdown",b=>{let f=b;f.pointerType==="mouse"&&f.button!==0||(a=!1,d(),!t()&&(o=!0,l=f.clientX||0,c=f.clientY||0,i=setTimeout(u,s)))}),e.addEventListener("pointermove",b=>{if(!o)return;let f=b;Math.hypot((f.clientX||0)-l,(f.clientY||0)-c)>12&&d()}),e.addEventListener("pointerup",d),e.addEventListener("pointercancel",d),e.addEventListener("contextmenu",b=>{b.preventDefault(),o&&!a&&!t()&&u()}),e.addEventListener("touchend",b=>{a&&b.cancelable&&b.preventDefault()},{passive:!1}),{consumeLongPress(){return a?(a=!1,!0):!1}}}async function jn(e){if(e)try{C.zoneRequest++,C.zoneFocus=null,n.browseSelectMode=!1,n.screen="todo";let t=n.todoData||await v.todoTree();if(n.todoData=t,t?.lazyTree){await _n("todo",e,t);let a=Array.isArray(t.cards)?t.cards:[],o=new Set((t.folders||[]).map(d=>d.id)),l=a.find(d=>d.id===e),c=0;for(;l?.parentId&&!o.has(l.parentId)&&c<12;){c+=1;let d=String(l.parentId);a.some(u=>u.id===d)||await _n("todo",d,t),l=a.find(u=>u.id===d)}Hr("todo")}let{nodes:r}=Ee(),s=r.get(e)?.parentId||null,i=new Set;for(;s&&!i.has(s);)i.add(s),n.collapsedTodoFolders.delete(s),s=r.get(s)?.parentId||null;n.selectedTodoId=e,n.revealNodeId=e,x(),ie()&&ze()}catch(t){w(String(t instanceof Error?t.message:t))}}function Or(e,t,r){let s=(n.browseCards||[]).find(f=>f.id===e),i=s?.title||t||"未命名",a=s?.status==="hold",o=!a&&s?.status!=="completed"&&s?.status!=="buried"&&!(s?.kind==="cloze"&&s?.status!=="paused"&&s?.status!=="push"&&s?.status!=="unscheduled"),l=s?.kind==="cloze"&&!a&&(s?.status==="paused"||s?.status==="unscheduled"||s?.status==="completed"),c=a?"unhold":"hold",d=a?"取消留存":"留存判断",u=Te(C.localPrefs.menuLayouts,"browser",[{action:"focusTodo",label:"在待办树聚焦"},...l?[{action:"enrollReview",label:"加入复习"}]:[],...o?[{action:"todoEval",label:"待办评价"}]:[],{action:"tagAdd",label:"加标签"},{action:"tagRemove",label:"去标签"},{action:c,label:d},{action:"move",label:"移至"},{action:"delete",label:"删除"}]),b=Y(`<div class="dialog-title">${m(i)}</div>
+<div class="dialog-list">
+       ${u.map(({action:f,label:g},$)=>{let I=f==="delete";return`${I&&$?'<div class="menu-sep"></div>':""}<button type="button" class="menu-item${I?" is-danger":""}" data-browse-menu="${f}">${g}</button>`}).join("")||'<div class="empty-hint">暂无可显示的操作</div>'}
+     </div>`);b?.classList?.add("menu-dialog"),b?.querySelectorAll?.("[data-browse-menu]")?.forEach(f=>{f.addEventListener("click",()=>{let g=f.getAttribute("data-browse-menu");b.close(),g==="focusTodo"?jn(e):g&&(n.browseSelected=new Set([e]),r(g))})})}var V={data:null,loading:!1,error:"",scope:"global",centerId:null,folderId:null,view:{scale:1,x:0,y:0},points:[],raf:0,laidFor:null};async function Pt(e=null,t=null){V.scope=e?"local":"global",V.centerId=e,V.folderId=e?null:t,V.data=null,V.error="",n.screen="graph",n.drawerOpen=!1,x();try{let r=new URLSearchParams({scope:V.scope,depth:"2"});e&&r.set("centerId",e),V.folderId&&r.set("folderId",V.folderId);let s=await fetch(`/api/graph?${r.toString()}`).then(async i=>{let a=await i.json().catch(()=>({}));if(!i.ok)throw new Error(a.error||`加载失败 (${i.status})`);return a});V.data=s,V.view={scale:1,x:0,y:0},x()}catch(r){V.error=String(r.message||r),x()}}function Na(e,t,r){return{x:e.x*V.view.scale+t/2+V.view.x,y:e.y*V.view.scale+r/2+V.view.y}}function Ba(){let e=V.data,t=e?`${e.nodes.length} 张 · ${e.edges.length} 条关系`:"";return`
     <div class="appbar">
-      <button type="button" class="ab-btn" id="btn-drawer" title="菜单">${svgIcon('menu', 20)}</button>
-      <div class="ab-title">待办</div>
-      <div class="abbar-right">
-        <button type="button" class="ab-btn" id="btn-todo-add" title="新建待办卡片">${svgIcon('plus', 20)}</button>
-        <button type="button" class="ab-btn" id="btn-relation-tree" title="关系树" aria-label="关系树">${svgIcon('relation-tree', 20)}</button>
-        <button type="button" class="ab-btn ab-btn-zone" id="btn-zone-switch" title="切换区域">
-          <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/></svg>
+<button type="button" class="ab-btn" id="btn-graph-back" title="返回体系">${O("corner-up-left",20)}</button>
+<div class="ab-title">图谱</div>
+<div class="abbar-right">
+<button type="button" class="ab-btn" id="btn-graph-scope" title="切换全库 / 局部">
+          ${V.folderId?"子集":V.scope==="local"?"局部":"全库"}
         </button>
-      </div>
-    </div>
-    <div class="scroll-area has-toolbar">
-      <div class="tree-header">
-        <span class="tree-header-title">待办树</span>
-        <button type="button" class="tree-header-btn" id="btn-todo-collapse" title="全部折叠">${svgIcon('chevrons-in', 17)}</button>
-      </div>
-      <div class="zone-tree-list mobile-tree">
-        ${shown.length ? shown.join('') + more : '<div class="empty-hint">暂无待办卡片</div>'}
-      </div>
-    </div>
-    <nav class="todo-toolbar" aria-label="待办操作">
-      <button type="button" data-todo-bar="view">查看</button>
-      <button type="button" data-todo-bar="move">移至</button>
-      <button type="button" data-todo-bar="study">待办</button>
-    </nav>
-    ${zoneSheet}
-  `;
-}
-
-/* ===== 0.5 待办阅读界面（Todo Study） ===== */
-function renderTodoStudyScreen() {
-  const snap = state.todoSnapshot;
-  const item = snap?.item;
-  if (!item) {
-    return `
-      <div class="appbar">
-        <button type="button" class="ab-btn" id="btn-todo-back" title="返回待办">${svgIcon('corner-up-left', 20)}</button>
-        <div class="ab-title">待办阅读</div>
-      </div>
-      <div class="scroll-area">
-        <div class="done-card">
-          <div class="done-icon">✓</div>
-          <div class="done-title">当前待办队列已完成</div>
-          <div class="done-sub">已处理 ${snap?.completed ?? 0} 张卡片</div>
-          <button type="button" class="primary-btn" id="btn-todo-back-main">返回待办</button>
-        </div>
-      </div>
-    `;
-  }
-  const card = item.card || item;
-  const readDays = item.pushPreview?.readDays;
-  const laterDays = item.pushPreview?.laterDays;
-  return `
-    <div class="appbar">
-      <button type="button" class="ab-btn" id="btn-todo-back" title="返回待办">${svgIcon('corner-up-left', 20)}</button>
-      <div class="ab-title">待办阅读（剩 ${snap.remaining ?? 1}）</div>
-      ${snap.canUndo ? `<button type="button" class="ab-btn" id="btn-todo-undo" title="撤销">${svgIcon('undo', 18)}</button>` : ''}
-      <button type="button" class="ab-btn" id="btn-todo-memory" title="记忆树">${svgIcon('layers', 18)}</button>
-      <button type="button" class="ab-btn" id="btn-todo-edit" title="编辑卡片">${svgIcon('pencil', 18)}</button>
-    </div>
-    <div class="scroll-area review-scroll">
-      <div class="review-card-body">
-        <div class="todo-study-head">
-          <span class="zone-kind-tag kind-${esc(card.kind)}">${kindLabel(card.kind)}</span>
-          <h2 class="todo-study-title">${esc(card.title)}</h2>
-        </div>
-        <div class="md-content">${item.contentHtml || ''}</div>
-        ${item.answerHtml ? `<hr class="anki-answer-hr" /><div class="md-content">${item.answerHtml}</div>` : ''}
-      </div>
-    </div>
-    <div class="todo-action-bar">
-      <button type="button" class="todo-act-btn" data-todo-act="later">
-        <span class="todo-act-label">稍后</span>
-        ${laterDays ? `<span class="todo-act-sub">${laterDays}天</span>` : ''}
-      </button>
-      <button type="button" class="todo-act-btn" data-todo-act="bury">
-        <span class="todo-act-label">搁置</span>
-        <span class="todo-act-sub">次日</span>
-      </button>
-      <button type="button" class="todo-act-btn is-primary" data-todo-act="read">
-        <span class="todo-act-label">已读</span>
-        ${readDays ? `<span class="todo-act-sub">${readDays}天</span>` : ''}
-      </button>
-    </div>
-  `;
-}
-
-/** 待办区与待办阅读页的交互绑定。 */
-function bindTodoEvents() {
-  // 待办区交互
-  appEl.querySelector('#btn-todo-add')?.addEventListener('click', () => {
-    handleQuickCreateCard('todo');
-  });
-  appEl.querySelectorAll('[data-todo-start]').forEach((btn) => {
-    btn.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      void startTodoStudy(btn.getAttribute('data-todo-start'));
-    });
-  });
-  appEl.querySelector('#btn-todo-back')?.addEventListener('click', () => void switchZone('todo'));
-  appEl.querySelector('#btn-todo-back-main')?.addEventListener('click', () => void switchZone('todo'));
-  appEl.querySelector('#btn-todo-undo')?.addEventListener('click', () => void handleTodoUndo());
-  appEl.querySelector('#btn-todo-memory')?.addEventListener('click', () => {
-    const card = state.todoSnapshot?.item?.card || state.todoSnapshot?.item;
-    if (card?.id) openMemoryTree(card.id, card.title, 'prerequisite');
-  });
-  appEl.querySelector('#btn-todo-edit')?.addEventListener('click', () => {
-    const card = state.todoSnapshot?.item?.card || state.todoSnapshot?.item;
-    if (card?.id) openCardEditById(card.id);
-  });
-  appEl.querySelectorAll('[data-todo-act]').forEach((btn) => {
-    btn.addEventListener('click', () => void handleTodoAction(btn.getAttribute('data-todo-act')));
-  });
-
-  appEl.querySelectorAll('[data-todo-bar]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const action = btn.getAttribute('data-todo-bar');
-      const id = state.selectedTodoId;
-      if (action === 'view') {
-        if (!id) return showToast('先选中一张卡片');
-        if (appEl.querySelector(`[data-tree-node="${id}"]`)?.getAttribute('data-kind') === 'folder')
-          return showToast('文件夹请双击展开或收起');
-        void openCardView(id);
-        return;
-      }
-      if (action === 'move') return beginMove();
-      if (action === 'study') {
-        const selectedIsFolder =
-          id && appEl.querySelector(`[data-tree-node="${id}"]`)?.getAttribute('data-kind') === 'folder';
-        void startTodoStudy(selectedIsFolder ? id : '__all__');
-      }
-    });
-  });
-  appEl.querySelector('[data-todo-more]')?.addEventListener('click', () => {
-    state.todoRowLimit += 300;
-    render();
-  });
-
-  appEl.querySelector('#btn-todo-collapse')?.addEventListener('click', () => {
-    const { children } = buildTodoTree();
-    const all = [];
-    const walkAll = (parentId) => {
-      for (const node of children.get(parentId) || []) {
-        if ((children.get(node.id) || []).length) all.push(node.id);
-        walkAll(node.id);
-      }
-    };
-    walkAll(null);
-    const collapseAll = all.some((id) => !state.collapsedTodoFolders.has(id));
-    state.collapsedTodoFolders = new Set(collapseAll ? all : []);
-    render();
-  });
-}
-
-// 体系区：提取卡目录树渲染与选中/移动交互
-
-/* ===== 0.8 体系区首页（System） ===== */
-function renderSystemScreen() {
-  const { totals, containers, cards } = state.systemData;
-  const nodes = new Map();
-  for (const c of containers) {
-    nodes.set(c.id, { id: c.id, kind: 'folder', title: c.title, parentId: c.parentId || null, position: Number(c.position ?? 0), total: Number(c.count || 0) });
-  }
-  for (const card of cards) {
-    nodes.set(card.id, { id: card.id, kind: card.kind, title: card.title, parentId: card.containerId || null, position: Number(card.position ?? 0), total: 0 });
-  }
-  for (const node of nodes.values()) if (node.parentId && !nodes.has(node.parentId)) node.parentId = null;
-  const children = new Map();
-  for (const node of nodes.values()) {
-    const list = children.get(node.parentId) || [];
-    list.push(node);
-    children.set(node.parentId, list);
-  }
-  for (const list of children.values()) list.sort((a, b) => a.position - b.position || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-
-  const { shown, remaining } = treePage(children, state.collapsedSystemFolders, state.selectedSystemId, state.systemRowLimit);
-  const more = remaining
-    ? `<button type="button" class="tree-more" data-system-more="1">还有 ${remaining} 项，点击继续展开</button>`
-    : '';
-  return `
-    <div class="appbar">
-      <button type="button" class="ab-btn" id="btn-drawer" title="菜单">${svgIcon('menu', 20)}</button>
-      <div class="ab-title">体系</div>
-      <div class="abbar-right">
-        <button type="button" class="ab-btn" id="btn-system-add" title="新建体系卡片">${svgIcon('plus', 20)}</button>
-        <button type="button" class="ab-btn" id="btn-relation-tree" title="关系树" aria-label="关系树">${svgIcon('relation-tree', 20)}</button>
-        <button type="button" class="ab-btn ab-btn-zone" id="btn-zone-switch" title="切换区域">
-          <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/></svg>
-        </button>
-      </div>
-    </div>
-    <div class="scroll-area has-toolbar">
-      <div class="tree-header">
-        <span class="tree-header-title">体系树</span>
-        <button type="button" class="tree-header-btn" id="btn-system-collapse" title="全部折叠">${svgIcon('chevrons-in', 17)}</button>
-      </div>
-      <div class="zone-tree-list mobile-tree">
-        ${shown.length ? shown.join('') + more : '<div class="empty-hint">暂无体系卡片</div>'}
-      </div>
-    </div>
-    <nav class="todo-toolbar" aria-label="体系操作">
-      <button type="button" data-system-bar="view">查看</button>
-      <button type="button" data-system-bar="move">移至</button>
-      <button type="button" data-system-bar="graph">图谱</button>
-    </nav>
-    ${renderZoneSheet()}
-  `;
-}
-
-/** 体系区的折叠、底部功能键与移动浮层绑定。 */
-function bindSystemEvents() {
-  appEl.querySelector('#btn-system-collapse')?.addEventListener('click', () => {
-    const all = (state.systemData.containers || []).map((c) => c.id);
-    const collapseAll = all.some((id) => !state.collapsedSystemFolders.has(id));
-    state.collapsedSystemFolders = new Set(collapseAll ? all : []);
-    render();
-  });
-  appEl.querySelectorAll('[data-system-bar]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const action = btn.getAttribute('data-system-bar');
-      const id = state.selectedSystemId;
-      // 图谱在没选中卡片时就是全库图谱
-      if (action === 'graph') return void openGraph(id || null);
-      if (!id) return showToast('先选中一张卡片');
-      if (action === 'view') {
-        if (appEl.querySelector(`[data-tree-node="${id}"]`)?.getAttribute('data-kind') === 'folder')
-          return showToast('文件夹请双击展开或收起');
-        return void openCardView(id);
-      }
-      if (action === 'move') return beginMove();
-    });
-  });
-  appEl.querySelector('[data-system-more]')?.addEventListener('click', () => {
-    state.systemRowLimit += 300;
-    render();
-  });
-  // 体系区交互
-  appEl.querySelector('#btn-system-add')?.addEventListener('click', () => {
-    handleQuickCreateCard('system');
-  });
-}
-
-// 体系区图谱：本地力导向布局画布、拖动与双指缩放、点击节点查看卡片
-
-const graph = {
-  data: null,
-  loading: false,
-  error: '',
-  scope: 'global',
-  centerId: null,
-  folderId: null,
-  view: { scale: 1, x: 0, y: 0 },
-  points: [],
-  raf: 0,
-  laidFor: null,
-};
-
-/** folderId 有值时只看该文件夹的子树图谱，centerId 有值时看某张卡的邻域。 */
-async function openGraph(centerId = null, folderId = null) {
-  graph.scope = centerId ? 'local' : 'global';
-  graph.centerId = centerId;
-  graph.folderId = centerId ? null : folderId;
-  graph.data = null;
-  graph.error = '';
-  state.screen = 'graph';
-  state.drawerOpen = false;
-  render();
-  try {
-    const params = new URLSearchParams({ scope: graph.scope, depth: '2' });
-    if (centerId) params.set('centerId', centerId);
-    if (graph.folderId) params.set('folderId', graph.folderId);
-    const data = await fetch(`/api/graph?${params.toString()}`).then(async (res) => {
-      const body = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(body.error || `加载失败 (${res.status})`);
-      return body;
-    });
-    graph.data = data;
-    graph.view = { scale: 1, x: 0, y: 0 };
-    render();
-  } catch (err) {
-    graph.error = String(err.message || err);
-    render();
-  }
-}
-
-/** 屏幕坐标换算：图坐标以画布中心为原点，先乘缩放再加平移。 */
-function graphToScreen(point, width, height) {
-  return {
-    x: point.x * graph.view.scale + width / 2 + graph.view.x,
-    y: point.y * graph.view.scale + height / 2 + graph.view.y,
-  };
-}
-
-function renderGraphScreen() {
-  const data = graph.data;
-  const counts = data ? `${data.nodes.length} 张 · ${data.edges.length} 条关系` : '';
-  return `
-    <div class="appbar">
-      <button type="button" class="ab-btn" id="btn-graph-back" title="返回体系">${svgIcon('corner-up-left', 20)}</button>
-      <div class="ab-title">图谱</div>
-      <div class="abbar-right">
-        <button type="button" class="ab-btn" id="btn-graph-scope" title="切换全库 / 局部">
-          ${graph.folderId ? '子集' : graph.scope === 'local' ? '局部' : '全库'}
-        </button>
-        <button type="button" class="ab-btn" id="btn-graph-reset" title="重新布局">↻</button>
-      </div>
-    </div>
-    <div class="graph-stage" id="graph-stage">
+<button type="button" class="ab-btn" id="btn-graph-reset" title="重新布局">↻</button>
+</div>
+</div>
+<div class="graph-stage" id="graph-stage">
       <canvas id="graph-canvas"></canvas>
-      ${
-        graph.error
-          ? `<div class="graph-hint">${esc(graph.error)}</div>`
-          : data && data.nodes.length === 0
-            ? '<div class="graph-hint">这个范围内还没有关联的卡片</div>'
-            : graph.loading || !data
-              ? '<div class="graph-hint">正在计算布局…</div>'
-              : ''
-      }
+      ${V.error?`<div class="graph-hint">${m(V.error)}</div>`:e&&e.nodes.length===0?'<div class="graph-hint">这个范围内还没有关联的卡片</div>':V.loading||!e?'<div class="graph-hint">正在计算布局…</div>':""}
     </div>
-    <div class="graph-legend">
-      <span><i class="g-dot g-nested"></i>直属</span>
-      <span><i class="g-dot g-related"></i>关联</span>
-      <span><i class="g-dot g-memory"></i>记忆</span>
-      <span class="graph-counts">${counts}</span>
-    </div>
-  `;
-}
-
-const GRAPH_COLORS = { nested: '#9aa0a6', related: '#3f7fdc', memory: '#8a5cf5' };
-
-/** 布局结束后把整张图缩放平移到视口中央，保证一屏能看到全貌。 */
-function fitGraphView() {
-  const stage = document.getElementById('graph-stage');
-  if (!stage || !graph.points.length) return;
-  const width = stage.clientWidth;
-  const height = stage.clientHeight;
-  let minX = Infinity;
-  let maxX = -Infinity;
-  let minY = Infinity;
-  let maxY = -Infinity;
-  for (const point of graph.points) {
-    minX = Math.min(minX, point.x);
-    maxX = Math.max(maxX, point.x);
-    minY = Math.min(minY, point.y);
-    maxY = Math.max(maxY, point.y);
-  }
-  const spanX = Math.max(1, maxX - minX);
-  const spanY = Math.max(1, maxY - minY);
-  const k = Math.min(1, Math.min((width - 150) / spanX, (height - 70) / spanY));
-  const cx = (minX + maxX) / 2;
-  const cy = (minY + maxY) / 2;
-  // 直接把坐标压进视口，视图缩放保持 1，用户还能在此基础上放大
-  for (const point of graph.points) {
-    point.x = (point.x - cx) * k;
-    point.y = (point.y - cy) * k;
-  }
-  graph.view = { scale: 1, x: 0, y: 0 };
-}
-
-function layoutGraph() {
-  const data = graph.data;
-  const stage = document.getElementById('graph-stage');
-  const width = stage?.clientWidth || 360;
-  const height = stage?.clientHeight || 560;
-  const nodes = data?.nodes || [];
-  const index = new Map(nodes.map((node, i) => [node.id, i]));
-  const radius = Math.min(width, height) * 0.34;
-
-  graph.points = nodes.map((node, i) => {
-    const angle = (i / Math.max(1, nodes.length)) * Math.PI * 2;
-    return {
-      ...node,
-      x: Math.cos(angle) * radius * (0.4 + 0.6 * Math.random()),
-      y: Math.sin(angle) * radius * (0.4 + 0.6 * Math.random()),
-      vx: 0,
-      vy: 0,
-    };
-  });
-
-  const edges = (data?.edges || [])
-    .map((edge) => ({ ...edge, a: index.get(edge.source), b: index.get(edge.target) }))
-    .filter((edge) => edge.a !== undefined && edge.b !== undefined);
-
-  let step = 0;
-  const tick = () => {
-    step += 1;
-    const points = graph.points;
-    for (let i = 0; i < points.length; i += 1) {
-      const p = points[i];
-      for (let j = i + 1; j < points.length; j += 1) {
-        const q = points[j];
-        let dx = p.x - q.x;
-        let dy = p.y - q.y;
-        const dist2 = dx * dx + dy * dy || 0.01;
-        if (dist2 > 64000) continue;
-        const force = 2600 / dist2;
-        dx *= force;
-        dy *= force;
-        p.vx += dx;
-        p.vy += dy;
-        q.vx -= dx;
-        q.vy -= dy;
-      }
-    }
-    for (const edge of edges) {
-      const p = points[edge.a];
-      const q = points[edge.b];
-      const dx = q.x - p.x;
-      const dy = q.y - p.y;
-      const dist = Math.hypot(dx, dy) || 0.01;
-      const force = (dist - 72) * 0.02;
-      const ux = (dx / dist) * force;
-      const uy = (dy / dist) * force;
-      p.vx += ux;
-      p.vy += uy;
-      q.vx -= ux;
-      q.vy -= uy;
-    }
-    for (const p of points) {
-      p.vx -= p.x * 0.012;
-      p.vy -= p.y * 0.012;
-      p.x = Math.max(-2400, Math.min(2400, p.x + Math.max(-12, Math.min(12, p.vx))));
-      p.y = Math.max(-2400, Math.min(2400, p.y + Math.max(-12, Math.min(12, p.vy))));
-      p.vx *= 0.82;
-      p.vy *= 0.82;
-    }
-    drawGraph();
-    if (step < 260) {
-      graph.raf = requestAnimationFrame(tick);
-      return;
-    }
-    fitGraphView();
-    drawGraph();
-  };
-  cancelAnimationFrame(graph.raf);
-  graph.raf = requestAnimationFrame(tick);
-}
-
-function drawGraph() {
-  const canvas = document.getElementById('graph-canvas');
-  const data = graph.data;
-  if (!canvas || !data) return;
-  const stage = canvas.parentElement;
-  const width = stage.clientWidth;
-  const height = stage.clientHeight;
-  const ratio = window.devicePixelRatio || 1;
-  if (canvas.width !== Math.round(width * ratio) || canvas.height !== Math.round(height * ratio)) {
-    canvas.width = Math.round(width * ratio);
-    canvas.height = Math.round(height * ratio);
-    canvas.style.width = `${width}px`;
-    canvas.style.height = `${height}px`;
-  }
-  const ctx = canvas.getContext('2d');
-  ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
-  ctx.clearRect(0, 0, width, height);
-
-  const pos = graph.points.map((point) => graphToScreen(point, width, height));
-  const index = new Map(graph.points.map((point, i) => [point.id, i]));
-
-  ctx.lineWidth = 1;
-  for (const edge of data.edges) {
-    const a = index.get(edge.source);
-    const b = index.get(edge.target);
-    if (a === undefined || b === undefined) continue;
-    ctx.strokeStyle = GRAPH_COLORS[edge.kind] || GRAPH_COLORS.related;
-    ctx.globalAlpha = 0.55;
-    ctx.beginPath();
-    ctx.moveTo(pos[a].x, pos[a].y);
-    ctx.lineTo(pos[b].x, pos[b].y);
-    ctx.stroke();
-  }
-  ctx.globalAlpha = 1;
-
-  const dark = document.body.dataset.theme === 'dark';
-  for (let i = 0; i < graph.points.length; i += 1) {
-    const point = graph.points[i];
-    const r = Math.min(11, 4 + Math.sqrt(point.degree || 0) * 1.6);
-    const isCenter = data.centerId === point.id;
-    ctx.beginPath();
-    ctx.arc(pos[i].x, pos[i].y, r, 0, Math.PI * 2);
-    ctx.fillStyle = isCenter ? '#8a5cf5' : dark ? '#c9ccd1' : '#6f7378';
-    ctx.fill();
-    if (isCenter || (point.degree || 0) >= 5 || graph.view.scale > 1.6) {
-      ctx.fillStyle = dark ? '#d6d9dd' : '#3c4043';
-      ctx.font = '11px system-ui, sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillText(point.title.slice(0, 8), pos[i].x, pos[i].y + r + 12);
-    }
-  }
-}
-
-function bindGraphEvents() {
-  const stage = document.getElementById('graph-stage');
-  if (!stage) return;
-  // 数据到齐或重新渲染时先重算布局；事件按当前 DOM 重新绑定（每次渲染都是新节点）
-  if (graph.data && graph.laidFor !== graph.data) {
-    graph.laidFor = graph.data;
-    graph.view = { scale: 1, x: 0, y: 0 };
-    layoutGraph();
-  }
-  if (graph.data && !graph.points.length) layoutGraph();
-
-  let dragging = false;
-  let lastX = 0;
-  let lastY = 0;
-  let moved = 0;
-  let pinch = 0;
-
-  stage.addEventListener('pointerdown', (ev) => {
-    dragging = true;
-    moved = 0;
-    lastX = ev.clientX;
-    lastY = ev.clientY;
-    stage.setPointerCapture(ev.pointerId);
-  });
-  stage.addEventListener('pointermove', (ev) => {
-    if (!dragging) return;
-    const dx = ev.clientX - lastX;
-    const dy = ev.clientY - lastY;
-    moved += Math.abs(dx) + Math.abs(dy);
-    graph.view.x += dx;
-    graph.view.y += dy;
-    lastX = ev.clientX;
-    lastY = ev.clientY;
-    drawGraph();
-  });
-  stage.addEventListener('pointerup', (ev) => {
-    dragging = false;
-    if (moved > 6 || !graph.data) return;
-    const rect = stage.getBoundingClientRect();
-    const px = ev.clientX - rect.left;
-    const py = ev.clientY - rect.top;
-    const width = stage.clientWidth;
-    const height = stage.clientHeight;
-    let hit = null;
-    for (const point of graph.points) {
-      const screen = graphToScreen(point, width, height);
-      const r = Math.min(11, 4 + Math.sqrt(point.degree || 0) * 1.6) + 10;
-      if (Math.hypot(screen.x - px, screen.y - py) <= r) {
-        hit = point;
-        break;
-      }
-    }
-    if (hit) openCardView(hit.id);
-  });
-  stage.addEventListener('wheel', (ev) => {
-    ev.preventDefault();
-    graph.view.scale = Math.max(0.4, Math.min(3, graph.view.scale * (ev.deltaY > 0 ? 0.92 : 1.08)));
-    drawGraph();
-  }, { passive: false });
-  stage.addEventListener('touchmove', (ev) => {
-    if (ev.touches.length !== 2) return;
-    ev.preventDefault();
-    const [a, b] = ev.touches;
-    const dist = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
-    if (pinch) graph.view.scale = Math.max(0.4, Math.min(3, graph.view.scale * (dist / pinch)));
-    pinch = dist;
-    drawGraph();
-  }, { passive: false });
-  stage.addEventListener('touchend', () => { pinch = 0; });
-
-  appEl.querySelector('#btn-graph-back')?.addEventListener('click', () => void switchZone('system'));
-  appEl.querySelector('#btn-graph-reset')?.addEventListener('click', () => {
-    graph.view = { scale: 1, x: 0, y: 0 };
-    layoutGraph();
-    fitGraphView();
-    drawGraph();
-  });
-  appEl.querySelector('#btn-graph-scope')?.addEventListener('click', () => {
-    const next = graph.scope === 'local' ? null : graph.centerId || state.selectedSystemId;
-    cancelAnimationFrame(graph.raf);
-    void openGraph(next || null, null);
-  });
-}
-
-// 复习区：牌组列表与牌组概览
-
-function renderDecksScreen() {
-  const { totals, decks } = state.deckData;
-  const { children } = buildDeckTree();
-
-  const rows = [];
-  const walk = (parentId, depth, ancestors) => {
-    const list = children.get(parentId) || [];
-    list.forEach((node, index) => {
-      const kids = children.get(node.id) || [];
-      const collapsed = state.collapsedDecks.has(node.id);
-      const last = index === list.length - 1;
-      rows.push(renderTreeRow(node, depth, kids.length > 0, collapsed, state.selectedDeckId === node.id, last, ancestors));
-      if (!collapsed) walk(node.id, depth + 1, [...ancestors, last]);
-    });
-  };
-  walk(null, 0, []);
-
-  return `
-    <div class="appbar">
-      <button type="button" class="ab-btn" id="btn-drawer" title="菜单">${svgIcon('menu', 20)}</button>
-      <div class="ab-title">复习</div>
-      <div class="abbar-right">
-        <button type="button" class="ab-btn" id="btn-deck-add" title="新建复习卡片">${svgIcon('plus', 20)}</button>
-        <button type="button" class="ab-btn" id="btn-relation-tree" title="关系树" aria-label="关系树">${svgIcon('relation-tree', 20)}</button>
-        <button type="button" class="ab-btn ab-btn-zone" id="btn-zone-switch" title="切换区域">
-          <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/></svg>
-        </button>
+<div class="graph-legend">
+<span><i class="g-dot g-nested"></i>直属</span>
+<span><i class="g-dot g-related"></i>关联</span>
+<span><i class="g-dot g-memory"></i>记忆</span>
+<span class="graph-counts">${t}</span>
+</div>
+  `}var Ra={nested:"#9aa0a6",related:"#3f7fdc",memory:"#8a5cf5"};function Fa(){let e=document.getElementById("graph-stage");if(!e||!V.points.length)return;let t=e.clientWidth,r=e.clientHeight,s=1/0,i=-1/0,a=1/0,o=-1/0;for(let f of V.points)s=Math.min(s,f.x),i=Math.max(i,f.x),a=Math.min(a,f.y),o=Math.max(o,f.y);let l=Math.max(1,i-s),c=Math.max(1,o-a),d=Math.min(1,Math.min((t-150)/l,(r-70)/c)),u=(s+i)/2,b=(a+o)/2;for(let f of V.points)f.x=(f.x-u)*d,f.y=(f.y-b)*d;V.view={scale:1,x:0,y:0}}function Rr(e,t,r){if(e.count===0){e.p=t,e.cx=t.x,e.cy=t.y,e.count=1;return}let s=e.count;if(e.cx=(e.cx*s+t.x)/(s+1),e.cy=(e.cy*s+t.y)/(s+1),e.count=s+1,r>=12)return;let i=a=>{let o=a.x>=e.mx?1:0,l=a.y>=e.my?2:0,c=o|l;e.kids||(e.kids=[null,null,null,null]);let d=e.kids[c];if(!d){let u=e.size*.5;d={mx:e.mx+(o?u*.5:-u*.5),my:e.my+(l?u*.5:-u*.5),size:u,cx:0,cy:0,count:0,p:null,kids:null},e.kids[c]=d}Rr(d,a,r+1)};if(e.p){let a=e.p;e.p=null,i(a)}i(t)}function Nr(e,t,r){if(!e||e.count===0||e.count===1&&e.p===t)return;let s=t.x-e.cx,i=t.y-e.cy,a=s*s+i*i||.01;if(a>64e3)return;if(!e.kids||e.size*e.size/a<r){let l=2600*e.count/a;t.vx+=s*l,t.vy+=i*l;return}let o=e.kids;for(let l=0;l<4;l+=1)o[l]&&Nr(o[l],t,r)}function Xs(){let e=V.data,t=document.getElementById("graph-stage"),r=t?.clientWidth||360,s=t?.clientHeight||560,i=e?.nodes||[],a=new Map(i.map((f,g)=>[f.id,g])),o=Math.min(r,s)*.34;V.points=i.map((f,g)=>{let $=g/Math.max(1,i.length)*Math.PI*2;return{...f,x:Math.cos($)*o*(.4+.6*Math.random()),y:Math.sin($)*o*(.4+.6*Math.random()),vx:0,vy:0}});let l=(e?.edges||[]).map(f=>({...f,a:a.get(f.source),b:a.get(f.target)})).filter(f=>f.a!==void 0&&f.b!==void 0),c=i.length>600?120:220,d=i.length>80,u=0,b=()=>{u+=1;let f=V.points;if(d){let g=1/0,$=-1/0,I=1/0,T=-1/0;for(let h=0;h<f.length;h+=1){let S=f[h];S.x<g&&(g=S.x),S.x>$&&($=S.x),S.y<I&&(I=S.y),S.y>T&&(T=S.y)}let p=Math.max(64,$-g,T-I)+16,y={mx:(g+$)*.5,my:(I+T)*.5,size:p,cx:0,cy:0,count:0,p:null,kids:null};for(let h=0;h<f.length;h+=1)Rr(y,f[h],0);for(let h=0;h<f.length;h+=1)Nr(y,f[h],.5625)}else for(let g=0;g<f.length;g+=1){let $=f[g];for(let I=g+1;I<f.length;I+=1){let T=f[I],p=$.x-T.x,y=$.y-T.y,h=p*p+y*y||.01;if(h>64e3)continue;let S=2600/h;p*=S,y*=S,$.vx+=p,$.vy+=y,T.vx-=p,T.vy-=y}}for(let g of l){let $=f[g.a],I=f[g.b],T=I.x-$.x,p=I.y-$.y,y=Math.hypot(T,p)||.01,h=(y-72)*.02,S=T/y*h,E=p/y*h;$.vx+=S,$.vy+=E,I.vx-=S,I.vy-=E}for(let g of f)g.vx-=g.x*.012,g.vy-=g.y*.012,g.x=Math.max(-2400,Math.min(2400,g.x+Math.max(-12,Math.min(12,g.vx)))),g.y=Math.max(-2400,Math.min(2400,g.y+Math.max(-12,Math.min(12,g.vy)))),g.vx*=.82,g.vy*=.82;if(at(),u<c){V.raf=requestAnimationFrame(b);return}Fa(),at()};cancelAnimationFrame(V.raf),V.raf=requestAnimationFrame(b)}function at(){let e=document.getElementById("graph-canvas"),t=V.data;if(!e||!t)return;let r=e.parentElement,s=r.clientWidth,i=r.clientHeight,a=window.devicePixelRatio||1;(e.width!==Math.round(s*a)||e.height!==Math.round(i*a))&&(e.width=Math.round(s*a),e.height=Math.round(i*a),e.style.width=`${s}px`,e.style.height=`${i}px`);let o=e.getContext("2d");o.setTransform(a,0,0,a,0,0),o.clearRect(0,0,s,i);let l=V.points,c=l.length,d=new Float64Array(c),u=new Float64Array(c);for(let L=0;L<c;L+=1){let M=Na(l[L],s,i);d[L]=M.x,u[L]=M.y}if(V._pointIndexFor!==l){let L=new Map;for(let M=0;M<c;M+=1)L.set(l[M].id,M);V._pointIndex=L,V._pointIndexFor=l}let b=V._pointIndex,f=24,g=-f,$=s+f,I=-f,T=i+f,p=new Map;for(let L of t.edges){let M=b.get(L.source),P=b.get(L.target);if(M===void 0||P===void 0)continue;let H=d[M],N=u[M],F=d[P],j=u[P];if(H<g&&F<g||H>$&&F>$||N<I&&j<I||N>T&&j>T)continue;let z=Ra[L.kind]||Ra.related,B=p.get(z);B||(B=[],p.set(z,B)),B.push(H,N,F,j)}o.lineWidth=1,o.globalAlpha=.55;for(let[L,M]of p){o.strokeStyle=L,o.beginPath();for(let P=0;P<M.length;P+=4)o.moveTo(M[P],M[P+1]),o.lineTo(M[P+2],M[P+3]);o.stroke()}o.globalAlpha=1;let y=document.body.dataset.theme==="dark",h=y?"#c9ccd1":"#6f7378",S=y?"#d6d9dd":"#3c4043",E=V.view.scale>1.6;o.font="11px system-ui, sans-serif",o.textAlign="center";for(let L=0;L<c;L+=1){let M=d[L],P=u[L];if(M<g||M>$||P<I||P>T)continue;let H=l[L],N=Math.min(11,4+Math.sqrt(H.degree||0)*1.6),F=t.centerId===H.id;o.beginPath(),o.arc(M,P,N,0,Math.PI*2),o.fillStyle=F?"#8a5cf5":h,o.fill(),(F||(H.degree||0)>=5||E)&&(o.fillStyle=S,o.fillText(H.title.slice(0,8),M,P+N+12))}}function za(){let e=document.getElementById("graph-stage");if(!e)return;V.data&&V.laidFor!==V.data&&(V.laidFor=V.data,V.view={scale:1,x:0,y:0},Xs()),V.data&&!V.points.length&&Xs();let t=!1,r=0,s=0,i=0,a=0;e.addEventListener("pointerdown",o=>{t=!0,i=0,r=o.clientX,s=o.clientY,e.setPointerCapture(o.pointerId)}),e.addEventListener("pointermove",o=>{if(!t)return;let l=o.clientX-r,c=o.clientY-s;i+=Math.abs(l)+Math.abs(c),V.view.x+=l,V.view.y+=c,r=o.clientX,s=o.clientY,at()}),e.addEventListener("pointerup",o=>{if(t=!1,i>6||!V.data)return;let l=e.getBoundingClientRect(),c=o.clientX-l.left,d=o.clientY-l.top,u=e.clientWidth,b=e.clientHeight,f=null;for(let g of V.points){let $=Na(g,u,b),I=Math.min(11,4+Math.sqrt(g.degree||0)*1.6)+10;if(Math.hypot($.x-c,$.y-d)<=I){f=g;break}}f&&ye(f.id)}),e.addEventListener("wheel",o=>{o.preventDefault(),V.view.scale=Math.max(.4,Math.min(3,V.view.scale*(o.deltaY>0?.92:1.08))),at()},{passive:!1}),e.addEventListener("touchmove",o=>{if(o.touches.length!==2)return;o.preventDefault();let[l,c]=o.touches,d=Math.hypot(l.clientX-c.clientX,l.clientY-c.clientY);a&&(V.view.scale=Math.max(.4,Math.min(3,V.view.scale*(d/a)))),a=d,at()},{passive:!1}),e.addEventListener("touchend",()=>{a=0}),k.querySelector("#btn-graph-back")?.addEventListener("click",()=>{ce("system")}),k.querySelector("#btn-graph-reset")?.addEventListener("click",()=>{V.view={scale:1,x:0,y:0},Xs(),Fa(),at()}),k.querySelector("#btn-graph-scope")?.addEventListener("click",()=>{let o=V.scope==="local"?null:V.centerId||n.selectedSystemId;cancelAnimationFrame(V.raf),Pt(o||null,null)})}function Br(){let{children:e}=lt(),t=Dt(e,n.collapsedDecks),r=ie()&&!C.treePicker,s=`
+    <div class="tree-header">
+<span class="tree-header-title">复习树</span>
+      ${dt("decks")}
+      <button type="button" class="tree-header-btn" id="btn-deck-collapse" title="全部折叠">${O("chevrons-in",17)}</button>
+</div>
+<div class="scroll-area tree-scroll-area">
+<div class="zone-tree-list mobile-tree">
+        ${t}
       </div>
-    </div>
-    <div class="scroll-area">
-      <div class="tree-header">
-        <span class="tree-header-title">记忆树</span>
-        <button type="button" class="tree-header-btn" id="btn-deck-collapse" title="全部折叠">${svgIcon('chevrons-in', 17)}</button>
-      </div>
-      <div class="zone-tree-list mobile-tree">
-        ${rows.length ? rows.join('') : '<div class="empty-hint">暂无牌组</div>'}
-      </div>
-    </div>
+</div>
     <nav class="todo-toolbar" aria-label="复习操作">
-      <button type="button" data-deck-bar="view">查看</button>
-      <button type="button" data-deck-bar="move">移至</button>
-      <button type="button" data-deck-bar="study">复习</button>
+<button type="button" data-deck-bar="view">查看</button>
+<button type="button" data-deck-bar="move">移至</button>
+<button type="button" data-deck-bar="study">${n.busy?"进入中":"复习"}</button>
     </nav>
-    ${renderZoneSheet()}
-  `;
-}
-
-/** 牌组层级：按 parentId 归树，顺序沿用接口返回顺序，文件夹计数换成牌组的 新/学/待复习 三色数字。 */
-function buildDeckTree() {
-  const { decks } = state.deckData;
-  const idSet = new Set(decks.map((d) => d.id));
-  const nodes = new Map();
-  decks.forEach((d, index) => {
-    nodes.set(d.id, {
-      id: d.id,
-      kind: 'folder',
-      title: d.title,
-      parentId: d.parentId && idSet.has(d.parentId) ? d.parentId : null,
-      position: index,
-      trailing: ankiCounts(d.counts || { new: 0, learning: 0, review: 0 }),
-    });
-  });
-  const children = new Map();
-  for (const node of nodes.values()) {
-    const list = children.get(node.parentId) || [];
-    list.push(node);
-    children.set(node.parentId, list);
-  }
-  for (const list of children.values()) list.sort((a, b) => a.position - b.position);
-  return { nodes, children };
-}
-
-/* ===== 2. 牌组概览（Anki StudyOptions） ===== */
-function renderOverviewScreen() {
-  const isAll = state.selectedDeckId === '__all__';
-  const target = isAll
-    ? state.deckData.totals
-    : (state.deckData.decks.find((d) => d.id === state.selectedDeckId)?.counts || { new: 0, learning: 0, review: 0 });
-  const dueTotal = target.new + target.learning + target.review;
-
-  return `
+  `;return`<div class="zone-shell" data-zone-shell="decks">
+<div class="appbar">
+<button type="button" class="ab-btn" id="btn-drawer" title="菜单">${O("menu",20)}</button>
+<div class="abbar-right">
+<button type="button" class="ab-btn" id="btn-deck-add" title="新建复习卡片">${O("plus",20)}</button>
+<button type="button" class="ab-btn" id="btn-relation-tree" title="关联树" aria-label="关联树">${O("relation-tree",20)}</button>
+<button type="button" class="ab-btn ab-btn-zone" id="btn-zone-switch" title="切换区域" aria-label="切换区域" aria-expanded="${n.zoneMenuOpen}">
+          <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/></svg>
+</button>
+        ${pt()}
+      </div>
+</div>
+    ${r?`
+      <div class="split-layout" style="--split-left:${n.splitLeftPercent}%">
+<div class="split-left">${s}</div>
+<div class="split-divider" id="split-divider" role="separator" aria-orientation="vertical" aria-label="拖动调节分栏比例"></div>
+<div class="split-right">${dn("review")}</div>
+</div>
+    `:s}
+  </div>`}var De={data:null,mode:"",dir:"",result:null};function lt(){let e=ve("decks"),t=String(n.treeSort?.decks?.dir||"");if(De.data===n.deckData&&De.mode===e&&De.dir===t&&De.result)return De.result;let r=qt("decks",n.deckData),{decks:s=[],cards:i=[]}=n.deckData,a=new Set(s.map(b=>b.id)),o=new Map;s.forEach((b,f)=>{let g=Number(b.counts?.totalCount||0);o.set(b.id,{id:b.id,kind:"folder",title:b.title,createdAt:b.createdAt,parentId:b.parentId&&a.has(b.parentId)?b.parentId:null,position:f,total:g,hasRemoteKids:r&&g>0,trailing:Va(b.counts||{new:0,learning:0,review:0})})});let l=a.has("review-deck:default")?"review-deck:default":s[0]?.id||null;i.forEach((b,f)=>{let g=b.deckId&&a.has(b.deckId)?b.deckId:l;g&&o.set(b.id,{id:b.id,kind:"cloze",title:b.title,createdAt:b.createdAt,dueAt:b.dueAt,parentId:g,deckId:g,ownerContainerId:g,position:Number(b.position??f)})});let c=new Map;for(let b of o.values()){let f=c.get(b.parentId)||[];f.push(b),c.set(b.parentId,f)}let d=ct("decks","review-deck:default");for(let b of c.values())b.sort(d);let u={nodes:o,children:c};return De.data=n.deckData,De.mode=e,De.dir=t,De.result=u,u}function _a(){let t=n.selectedDeckId==="__all__"?n.deckData.totals:n.deckData.decks.find(s=>s.id===n.selectedDeckId)?.counts||{new:0,learning:0,review:0},r=t.new+t.learning+t.review;return`
     <div class="appbar">
-      <button type="button" class="ab-btn" id="btn-back-decks">${svgIcon('corner-up-left', 20)}</button>
-      <div class="appbar-title">${esc(state.selectedDeckTitle)}</div>
-    </div>
-    <div class="scroll-area">
-      <div class="study-options">
-        <h2 class="so-title">${esc(state.selectedDeckTitle)}</h2>
-        <div class="so-table">
-          <div class="so-row"><span>新卡片</span><span class="${target.new ? 'c-new' : 'c-zero'}">${target.new}</span></div>
-          <div class="so-row"><span>学习中</span><span class="${target.learning ? 'c-learn' : 'c-zero'}">${target.learning}</span></div>
-          <div class="so-row"><span>待复习</span><span class="${target.review ? 'c-rev' : 'c-zero'}">${target.review}</span></div>
-        </div>
-        <button type="button" class="so-start-btn" id="btn-start-review" ${dueTotal === 0 ? 'disabled' : ''}>
-          ${dueTotal > 0 ? '开始复习' : '今日已完成'}
+<button type="button" class="ab-btn" id="btn-back-decks">${O("corner-up-left",20)}</button>
+<div class="appbar-title">${m(n.selectedDeckTitle)}</div>
+</div>
+<div class="scroll-area">
+<div class="study-options">
+        <h2 class="so-title">${m(n.selectedDeckTitle)}</h2>
+<div class="so-table">
+<div class="so-row"><span>新卡片</span><span class="${t.new?"c-new":"c-zero"}">${t.new}</span></div>
+<div class="so-row"><span>学习中</span><span class="${t.learning?"c-learn":"c-zero"}">${t.learning}</span></div>
+<div class="so-row"><span>待复习</span><span class="${t.review?"c-rev":"c-zero"}">${t.review}</span></div>
+</div>
+<button type="button" class="so-start-btn" id="btn-start-review" ${r===0?"disabled":""}>
+          ${r>0?"开始复习":"今日已完成"}
         </button>
-        <button type="button" class="so-sub-btn" id="btn-open-browse">
+<button type="button" class="so-sub-btn" id="btn-open-browse">
           浏览此牌组卡片
         </button>
-      </div>
-    </div>
-  `;
-}
-
-/** 牌组列表与牌组概览的交互绑定。 */
-function deckTitleOf(id) {
-  return (state.deckData.decks || []).find((deck) => deck.id === id)?.title || '全部牌组';
-}
-
-function bindDeckEvents() {
-  appEl.querySelector('#btn-deck-add')?.addEventListener('click', () => {
-    handleQuickCreateCard('review');
-  });
-
-  appEl.querySelector('#btn-deck-collapse')?.addEventListener('click', () => {
-    const parents = [...new Set((state.deckData.decks || []).map((d) => d.parentId).filter(Boolean))];
-    const collapseAll = parents.some((id) => !state.collapsedDecks.has(id));
-    state.collapsedDecks = new Set(collapseAll ? parents : []);
-    render();
-  });
-
-  appEl.querySelectorAll('[data-deck-id]').forEach((row) => {
-    row.addEventListener('click', () => {
-      openOverview(row.getAttribute('data-deck-id'), row.getAttribute('data-deck-title'));
-    });
-  });
-
-  // 没选中牌组时，查看与复习都作用于全部牌组
-  appEl.querySelectorAll('[data-deck-bar]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const action = btn.getAttribute('data-deck-bar');
-      if (action === 'move') return beginMove();
-      const deckId = state.selectedDeckId || '__all__';
-      const title = deckId === '__all__' ? '全部牌组' : deckTitleOf(deckId);
-      if (action === 'view') void openOverview(deckId, title);
-      if (action === 'study') void startReview(deckId);
-    });
-  });
-
-  appEl.querySelector('#btn-back-decks')?.addEventListener('click', async () => {
-    state.screen = 'decks';
-    await loadDecks();
-  });
-
-  appEl.querySelector('#btn-start-review')?.addEventListener('click', () => {
-    startReview(state.selectedDeckId);
-  });
-
-  appEl.querySelector('#btn-open-browse')?.addEventListener('click', () => {
-    openBrowse(state.selectedDeckId, 'overview');
-  });
-}
-
-// 复习区卡片浏览器：列值取值、筛选排序与列表渲染
-
-/* ===== 3. 1:1 AnkiDroid 卡片浏览器（CardBrowser） ===== */
-function getBrowseColValue(card, col) {
-  if (col === 'title') return card.title;
-  if (col === 'question') return card.questionSnippet || card.title;
-  if (col === 'answer') return card.answerSnippet || '—';
-  if (col === 'due') return card.dueText || card.statusLabel;
-  if (col === 'status') return card.statusLabel;
-  if (col === 'deck') return card.deckTitle;
-  if (col === 'tags') return card.tagsText || '—';
-  return '';
-}
-
-function getFilteredBrowseCards() {
-  const q = state.browseQuery.trim().toLowerCase();
-  let list = state.browseCards.filter((c) => {
-    if (state.browseFilter === 'paused' && c.status !== 'paused') return false;
-    if (state.browseFilter === 'hold' && c.status !== 'hold') return false;
-    if (state.browseFilter === 'blocked' && !c.blocked) return false;
-    if (state.browseFilter === 'leech' && !c.tags.some((t) => t.raw === 'leech')) return false;
-    if (!q) return true;
-    return (
-      c.title.toLowerCase().includes(q) ||
-      (c.questionSnippet || '').toLowerCase().includes(q) ||
-      (c.answerSnippet || '').toLowerCase().includes(q) ||
-      (c.tagsText || '').toLowerCase().includes(q) ||
-      c.deckTitle.toLowerCase().includes(q)
-    );
-  });
-
-  if (state.browseSort === 'title') {
-    list = [...list].sort((a, b) => a.title.localeCompare(b.title, 'zh-CN'));
-  } else if (state.browseSort === 'due') {
-    list = [...list].sort((a, b) => (a.dueAt || 0) - (b.dueAt || 0));
-  } else if (state.browseSort === 'deck') {
-    list = [...list].sort((a, b) => a.deckTitle.localeCompare(b.deckTitle, 'zh-CN'));
-  }
-  return list;
-}
-
-function renderBrowseScreen() {
-  const decks = state.deckData.decks || [];
-  const filtered = getFilteredBrowseCards();
-  const filterLabels = {
-    all: '',
-    paused: '筛选：待办暂停',
-    hold: '筛选：留存判断',
-    blocked: '筛选：先修锁定',
-    leech: '筛选：leech',
-  };
-
-  const col1Labels = { title: '标题', question: '问题', answer: '答案', tags: '标签' };
-  const col2Labels = { due: '到期', status: '状态', deck: '牌组', answer: '答案', tags: '标签' };
-  const activeDeckTitle = state.browseDeckId === '__all__'
-    ? '全部牌组'
-    : (decks.find((d) => d.id === state.browseDeckId)?.title || '全部牌组');
-
-  const rowsHtml = filtered.map((c) => {
-    const rowCls = c.status === 'paused' ? 'is-paused' : c.status === 'hold' ? 'is-hold' : c.blocked ? 'is-blocked' : '';
-    return `
-      <div class="cb-row ${rowCls}" data-open-card="${esc(c.id)}">
-        <div class="cb-cell">${esc(getBrowseColValue(c, state.browseCol1))}</div>
-        <div class="cb-cell cb-cell-right">${esc(getBrowseColValue(c, state.browseCol2))}</div>
-      </div>
-    `;
-  }).join('');
-
-  return `
-    <div class="appbar">
-      ${state.browseReturnScreen === 'overview'
-        ? `<button type="button" class="ab-btn" id="btn-browse-back">${svgIcon('corner-up-left', 20)}</button>`
-        : `<button type="button" class="ab-btn" id="btn-drawer">${svgIcon('menu', 20)}</button>`}
-      ${state.browseSearchOpen ? `
-        <input type="text" class="appbar-search" id="cb-search-input" placeholder="搜索卡片、答案、标签..." value="${esc(state.browseQuery)}" />
-        <button type="button" class="ab-btn" id="btn-cb-search-close">${svgIcon('x', 18)}</button>
-      ` : `
-        <button type="button" class="appbar-dropdown-btn" id="btn-cb-deck">
-          <span>${esc(activeDeckTitle)}</span>
-          <span class="dd-caret">▾</span>
-        </button>
-        <div class="appbar-spacer"></div>
-        <button type="button" class="ab-btn" id="btn-cb-search" title="搜索">⌕</button>
-        <button type="button" class="ab-btn" id="btn-cb-sort" title="排序">⇅</button>
-        <button type="button" class="ab-btn" id="btn-cb-filter" title="筛选">${svgIcon('more-vertical', 18)}</button>
-      `}
-    </div>
-    ${state.browseFilter !== 'all' ? `
-      <div class="cb-filter-strip">
-        <span>${filterLabels[state.browseFilter]}</span>
-        <button type="button" class="cb-filter-clear" id="btn-cb-clear-filter">清除</button>
-      </div>
-    ` : ''}
-    <div class="cb-col-header">
-      <button type="button" class="cb-col-btn" id="btn-cb-col1">
-        <span>${col1Labels[state.browseCol1]}</span>
-        <span class="dd-caret">▾</span>
-      </button>
-      <button type="button" class="cb-col-btn" id="btn-cb-col2">
-        <span>${col2Labels[state.browseCol2]}</span>
-        <span class="dd-caret">▾</span>
-      </button>
-    </div>
-    <div class="scroll-area">
-      ${rowsHtml || '<div class="empty-box"><p>没有符合条件的卡片</p></div>'}
-    </div>
-    <div class="cb-status-bar">
-      <span>共 ${filtered.length} 张卡片</span>
-      <span>淡黄=暂停 · 淡紫=留存</span>
-    </div>
-  `;
-}
-
-/** 卡片浏览器的列选择、搜索、排序、筛选与打开卡片绑定。 */
-function bindBrowseEvents() {
-  // AnkiDroid CardBrowser 交互
-  appEl.querySelector('#btn-browse-back')?.addEventListener('click', async () => {
-    await openOverview(state.selectedDeckId, state.selectedDeckTitle);
-  });
-
-  appEl.querySelector('#btn-cb-deck')?.addEventListener('click', () => {
-    state.browsePopup = 'deck';
-    renderOverlays();
-  });
-
-  appEl.querySelector('#btn-cb-col1')?.addEventListener('click', () => {
-    state.browsePopup = 'col1';
-    renderOverlays();
-  });
-
-  appEl.querySelector('#btn-cb-col2')?.addEventListener('click', () => {
-    state.browsePopup = 'col2';
-    renderOverlays();
-  });
-
-  appEl.querySelector('#btn-cb-search')?.addEventListener('click', () => {
-    state.browseSearchOpen = true;
-    render();
-    document.getElementById('cb-search-input')?.focus();
-  });
-
-  appEl.querySelector('#btn-cb-search-close')?.addEventListener('click', () => {
-    state.browseSearchOpen = false;
-    state.browseQuery = '';
-    render();
-  });
-
-  appEl.querySelector('#cb-search-input')?.addEventListener('input', (ev) => {
-    state.browseQuery = ev.target.value;
-    const pos = ev.target.selectionStart;
-    render();
-    const inp = document.getElementById('cb-search-input');
-    if (inp) { inp.focus(); inp.setSelectionRange(pos, pos); }
-  });
-
-  appEl.querySelector('#btn-cb-sort')?.addEventListener('click', () => {
-    state.browsePopup = 'sort';
-    renderOverlays();
-  });
-
-  appEl.querySelector('#btn-cb-filter')?.addEventListener('click', () => {
-    state.browsePopup = 'filter';
-    renderOverlays();
-  });
-
-  appEl.querySelector('#btn-cb-clear-filter')?.addEventListener('click', () => {
-    state.browseFilter = 'all';
-    render();
-  });
-
-  appEl.querySelector('#cb-col1-select')?.addEventListener('change', (ev) => {
-    state.browseCol1 = ev.target.value;
-    render();
-  });
-
-  appEl.querySelector('#cb-col2-select')?.addEventListener('change', (ev) => {
-    state.browseCol2 = ev.target.value;
-    render();
-  });
-
-  appEl.querySelectorAll('[data-open-card]').forEach((el) => {
-    el.addEventListener('click', () => openCardEditById(el.getAttribute('data-open-card')));
-  });
-}
-
-// 同步设置页：状态总览、连接设置与对端设备管理
-
-/* ===== 5. 同步设置页（对齐 PC 同步设置） ===== */
-function renderSyncScreen() {
-  const s = state.sync;
-  if (!s) {
-    return `
-      <div class="appbar">
-        <button type="button" class="ab-btn" id="btn-sync-back">←</button>
-        <div class="appbar-title">同步设置</div>
-      </div>
-      <div class="scroll-area"><div class="empty-box"><p>正在加载同步配置…</p></div></div>
-    `;
-  }
-
-  const statusText = !s.enabled ? '已停止同步' : s.connected ? '已连接' : '未连接';
-  const lastOkText = s.lastOk ? new Date(s.lastOk).toLocaleTimeString('zh-CN') : '还没有成功同步过';
-
-  return `
-    <div class="appbar">
-      <button type="button" class="ab-btn" id="btn-sync-back">←</button>
-      <div class="appbar-title">同步设置</div>
-    </div>
-    <div class="scroll-area">
-      <div class="sync-page">
-        <div class="sync-actions">
-          <button type="button" class="btn-flat" id="btn-sync-now" style="border-color:var(--accent);color:var(--accent);">立即同步</button>
-          <button type="button" class="btn-flat" id="btn-sync-full">全量内容同步</button>
-        </div>
-
-        ${window.KasaneriInvitations?.request ? `
-          <div class="sync-section">
-            <div class="sync-section-title">资料库共享</div>
-            <div>设置一个桌面地址和相同的同步口令，再打开接收。接受邀请后仍需单独确认回溯。</div>
-            <div class="sync-actions">
-              <button type="button" class="btn-flat" id="btn-invitation">接收或处理邀请</button>
-            </div>
-          </div>
-        ` : ''}
-        ${(s.restoreBlocked || s.sharedRestore) && window.KasaneriRecovery?.request ? `
-          <div class="sync-confirm-box">
-            <strong>${s.restoreBlocked ? '桌面资料库已回溯或恢复记录不一致' : '已确认资料库共享'}</strong>
-            <div>${s.restoreBlocked ? '普通同步已暂停。' : ''}如桌面已分发回溯快照，可先备份本机资料库，再应用该快照。</div>
-            <div class="sync-actions">
-              <button type="button" class="btn-flat" id="btn-review-restore">核对整库回溯</button>
-            </div>
-          </div>
-        ` : ''}
-        ${state.syncFullConfirm ? `
-          <div class="sync-confirm-box">
-            <div>会扫描本机全部卡片、补建缺失的内容版本，并立即同步一轮。确定继续？</div>
-            <div class="sync-actions">
-              <button type="button" class="btn-flat" id="btn-sync-full-cancel">取消</button>
-              <button type="button" class="btn-flat" id="btn-sync-full-ok" style="background:var(--accent);color:#fff;border-color:var(--accent);">确定</button>
-            </div>
-          </div>
-        ` : ''}
-
-        <div class="sync-section">
-          <div class="sync-section-title">状态</div>
-          <div class="sync-row"><span class="sync-row-label">状态</span><span class="sync-row-val ${s.enabled && s.connected ? 'ok' : ''}">${statusText}</span></div>
-          <div class="sync-row"><span class="sync-row-label">上次成功</span><span class="sync-row-val">${esc(lastOkText)}</span></div>
-          <div class="sync-row"><span class="sync-row-label">设备名</span><span class="sync-row-val">${esc(s.deviceName)}</span></div>
-          <div class="sync-row"><span class="sync-row-label">${s.pairingId ? '配对 ID' : '本机 ID'}</span><span class="sync-row-val" style="user-select:all;-webkit-user-select:all">${esc(s.pairingId || s.deviceId)}</span></div>
-          ${s.pairingId && s.deviceId !== s.pairingId ? `<div class="sync-row"><span class="sync-row-label">原同步 ID</span><span class="sync-row-val">${esc(s.deviceId)}</span></div>` : ''}
-          <div class="sync-row"><span class="sync-row-label">累计</span><span class="sync-row-val">拉取 ${s.pulled} 条 · 推送 ${s.pushed} 条</span></div>
-          <div class="sync-row"><span class="sync-row-label">冲突 / 失败</span><span class="sync-row-val">${s.conflicts} 冲突 · ${s.failures} 失败</span></div>
-        </div>
-
-        <div class="sync-section">
-          <div class="sync-section-title">连接</div>
-          <div class="sync-row" id="row-sync-enable" style="cursor:pointer;">
-            <span class="sync-row-label">启用同步</span>
-            <span class="switch-pill ${s.enabled ? 'on' : ''}"></span>
-          </div>
-          <div class="sync-row">
-            <span class="sync-row-label">监听端口</span>
-            <input type="number" class="sync-input-inline" id="sync-port-input" value="${esc(s.port)}" min="1024" max="65535" />
-          </div>
-          <div class="sync-row">
-            <span class="sync-row-label">同步口令</span>
-            <div style="display:flex;gap:6px;align-items:center;">
-              <input type="password" class="sync-input-inline" id="sync-pass-input" style="width:130px;" placeholder="${s.hasPassphrase ? '已保存，输入可更换' : '两端填写相同口令'}" />
-              ${s.hasPassphrase ? '<button type="button" class="ab-btn ab-btn-text" id="btn-sync-clear-pass" style="height:30px;font-size:12px;">清除</button>' : ''}
-            </div>
-          </div>
-          <div class="sync-row">
-            <span class="sync-row-label">本机设备名</span>
-            <input type="text" class="sync-input-inline" id="sync-name-input" value="${esc(s.deviceName)}" placeholder="例如：安卓手机" />
-          </div>
-        </div>
-
-        <div class="sync-section">
-          <div class="sync-section-title">对端设备（支持局域网 + Tailscale 多地址）</div>
-          ${s.peers.length === 0 ? '<div class="sync-row"><span class="sync-row-label">尚未添加对端设备</span></div>' : ''}
-          ${s.peers.map((p, idx) => `
-            <div class="sync-peer-item">
-              <div class="sync-peer-head">
-                <span>${esc(p.name)}</span>
-                <button type="button" class="ab-btn ab-btn-text" data-del-peer="${idx}" style="height:28px;font-size:12px;color:var(--anki-learn);">删除</button>
-              </div>
-              ${p.addresses.map((addr) => `<div class="sync-peer-addr">${esc(addr)}</div>`).join('')}
-            </div>
-          `).join('')}
-          <div class="sync-add-peer">
-            <input type="text" class="text-input" id="sync-peer-name" placeholder="设备名（如：台式机 / 笔记本）" value="${esc(state.syncNewPeerName)}" />
-            <input type="text" class="text-input" id="sync-peer-addr" placeholder="地址（多个用逗号分隔，如 192.168.1.5:38641）" value="${esc(state.syncNewPeerAddr)}" />
-            <button type="button" class="btn-flat" id="btn-sync-add-peer">添加对端设备</button>
-          </div>
-        </div>
-      </div>
-    </div>
-  `;
-}
-
-// 原生确认前后都重新读取当前页面状态。浮层、文件选择和未提交的对端输入会阻止换库。
-window.__kasaneriInvitationReady = () => Boolean(
-  state.screen === 'sync' && !state.busy && !state.syncFullConfirm &&
-  !pendingAttachment && !state.syncNewPeerName && !state.syncNewPeerAddr &&
-  !backLayers.some(key => state[key]) && !document.getElementById('discard-edit')
-);
-
-window.__kasaneriRecoveryReady = () => Boolean(
-  window.__kasaneriInvitationReady() && (state.sync?.restoreBlocked || state.sync?.sharedRestore)
-);
-
-window.__kasaneriRefreshSharing = async () => {
-  if (!window.__kasaneriInvitationReady()) return;
-  try {
-    const res = await api.syncStatus();
-    if (!window.__kasaneriInvitationReady()) return;
-    state.sync = res.sync;
-    render();
-  } catch (err) { showToast(err.message); }
-};
-
-async function showSyncFailure(err) {
-  if (window.KasaneriRecovery && state.screen === 'sync') {
-    try {
-      const res = await api.syncStatus();
-      if (res.sync?.restoreBlocked && state.screen === 'sync') {
-        state.sync = res.sync;
-        render();
-      }
-    } catch { /* 保留本次同步的错误提示。 */ }
-  }
-  showToast(err.message);
-}
-
-/** 同步设置页的交互绑定。 */
-function bindSyncEvents() {
-  appEl.querySelector('#btn-invitation')?.addEventListener('click', () => {
-    if (!window.__kasaneriInvitationReady()) return showToast('请先保存编辑或完成其他操作');
-    window.KasaneriInvitations.request();
-  });
-  appEl.querySelector('#btn-review-restore')?.addEventListener('click', () => {
-    if (!window.__kasaneriRecoveryReady()) return showToast('请先保存编辑、完成文件选择或关闭其他操作');
-    window.KasaneriRecovery.request();
-  });
-  appEl.querySelector('#btn-sync-back')?.addEventListener('click', async () => {
-    state.screen = 'decks';
-    await loadDecks();
-  });
-  appEl.querySelector('#btn-sync-now')?.addEventListener('click', async () => {
-    try {
-      const res = await api.syncRun(false);
-      state.sync = res.sync;
-      showToast('同步完成');
-      render();
-    } catch (err) {
-      await showSyncFailure(err);
-    }
-  });
-  appEl.querySelector('#btn-sync-full')?.addEventListener('click', () => {
-    state.syncFullConfirm = true;
-    render();
-  });
-  appEl.querySelector('#btn-sync-full-cancel')?.addEventListener('click', () => {
-    state.syncFullConfirm = false;
-    render();
-  });
-  appEl.querySelector('#btn-sync-full-ok')?.addEventListener('click', async () => {
-    state.syncFullConfirm = false;
-    try {
-      const res = await api.syncRun(true);
-      state.sync = res.sync;
-      showToast('全量内容同步完成');
-      render();
-    } catch (err) {
-      await showSyncFailure(err);
-    }
-  });
-  appEl.querySelector('#row-sync-enable')?.addEventListener('click', async () => {
-    if (!state.sync) return;
-    const res = await api.syncConfig({ enabled: !state.sync.enabled });
-    state.sync = res.sync;
-    render();
-  });
-  appEl.querySelector('#sync-port-input')?.addEventListener('change', async (ev) => {
-    const res = await api.syncConfig({ port: Number(ev.target.value) || 38641 });
-    state.sync = res.sync;
-    showToast('端口已保存');
-    render();
-  });
-  appEl.querySelector('#sync-pass-input')?.addEventListener('change', async (ev) => {
-    const val = ev.target.value;
-    if (!val) return;
-    const res = await api.syncConfig({ passphrase: val });
-    state.sync = res.sync;
-    showToast('同步口令已保存');
-    render();
-  });
-  appEl.querySelector('#btn-sync-clear-pass')?.addEventListener('click', async () => {
-    const res = await api.syncConfig({ passphrase: '' });
-    state.sync = res.sync;
-    showToast('已清除同步口令');
-    render();
-  });
-  appEl.querySelector('#sync-name-input')?.addEventListener('change', async (ev) => {
-    const res = await api.syncConfig({ deviceName: ev.target.value });
-    state.sync = res.sync;
-    showToast('设备名已保存');
-    render();
-  });
-  appEl.querySelector('#sync-peer-name')?.addEventListener('input', (ev) => { state.syncNewPeerName = ev.target.value; });
-  appEl.querySelector('#sync-peer-addr')?.addEventListener('input', (ev) => { state.syncNewPeerAddr = ev.target.value; });
-  appEl.querySelector('#btn-sync-add-peer')?.addEventListener('click', async () => {
-    const addrs = state.syncNewPeerAddr.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean);
-    if (!addrs.length) return showToast('请输入至少一个对端地址');
-    const nextPeers = [...(state.sync?.peers || []), { name: state.syncNewPeerName.trim() || addrs[0], addresses: addrs }];
-    const res = await api.syncConfig({ peers: nextPeers });
-    state.sync = res.sync;
-    state.syncNewPeerName = '';
-    state.syncNewPeerAddr = '';
-    showToast('已添加对端设备');
-    render();
-  });
-  appEl.querySelectorAll('[data-del-peer]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      const idx = Number(btn.getAttribute('data-del-peer'));
-      const nextPeers = (state.sync?.peers || []).filter((_, i) => i !== idx);
-      const res = await api.syncConfig({ peers: nextPeers });
-      state.sync = res.sync;
-      showToast('已删除对端设备');
-      render();
-    });
-  });
-}
-
-// 复习页：卡片正文、答案与四档评分
-
-/* ===== 4. AnkiDroid 复习页（Reviewer） ===== */
-function renderReviewScreen() {
-  const snap = state.snapshot;
-  const item = snap?.item;
-  const card = item?.card;
-  const counts = snap?.counts || { new: 0, learning: 0, review: 0 };
-
-  if (!item || !card) {
-    return `
-      <div class="appbar">
-        <button type="button" class="ab-btn" id="btn-back-overview">${svgIcon('corner-up-left', 20)}</button>
-        <div class="appbar-title">${esc(snap?.deckTitle || '复习')}</div>
-        <button type="button" class="ab-btn" id="btn-undo" title="撤销" ${snap?.canUndo ? '' : 'disabled'}>${svgIcon('undo', 18)}</button>
-      </div>
-      <div class="scroll-area">
-        <div class="empty-box">
-          <h3>恭喜！当前牌组已完成</h3>
-          <p>本次已完成 ${snap?.completed || 0} 张卡片</p>
-          <button type="button" class="so-start-btn" id="btn-done-back">返回牌组</button>
-        </div>
-      </div>
-    `;
-  }
-
-  const previews = item.previews || {};
-  const gradeDefs = [
-    { rating: 1, label: '重来', cls: 'again', time: previews[1] || '' },
-    { rating: 2, label: '困难', cls: 'hard', time: previews[2] || '' },
-    { rating: 3, label: '良好', cls: 'good', time: previews[3] || '' },
-    { rating: 4, label: '简单', cls: 'easy', time: previews[4] || '' },
-  ];
-
-  const activeState = item.state;
-  const prereqCount = card.prerequisites?.cards?.length || 0;
-  const visibleTags = (card.tags || []).filter((t) => t.raw !== 'buried');
-
-  return `
-    <div class="appbar">
-      <button type="button" class="ab-btn" id="btn-back-overview">${svgIcon('corner-up-left', 20)}</button>
-      <div class="appbar-title">${esc(snap.deckTitle)}</div>
-      <button type="button" class="ab-btn" id="btn-undo" title="撤销" ${snap.canUndo ? '' : 'disabled'}>${svgIcon('undo', 18)}</button>
-      <button type="button" class="ab-btn ab-btn-text" id="btn-memory-tree" title="记忆树">记忆树</button>
-      <button type="button" class="ab-btn" id="btn-overflow" title="更多">${svgIcon('more-vertical', 18)}</button>
-    </div>
-    <div class="reviewer-bar">
-      <div class="reviewer-counts">
-        <span class="${counts.new ? 'c-new' : 'c-zero'} ${activeState === 'new' ? 'is-active' : ''}">${counts.new}</span>
-        <span class="${counts.learning ? 'c-learn' : 'c-zero'} ${activeState === 'learning' ? 'is-active' : ''}">${counts.learning}</span>
-        <span class="${counts.review ? 'c-rev' : 'c-zero'} ${activeState === 'review' ? 'is-active' : ''}">${counts.review}</span>
-      </div>
-      <div class="reviewer-meta">
-        ${prereqCount > 0 ? `<span>先修 ${prereqCount}</span>` : ''}
-      </div>
-    </div>
-    <div class="scroll-area">
-      <div class="card-canvas">
-        <div class="card-subtle-head">
-          <div class="card-title-line">${esc(card.title)}</div>
-          ${visibleTags.length ? `
-            <div class="card-tags-line">
-              ${visibleTags.map((t) => `<span class="tag-chip ${t.raw === 'leech' ? 'leech' : t.raw === 'hold' ? 'hold' : ''}">${esc(t.label)}</span>`).join('')}
-            </div>
-          ` : ''}
-        </div>
-        <div class="md-body">${card.contentHtml}</div>
-        ${state.answerShown ? `
-          <hr class="anki-answer-hr" />
-          <div class="md-body">${card.answerHtml || '<p style="color:var(--text-muted)">（无答案内容）</p>'}</div>
-        ` : ''}
-      </div>
-    </div>
-    <div class="anki-bottom-bar">
-      ${state.answerShown ? `
-        <div class="anki-grade-bar">
-          ${gradeDefs.map((g) => `
-            <button type="button" class="anki-grade-btn ${g.cls}" data-grade="${g.rating}">
-              <span class="g-time">${esc(g.time)}</span>
-              <span class="g-name">${g.label}</span>
-            </button>
-          `).join('')}
-        </div>
-      ` : `
-        <button type="button" class="anki-show-btn" id="btn-show-answer">显示答案</button>
-      `}
-    </div>
-  `;
-}
-
-/** 复习页的显示答案、评分、撤销与记忆树绑定。 */
-function bindReviewEvents() {
-  // Reviewer 交互
-  appEl.querySelector('#btn-back-overview')?.addEventListener('click', () => {
-    openOverview(state.selectedDeckId, state.selectedDeckTitle);
-  });
-
-  appEl.querySelector('#btn-done-back')?.addEventListener('click', async () => {
-    state.screen = 'decks';
-    await loadDecks();
-  });
-
-  appEl.querySelector('#btn-show-answer')?.addEventListener('click', () => {
-    state.answerShown = true;
-    render();
-    requestAnimationFrame(() => {
-      document.querySelector('.anki-answer-hr')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    });
-  });
-
-  appEl.querySelectorAll('[data-grade]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      handleGrade(Number(btn.getAttribute('data-grade')));
-    });
-  });
-
-  appEl.querySelector('#btn-undo')?.addEventListener('click', handleUndo);
-
-  appEl.querySelector('#btn-memory-tree')?.addEventListener('click', () => {
-    const card = state.snapshot?.item?.card;
-    if (card) openMemoryTree(card.id, card.title, 'prerequisite');
-  });
-
-  appEl.querySelector('#btn-overflow')?.addEventListener('click', () => {
-    state.overflowOpen = true;
-    renderOverlays();
-  });
-
-}
-
-// 设置页：外观分组（夜间模式）等本机显示偏好
-
-function renderSettingsScreen() {
-  const isDark = document.body.dataset.theme === 'dark';
-  return `
-    <div class="appbar">
-      <button type="button" class="ab-btn" id="btn-settings-back" title="返回">←</button>
-      <div class="ab-title">设置</div>
-    </div>
-    <div class="scroll-area">
-      <div class="settings-group">
-        <div class="settings-group-title">外观</div>
-        <div class="settings-row" id="row-setting-theme" style="cursor:pointer;">
-          <span>夜间模式</span>
-          <span class="switch-pill ${isDark ? 'on' : ''}"></span>
-        </div>
-      </div>
-    </div>
-  `;
-}
-
-/** 设置页交互：夜间模式切换后同步预览工具条文案。 */
-function bindSettingsEvents() {
-  appEl.querySelector('#btn-settings-back')?.addEventListener('click', () => {
-    state.screen = 'decks';
-    void loadDecks();
-  });
-  appEl.querySelector('#row-setting-theme')?.addEventListener('click', () => {
-    const next = document.body.dataset.theme === 'light' ? 'dark' : 'light';
-    document.body.dataset.theme = next;
-    syncSystemBars();
-    const devBtn = document.getElementById('btn-dev-theme');
-    if (devBtn) devBtn.textContent = next === 'light' ? '深色模式' : '浅色模式';
-    render();
-    showToast(next === 'dark' ? '已切换夜间模式' : '已切回浅色模式');
-  });
-}
-
-// 牌组复习参数：设置页里可编辑的那一块（键名与范围对齐 src/settings 的 REVIEW_KEYS / normalizeSettings）
-
-const DECK_FIELDS = [
-  { key: 'desiredRetention', label: '目标留存', kind: 'percent', min: 70, max: 99 },
-  { key: 'maximumInterval', label: '最大间隔', kind: 'int', min: 1, max: 36500, unit: '天' },
-  { key: 'newPerDay', label: '每日新卡', kind: 'limit', min: 0, max: 10000, unit: '张' },
-  { key: 'reviewPerDay', label: '每日复习', kind: 'limit', min: 0, max: 10000, unit: '张' },
-  { key: 'learningSteps', label: '学习步长', kind: 'steps', hint: '如 1m 10m' },
-  { key: 'relearningSteps', label: '重学步长', kind: 'steps', hint: '如 10m' },
-  { key: 'enableShortTerm', label: '短期复习', kind: 'switch' },
-  { key: 'fsrsVersion', label: 'FSRS 版本', kind: 'choice', options: ['FSRS-6', 'FSRS-7'] },
-];
-
-/** 把接口返回的参数压成手机端控件用的原始值（步长是空格串，上限空串表示不限）。 */
-function deckFieldsFrom(source) {
-  const src = source || {};
-  const out = {};
-  for (const field of DECK_FIELDS) {
-    const raw = src[field.key];
-    if (field.kind === 'steps') out[field.key] = Array.isArray(raw) ? raw.join(' ') : '';
-    else if (field.kind === 'percent') out[field.key] = Math.round((Number(raw) || 0.9) * 100);
-    else if (field.kind === 'switch') out[field.key] = raw !== false;
-    else if (field.kind === 'choice') out[field.key] = raw === 'FSRS-7' ? 'FSRS-7' : 'FSRS-6';
-    else out[field.key] = raw === null || raw === undefined ? '' : String(raw);
-  }
-  return out;
-}
-
-/** 控件的原始值 → 可比较的规范值（同时用于「已改」标记和提交体）。 */
-function canonDeckValue(field, raw) {
-  if (field.kind === 'percent') return Math.round(Number(raw) || 0) / 100;
-  if (field.kind === 'int') return raw === '' ? null : Math.round(Number(raw));
-  if (field.kind === 'limit') return raw === '' || raw === null ? null : Math.round(Number(raw));
-  if (field.kind === 'steps') return String(raw || '').split(/[\s,]+/).filter(Boolean);
-  if (field.kind === 'switch') return raw !== false;
-  return String(raw || '');
-}
-
-// 未在表单展示的参数由保存逻辑从原覆盖中保留。
-function activeDeckFields() {
-  return DECK_FIELDS;
-}
-
-function isDeckFieldChanged(field, fields, baseline) {
-  return (
-    JSON.stringify(canonDeckValue(field, fields?.[field.key])) !==
-    JSON.stringify(canonDeckValue(field, baseline?.[field.key]))
-  );
-}
-
-/** 单个参数行：按 kind 出步进器 / 数字框 / 文本 / 开关 / 分段。 */
-function renderDeckRow(field, settings) {
-  const { fields, baseline } = settings;
-  const changed = isDeckFieldChanged(field, fields, baseline);
-  const label = `<span class="deck-label">${esc(field.label)}<i class="deck-tag${changed ? ' is-on' : ''}" data-deck-tag="${field.key}">已改</i></span>`;
-  const value = fields[field.key];
-  if (field.kind === 'percent') {
-    const pct = Math.round(Number(value) || 0);
-    return `<div class="settings-row" data-deck-row="${field.key}">${label}
-      <span class="deck-step">
-        <button type="button" class="step-btn" data-deck-step="${field.key}:-1" ${pct <= field.min ? 'disabled' : ''}>−</button>
-        <span class="step-field">
-          <input type="text" inputmode="numeric" class="step-input" data-deck-percent="${field.key}" value="${pct}" maxlength="2" />
-          <i class="step-suffix">%</i>
-        </span>
-        <button type="button" class="step-btn" data-deck-step="${field.key}:1" ${pct >= field.max ? 'disabled' : ''}>＋</button>
+</div>
+</div>
+  `}function Ze(e){return(n.deckData.decks||[]).find(t=>t.id===e)?.title||"全部牌组"}function ja(){k.querySelector("#btn-deck-add")?.addEventListener("click",()=>{we("review")}),k.querySelector("#btn-deck-collapse")?.addEventListener("click",()=>{let{children:e}=lt(),t=[...e.entries()].filter(([s,i])=>s!==null&&i.length>0).map(([s])=>s),r=t.some(s=>!n.collapsedDecks.has(s));n.collapsedDecks=new Set(r?t:[]),ut()||x()}),k.querySelectorAll("[data-deck-id]").forEach(e=>{e.addEventListener("click",()=>{Ht(e.getAttribute("data-deck-id"),e.getAttribute("data-deck-title"))})}),k.querySelectorAll("[data-deck-bar]").forEach(e=>{e.addEventListener("click",()=>{let t=e.getAttribute("data-deck-bar");if(t==="move")return Je();if(t==="view")return Ot("review");let r=Ge();if(r&&!r.folder){let a=(n.deckData.cards||[]).find(o=>o.id===r.id)?.deckId||"__all__";return t==="study"?void ot(a):void 0}let s=r?.id||n.selectedDeckId||"__all__";t==="study"&&ot(s)})}),k.querySelector("#btn-back-decks")?.addEventListener("click",async()=>{n.screen="decks",await Q()}),k.querySelector("#btn-start-review")?.addEventListener("click",()=>{ot(n.selectedDeckId)}),k.querySelector("#btn-open-browse")?.addEventListener("click",()=>{Rt(n.selectedDeckId,"overview",{scope:"review"})})}function Fr(e=new Date().getTimezoneOffset()){return Array.from({length:24},(t,r)=>{let s=(r*60-e+1440)%1440,i=[Math.floor(s/60),s%60].map(a=>String(a).padStart(2,"0")).join(":");return[String(r),i]}).sort((t,r)=>t[1].localeCompare(r[1]))}function zr(e){return Fr().find(([t])=>Number(t)===e)?.[1]??""}function fe(e,t,r,s,i,a=1,o="study",l=""){return`
+    <label class="settings-row settings-input-row">
+<span>${m(t)}</span>
+<span class="settings-control">
+        <input type="number" class="settings-num" data-set-scope="${o}" data-set-key="${e}"
+          min="${s}" max="${i}" step="${a}" value="${m(r??"")}" />
+        ${l?`<span class="settings-unit">${m(l)}</span>`:""}
       </span>
-    </div>`;
-  }
-  if (field.kind === 'int' || field.kind === 'limit') {
-    return `<div class="settings-row settings-row-input" data-deck-row="${field.key}">${label}
-      <span class="deck-num-wrap">
-        <input type="number" inputmode="numeric" class="text-input deck-num" data-deck-num="${field.key}"
-          value="${esc(value)}" min="${field.min}" max="${field.max}" placeholder="${field.kind === 'limit' ? '不限' : ''}" />
-        <span class="deck-unit">${esc(field.unit || '')}</span>
-      </span>
-    </div>`;
-  }
-  if (field.kind === 'steps') {
-    return `<div class="settings-row settings-row-input" data-deck-row="${field.key}">${label}
-      <input type="text" class="text-input deck-text" data-deck-text="${field.key}" value="${esc(value)}" placeholder="${esc(field.hint || '')}" />
-    </div>`;
-  }
-  if (field.kind === 'switch') {
-    const on = value !== false;
-    return `<div class="settings-row" data-deck-row="${field.key}">${label}
-      <button type="button" class="deck-switch${on ? ' is-on' : ''}" data-deck-switch="${field.key}" role="switch" aria-checked="${on}"><i></i></button>
-    </div>`;
-  }
-  return `<div class="settings-row" data-deck-row="${field.key}">${label}
-    <span class="deck-seg">${field.options
-      .map(
-        (option) =>
-          `<button type="button" class="seg-btn${value === option ? ' is-on' : ''}" data-deck-choice="${field.key}" data-value="${option}">${esc(option)}</button>`,
-      )
-      .join('')}</span>
-  </div>`;
-}
-
-/** 校验并收集要提交的 overrides：只带与继承基线不同的字段，全一致就传 null 表示恢复继承。 */
-function collectDeckOverrides() {
-  const { fields, baseline, data } = zoneNode.settings;
-  if (!fields || !data?.effective) return { overrides: null, dirty: false };
-  const overrides = { ...data.overrides };
-  for (const field of activeDeckFields()) {
-    const value = canonDeckValue(field, fields[field.key]);
-    if (field.kind === 'percent') {
-      if (!Number.isFinite(value) || value < field.min / 100 || value > field.max / 100)
-        return { error: `${field.label}需在 ${field.min}%–${field.max}% 之间` };
-    } else if (field.kind === 'int') {
-      if (!Number.isInteger(value) || value < field.min || value > field.max)
-        return { error: `${field.label}需为 ${field.min}–${field.max} 的整数` };
-    } else if (field.kind === 'limit') {
-      if (value !== null && (!Number.isInteger(value) || value < field.min || value > field.max))
-        return { error: `${field.label}留空表示不限，或填 0–${field.max}` };
-    } else if (field.kind === 'steps') {
-      if (value.length > 20) return { error: `${field.label}最多 20 步` };
-      const bad = value.find((step) => !/^\d+(?:\.\d+)?[smhd]$/.test(step));
-      if (bad) return { error: `${field.label}的「${bad}」不是合法步长（如 1m 10m）` };
-    }
-    const original = data.effective[field.key];
-    if (Object.hasOwn(overrides, field.key) && JSON.stringify(value) === JSON.stringify(original)) continue;
-    if (isDeckFieldChanged(field, fields, baseline)) overrides[field.key] = value;
-    else delete overrides[field.key];
-  }
-  const next = Object.keys(overrides).length ? overrides : null;
-  return { overrides: next, dirty: JSON.stringify(next) !== JSON.stringify(data.overrides || null) };
-}
-
-/** 保存牌组选项：只提交与继承基线不同的参数，没改就提示。 */
-async function submitNodeSettings() {
-  const settings = zoneNode.settings;
-  if (settings.saving || settings.optimizing) return;
-  const collected = collectDeckOverrides();
-  if (collected.error) return showToast(collected.error);
-  if (!collected.dirty) return showToast('没有改动');
-  settings.saving = true;
-  render();
-  try {
-    const res = await fetch('/api/zone/config', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ id: settings.id, overrides: collected.overrides }),
-    });
-    const body = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(body.error || '保存失败');
-    applyDeckConfig(body);
-    settings.saving = false;
-    showToast('已保存');
-    render();
-  } catch (err) {
-    settings.saving = false;
-    showToast(String(err.message || err));
-    render();
-  }
-}
-
-/** 把保存接口的返回灌回页面状态，避免整页重新加载。 */
-function applyDeckConfig(body) {
-  const settings = zoneNode.settings;
-  settings.data = {
-    ...settings.data,
-    effective: body.effective || settings.data?.effective || null,
-    inherited: body.inherited || null,
-    inheritedFrom: body.inheritedFrom || settings.data?.inheritedFrom || null,
-    overrides: body.overrides || null,
-  };
-  if (body.effective) {
-    settings.fields = deckFieldsFrom(body.effective);
-    settings.baseline = deckFieldsFrom(body.inherited || body.effective);
-  }
-}
-
-/** 一键优化本牌组的 FSRS 权重：训练完直接写成该牌组的 fsrsWeights 覆盖。 */
-async function optimizeDeckConfig() {
-  const settings = zoneNode.settings;
-  if (settings.optimizing || settings.saving) return;
-  settings.optimizing = true;
-  settings.optimizeNote = '';
-  render();
-  try {
-    const res = await fetch('/api/zone/optimize', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ id: settings.id }),
-    });
-    const body = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(body.error || '优化失败');
-    applyDeckConfig(body);
-    settings.optimizing = false;
-    settings.optimizeNote = `已用 ${Number(body.reviewCount) || 0} 条复习、${Number(body.cardCount) || 0} 张卡重算参数`;
-    showToast('参数已优化');
-    render();
-  } catch (err) {
-    settings.optimizing = false;
-    settings.optimizeNote = '';
-    showToast(String(err.message || err));
-    render();
-  }
-}
-
-/** 恢复继承：清掉本牌组全部覆盖。要点两次，防误触。 */
-async function resetDeckOverrides() {
-  const settings = zoneNode.settings;
-  if (settings.saving) return;
-  if (!settings.armedReset) {
-    settings.armedReset = true;
-    render();
-    setTimeout(() => {
-      if (!zoneNode.settings.armedReset) return;
-      zoneNode.settings.armedReset = false;
-      if (state.screen === 'nodeSettings') render();
-    }, 4000);
-    return;
-  }
-  settings.armedReset = false;
-  settings.saving = true;
-  render();
-  try {
-    const res = await fetch('/api/zone/config', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ id: settings.id, overrides: null }),
-    });
-    const body = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(body.error || '恢复失败');
-    applyDeckConfig(body);
-    settings.saving = false;
-    showToast('已恢复继承');
-    render();
-  } catch (err) {
-    settings.saving = false;
-    showToast(String(err.message || err));
-    render();
-  }
-}
-
-/** 「已改」标记就地刷新，避免输入时整页重渲染丢焦点。 */
-function refreshDeckTags() {
-  const { fields, baseline } = zoneNode.settings;
-  if (!fields) return;
-  for (const field of activeDeckFields()) {
-    const tag = appEl.querySelector(`[data-deck-tag="${field.key}"]`);
-    if (tag) tag.classList.toggle('is-on', isDeckFieldChanged(field, fields, baseline));
-  }
-}
-
-/** 百分比行的上下限收敛：输入框与 ± 键共用。 */
-function clampPercent(field, value) {
-  return Math.min(field.max, Math.max(field.min, Math.round(Number(value) || field.min)));
-}
-
-/** ± 键的禁用态就地同步，避免整页重渲染。 */
-function syncStepButtons(key, field, value) {
-  const dec = appEl.querySelector(`[data-deck-step="${key}:-1"]`);
-  const inc = appEl.querySelector(`[data-deck-step="${key}:1"]`);
-  if (dec) dec.disabled = value <= field.min;
-  if (inc) inc.disabled = value >= field.max;
-}
-
-/** 参数控件的交互绑定（设置页渲染完调用）。 */
-function bindDeckConfigEvents() {
-  appEl.querySelector('#btn-node-settings-save')?.addEventListener('click', () => void submitNodeSettings());
-  appEl.querySelector('#btn-deck-reset')?.addEventListener('click', () => void resetDeckOverrides());
-  appEl.querySelector('#btn-deck-optimize')?.addEventListener('click', () => void optimizeDeckConfig());
-
-  appEl.querySelectorAll('[data-deck-step]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const [key, delta] = btn.getAttribute('data-deck-step').split(':');
-      const field = DECK_FIELDS.find((item) => item.key === key);
-      const settings = zoneNode.settings;
-      if (!field || !settings.fields) return;
-      const next = clampPercent(field, Number(settings.fields[key]) + Number(delta));
-      settings.fields[key] = next;
-      const input = appEl.querySelector(`[data-deck-percent="${key}"]`);
-      if (input) input.value = String(next);
-      syncStepButtons(key, field, next);
-      refreshDeckTags();
-    });
-  });
-  appEl.querySelectorAll('[data-deck-percent]').forEach((input) => {
-    const key = input.getAttribute('data-deck-percent');
-    const field = DECK_FIELDS.find((item) => item.key === key);
-    if (!field) return;
-    input.addEventListener('input', () => {
-      zoneNode.settings.fields[key] = input.value.trim();
-      refreshDeckTags();
-    });
-    input.addEventListener('blur', () => {
-      const next = clampPercent(field, input.value);
-      zoneNode.settings.fields[key] = next;
-      input.value = String(next);
-      syncStepButtons(key, field, next);
-      refreshDeckTags();
-    });
-  });
-  appEl.querySelectorAll('[data-deck-num]').forEach((input) => {
-    input.addEventListener('input', () => {
-      zoneNode.settings.fields[input.getAttribute('data-deck-num')] = input.value.trim();
-      refreshDeckTags();
-    });
-  });
-  appEl.querySelectorAll('[data-deck-text]').forEach((input) => {
-    input.addEventListener('input', () => {
-      zoneNode.settings.fields[input.getAttribute('data-deck-text')] = input.value;
-      refreshDeckTags();
-    });
-  });
-  appEl.querySelectorAll('[data-deck-switch]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const key = btn.getAttribute('data-deck-switch');
-      const settings = zoneNode.settings;
-      settings.fields[key] = settings.fields[key] === false;
-      const on = settings.fields[key] !== false;
-      btn.classList.toggle('is-on', on);
-      btn.setAttribute('aria-checked', String(on));
-      refreshDeckTags();
-    });
-  });
-  appEl.querySelectorAll('[data-deck-choice]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const key = btn.getAttribute('data-deck-choice');
-      zoneNode.settings.fields[key] = btn.getAttribute('data-value');
-      btn.parentElement.querySelectorAll('.seg-btn').forEach((item) => item.classList.toggle('is-on', item === btn));
-      refreshDeckTags();
-    });
-  });
-}
-
-// 文件夹 / 牌组的设置与统计：长按目录树上的文件夹或牌组进入
-
-const zoneNode = {
-  stats: { data: null, error: '', folderId: null, title: '' },
-  settings: {
-    data: null,
-    error: '',
-    zone: 'todo',
-    id: '',
-    saving: false,
-    optimizing: false,
-    optimizeNote: '',
-    fields: null,
-    baseline: null,
-    armedReset: false,
-  },
-};
-
-async function loadZoneStats(folderId = null, title = '') {
-  zoneNode.stats = { data: null, error: '', folderId, title };
-  state.screen = 'nodeStats';
-  render();
-  try {
-    const params = new URLSearchParams({ days: '30' });
-    if (folderId) params.set('folderId', folderId);
-    const data = await fetch(`/api/stats?${params.toString()}`).then(async (res) => {
-      const body = await res.json().catch(() => ({}));
-      if (!res.ok || body.error) throw new Error(body.error || `统计加载失败 (${res.status})`);
-      return body;
-    });
-    zoneNode.stats = { data, error: '', folderId, title: data.title || title };
-    render();
-  } catch (err) {
-    zoneNode.stats.error = String(err.message || err);
-    render();
-  }
-}
-
-async function loadZoneSettings(zone, id, title = '') {
-  zoneNode.settings = {
-    data: null,
-    error: '',
-    zone,
-    id,
-    saving: false,
-    optimizing: false,
-    optimizeNote: '',
-    fields: null,
-    baseline: null,
-    armedReset: false,
-  };
-  state.screen = 'nodeSettings';
-  render();
-  try {
-    const params = new URLSearchParams({ zone, id });
-    const data = await fetch(`/api/zone/config?${params.toString()}`).then(async (res) => {
-      const body = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(body.error || `设置加载失败 (${res.status})`);
-      return body;
-    });
-    zoneNode.settings.data = data;
-    if (!data.path && title) zoneNode.settings.data.path = title;
-    // 只有复习区的牌组真正吃 FSRS 参数；待办走阅读排程、体系无排程，给控件就是假按钮
-    if (zone === 'review' && data.effective) {
-      zoneNode.settings.fields = deckFieldsFrom(data.effective);
-      zoneNode.settings.baseline = deckFieldsFrom(data.inherited || data.effective);
-    }
-    render();
-  } catch (err) {
-    zoneNode.settings.error = String(err.message || err);
-    render();
-  }
-}
-
-function renderNodeStatsScreen() {
-  const { data, error, title } = zoneNode.stats;
-  const summary = data?.summary || {};
-  const daily = data?.daily || [];
-  const ratings = data?.ratings || [];
-  const forecast = (data?.forecast || []).slice(0, 7);
-  const maxDaily = Math.max(1, ...daily.map((d) => Number(d.answers) || 0));
-  const cells = [
-    ['卡片总数', summary.total],
-    ['检测卡', summary.tests],
-    ['新卡', summary.newCards],
-    ['已学', summary.learned],
-    ['待办推送', summary.pushing],
-    ['暂停', summary.suspended],
-  ];
-  const ratingTotal = ratings.reduce((sum, n) => sum + (Number(n) || 0), 0) || 1;
-  return `
-    <div class="appbar">
-      <button type="button" class="ab-btn" id="btn-node-stats-back" title="返回">${svgIcon('corner-up-left', 20)}</button>
-      <div class="ab-title">统计</div>
-      <div class="abbar-right">
-        <button type="button" class="ab-btn" id="btn-drawer" title="菜单">${svgIcon('menu', 20)}</button>
-      </div>
-    </div>
-    <div class="scroll-area">
-      <div class="node-title">${esc(data?.title || title || '全部牌组')}</div>
-      ${error ? `<div class="empty-hint">${esc(error)}</div>` : ''}
-      ${
-        !data && !error
-          ? '<div class="empty-hint">正在统计…</div>'
-          : data
-            ? `
-        <div class="stat-grid">
-          ${cells.map(([label, value]) => `<div class="stat-cell"><span class="stat-value">${Number(value) || 0}</span><span class="stat-label">${label}</span></div>`).join('')}
-        </div>
-        <div class="stat-section">
-          <div class="stat-section-title">近 30 天复习</div>
-          <div class="stat-bars">
-            ${daily.length
-              ? daily
-                  .slice(-30)
-                  .map(
-                    (d) =>
-                      `<div class="stat-bar" title="${esc(d.day)}：${Number(d.answers) || 0} 次"><span style="height:${Math.max(3, Math.round(((Number(d.answers) || 0) / maxDaily) * 46))}px"></span></div>`,
-                  )
-                  .join('')
-              : '<div class="empty-hint">这段时间没有复习记录</div>'}
+</label>`}function Qs(e){return e==="moveDeck"?"review":e==="moveSystem"?"system":"todo"}function _r(e){return e==="moveDeck"?"牌组":e==="moveSystem"?"体系文件夹":"待办文件夹"}function rd(e){return e==="moveDeck"?"review-deck:default":e==="moveSystem"?"system-folder:default":"folder:unfiled"}function Vn(e){return e==="moveDeck"?n.deckData?.decks||[]:e==="moveSystem"?n.systemData?.containers||[]:n.todoData?.folders||[]}async function ei(e){e==="moveDeck"&&!n.deckData&&v.decks?n.deckData=await v.decks():e==="moveSystem"&&!n.systemData&&v.systemTree?n.systemData=await v.systemTree():e==="moveTodo"&&!n.todoData&&v.todoTree&&(n.todoData=await v.todoTree())}function Kn(e){let t=Vn(e),r=rd(e),s=new Map,i=new Set(t.map(c=>c.id));for(let c of t){let d=c.parentId&&i.has(c.parentId)?c.parentId:null,u=s.get(d)||[];u.push(c),s.set(d,u)}let a=[],o=new Set,l=(c,d,u)=>{for(let b of s.get(c)||[]){if(o.has(b.id))continue;o.add(b.id);let f=b.id===r?b.title||"默认":b.title||"未命名",g=u?`${u} / ${f}`:f;a.push({id:b.id,title:f,path:g,depth:d}),l(b.id,d+1,g)}};l(null,0,"");for(let c of t){if(o.has(c.id))continue;let d=c.id===r?c.title||"默认":c.title||"未命名";a.push({id:c.id,title:d,path:d,depth:0})}return a}function ti(e,t){if(!t)return!0;let r=t.toLowerCase();if(e.path.toLowerCase().includes(r)||e.title.toLowerCase().includes(r))return!0;let s=r.split(/\/|::/).map(o=>o.trim()).filter(Boolean);if(s.length<=1)return!1;let i=e.path.toLowerCase().split(" / "),a=0;for(let o of s){let l=-1;for(let c=a;c<i.length;c+=1)if(i[c].includes(o)){l=c;break}if(l<0)return!1;a=l+1}return!0}function Ka(e){let t=[...n.browseSelected||[]];if(!t.length)return void w("请先选择卡片");let r=(n.browseCards||[]).filter(H=>n.browseSelected.has(H.id)),s=n.browseScope==="review"?"moveDeck":n.browseScope==="system"?"moveSystem":"moveTodo",i="",a="",o=!1,l=!1,c=H=>{if(!r.length)return null;let N=H==="moveDeck"?"deckId":H==="moveSystem"?"systemFolderId":"folderId",F=r[0]?.[N]||null;return F&&r.every(j=>(j[N]||null)===F)?String(F):null},d=t.length===1&&r[0]?.title?`将「${r[0].title}」移至指定位置`:`将已选 ${t.length} 张卡片移至指定位置`,u=Y(`
+    <form class="batch-form anki-move-form">
+<div class="anki-move-head">
+<div class="anki-move-title-wrap">
+          <strong>更改牌组 / 文件夹</strong>
+          <small>${m(d)}</small>
+</div>
+<button type="button" class="ab-btn" id="btn-move-toggle-add" title="新建牌组或文件夹" aria-label="新建牌组或文件夹">${O("plus",19)}</button>
+</div>
+<div class="anki-move-search-wrap">
+<span class="anki-move-search-icon" aria-hidden="true">${O("search",15)}</span>
+        <input type="search" id="anki-move-filter" class="text-input anki-move-filter" autocomplete="off" placeholder="筛选…" />
+</div>
+<div class="anki-move-create-row" id="anki-move-create-row" hidden>
+        <input type="text" id="anki-move-create-input" class="text-input" autocomplete="off" placeholder="新名称（支持 / 或 :: 建子级）" />
+<button type="button" class="btn-flat is-primary" id="btn-anki-move-create-ok">新建</button>
+</div>
+<div class="anki-move-list" id="anki-move-list" role="listbox" aria-label="目标列表"></div>
+<div role="alert"></div>
+      <footer>
+<button type="button" class="btn-flat" id="btn-move-add-foot">新建…</button>
+<div class="anki-move-foot-right">
+<button type="button" class="btn-flat" data-dialog-cancel>取消</button>
+<button type="submit" class="btn-flat is-primary" id="btn-batch-confirm">移入</button>
+</div>
+      </footer>
+    </form>
+  `);if(!u)return;u.id="browse-batch-dialog",u.classList.add("anki-move-dialog");let b=u.querySelector("form"),f=u.querySelector("#anki-move-filter"),g=u.querySelector("#anki-move-create-row"),$=u.querySelector("#anki-move-create-input"),I=u.querySelector("#btn-anki-move-create-ok"),T=u.querySelector("#anki-move-list"),p=u.querySelector('[role="alert"]'),y=u.querySelector("#btn-batch-confirm"),h=[...u.querySelectorAll("[data-move-zone]")],S=()=>{y.disabled=l||!i,I.disabled=l},E=async H=>{if(!H||l)return;l=!0,p.textContent="",S();let N=await e(s,H,p);l=!1,N?u.close():S()},L=()=>{let H=_r(s);f.placeholder=`筛选${H}…`,$.placeholder=`新${H}名（支持 / 或 :: 建子级）`;for(let B of h){let K=B.dataset.moveZone===s;B.classList.toggle("is-active",K),B.setAttribute("aria-selected",String(K))}g.hidden=!o;let F=Kn(s).filter(B=>ti(B,a)),j=c(s);if(F.some(B=>B.id===i)||(i=F.find(B=>B.id===j)?.id||F[0]?.id||""),!F.length){T.innerHTML=`<div class="anki-move-empty">没有匹配的${m(H)}，可点上方「+」新建</div>`,S();return}let z=!!a.trim();T.innerHTML=F.map(B=>{let K=B.id===i,J=B.id===j,W=z?12:12+Math.min(B.depth,5)*18,me=!z&&B.depth>0?'<span class="anki-move-branch">└</span>':"",At=z?B.path:B.title;return`<button type="button" class="anki-move-row${K?" is-selected":""}" style="padding-left:${W}px" role="option" aria-selected="${K}" data-target-id="${m(B.id)}">
+<span class="anki-move-name">${me}${m(At)}</span>
+          ${J?'<span class="anki-move-badge">当前</span>':""}
+        </button>`}).join(""),T.querySelectorAll("[data-target-id]").forEach(B=>{B.addEventListener("click",()=>{i=B.dataset.targetId||"",T.querySelectorAll(".anki-move-row").forEach(K=>{let J=K.dataset.targetId===i;K.classList.toggle("is-selected",J),K.setAttribute("aria-selected",String(J))}),S()}),B.addEventListener("dblclick",()=>{let K=B.dataset.targetId||"";K&&E(K)})}),S()},M=()=>{o=!o,g.hidden=!o,o&&(!$.value&&a.trim()&&($.value=a.trim()),$.focus())},P=async()=>{if(l)return;let H=$.value.split(/\/|::/).map(N=>N.trim()).filter(Boolean);if(!H.length){p.textContent=`请输入新${_r(s)}名称`,$.focus();return}if(typeof v.zoneCreate!="function"){p.textContent="当前环境不支持新建容器";return}l=!0,p.textContent="",S();try{let N=Qs(s),F=null;for(let j of H){let z=Vn(s).find(B=>(B.parentId||null)===F&&B.title===j);if(z)F=z.id;else{let B=await v.zoneCreate({zone:N,parentId:F,title:j});s==="moveDeck"&&v.decks?n.deckData=await v.decks():s==="moveSystem"&&v.systemTree?n.systemData=await v.systemTree():s==="moveTodo"&&v.todoTree&&(n.todoData=await v.todoTree()),F=B?.id||B?.node?.id||Vn(s).find(K=>(K.parentId||null)===F&&K.title===j)?.id||F}}F&&(i=F),$.value="",o=!1,a="",f.value="",l=!1,L(),T.querySelector(".anki-move-row.is-selected")?.scrollIntoView?.({block:"nearest"})}catch(N){l=!1,p.textContent=String(N instanceof Error?N.message:N),S()}};f.addEventListener("input",()=>{a=f.value.trim(),L()}),u.querySelector("#btn-move-toggle-add")?.addEventListener("click",M),u.querySelector("#btn-move-add-foot")?.addEventListener("click",M),I.addEventListener("click",()=>{P()}),$.addEventListener("keydown",H=>{H.key==="Enter"&&(H.preventDefault(),P())}),u.querySelector("[data-dialog-cancel]")?.addEventListener("click",()=>u.close()),b.onsubmit=H=>{H.preventDefault(),E(i)},ei(s).catch(()=>{}).finally(()=>{L(),T.querySelector(".anki-move-row.is-selected")?.scrollIntoView?.({block:"nearest"})})}function ni(e){return e==="review"?"moveDeck":e==="system"?"moveSystem":"moveTodo"}function ri(e){return"全部"}function si(e,t){let r=ri(e);if(!t||t==="__all__")return r;let s=Kn(ni(e)).find(o=>o.id===t),i=s?s.path:r,a=i.split(" / ");return a.length<=2?i:`${a[0]} / … / ${a[a.length-1]}`}function jr(){let e=n.browseScope||"todo";if(e==="all")return"全部卡片";let t=n.browseContainerId||"__all__",r=ri(e);if(t==="__all__")return r;let s=Kn(ni(e)).find(i=>i.id===t);return s?s.path:r}function ii(){let e=jr(),t=e.split(" / ");return t.length<=2?e:`${t[0]} / … / ${t[t.length-1]}`}function ai(e){let{scope:t,onSelect:r,onUndo:s,canUndo:i=!1,allowCreate:a=!0}=e,o=e.currentId||"__all__",l=ni(t),c=_r(l),d=ri(t),u=Qs(l),b="",f=!1,g=!1,$=!1,I=Y(`
+    <form class="batch-form anki-move-form">
+<div class="anki-move-head">
+<div class="anki-move-head-normal" id="cb-pick-head-normal">
+          <strong>选择${m(c)}</strong>
+<div class="anki-move-head-actions">
+            ${s?`<button type="button" class="ab-btn" id="btn-cb-pick-undo" title="撤回上次选择" aria-label="撤回上次选择"${i?"":" disabled"}>${O("undo",18)}</button>`:""}
+            <button type="button" class="ab-btn" id="btn-cb-pick-search" title="搜索${m(c)}" aria-label="搜索${m(c)}">${O("search",18)}</button>
+            ${a?`<button type="button" class="ab-btn" id="btn-cb-pick-add" title="新建${m(c)}" aria-label="新建${m(c)}">${O("plus",19)}</button>`:""}
           </div>
-        </div>
-        <div class="stat-section">
-          <div class="stat-section-title">评分分布</div>
-          ${['重来', '困难', '良好', '简单']
-            .map((label, index) => {
-              const value = Number(ratings[index]) || 0;
-              return `<div class="stat-row"><span>${label}</span><span class="stat-bar-inline"><i style="width:${Math.round((value / ratingTotal) * 100)}%"></i></span><span class="stat-num">${value}</span></div>`;
-            })
-            .join('')}
-        </div>
-        <div class="stat-section">
-          <div class="stat-section-title">未来 7 天到期</div>
-          ${forecast.length
-            ? forecast.map((row) => `<div class="stat-row"><span>${esc(row.day)}</span><span class="stat-num">${Number(row.count) || 0}</span></div>`).join('')
-            : '<div class="empty-hint">近期没有到期卡片</div>'}
-        </div>
-      `
-            : ''
-      }
-    </div>
-  `;
-}
-
-function renderNodeSettingsScreen() {
-  const { data, error, saving, fields, armedReset, optimizing, optimizeNote } = zoneNode.settings;
-  const editable = Boolean(data?.effective && fields);
-  const reviewZone = zoneNode.settings.zone === 'review';
-  const hint =
-    zoneNode.settings.zone === 'todo'
-      ? '待办按阅读排程走，这里的 FSRS 参数不影响它；卡片进了复习牌组才按牌组设置算。'
-      : '这个文件夹没有复习参数，复习按卡片所在牌组走。';
-  return `
+</div>
+<div class="anki-move-head-search" id="cb-pick-head-search" hidden>
+<button type="button" class="ab-btn" id="btn-cb-pick-search-close" title="收起搜索" aria-label="收起搜索">${O("arrow-left",18)}</button>
+          <input type="search" id="cb-pick-filter" class="cb-appbar-search-input" placeholder="筛选${m(c)}…" autocomplete="off" />
+<button type="button" class="ab-btn cb-search-clear" id="btn-cb-pick-search-clear" title="清空" hidden>${O("x",17)}</button>
+</div>
+</div>
+<div class="anki-move-create-row" id="cb-pick-create-row" hidden>
+        <input type="text" id="cb-pick-create-input" class="text-input" placeholder="新${m(c)}名（支持 / 或 :: 建子级）" autocomplete="off" />
+<button type="button" class="btn-flat is-primary" id="btn-cb-pick-create-ok">新建</button>
+</div>
+<div class="anki-move-list" id="cb-pick-list" role="listbox" aria-label="${m(c)}列表"></div>
+<div role="alert"></div>
+      <footer class="is-end">
+<button type="button" class="btn-flat" data-dialog-cancel>取消</button>
+      </footer>
+    </form>
+  `);if(!I)return;I.id="browse-container-dialog",I.classList.add("anki-move-dialog");let T=I.querySelector("#cb-pick-head-normal"),p=I.querySelector("#cb-pick-head-search"),y=I.querySelector("#cb-pick-filter"),h=I.querySelector("#btn-cb-pick-search-clear"),S=I.querySelector("#cb-pick-create-row"),E=I.querySelector("#cb-pick-create-input"),L=I.querySelector("#btn-cb-pick-create-ok"),M=I.querySelector("#cb-pick-list"),P=I.querySelector('[role="alert"]'),H=()=>{T&&(T.hidden=f),p&&(p.hidden=!f),h&&(h.hidden=!b)},N=()=>{if(!M)return;S&&(S.hidden=!g);let F=b.trim(),j=Kn(l).filter(B=>ti(B,F)),z=[];(!F||d.toLowerCase().includes(F.toLowerCase()))&&z.push(`<button type="button" class="anki-move-row${o==="__all__"?" is-selected":""}" data-pick-container="__all__"><span class="anki-move-name">${m(d)}</span>${o==="__all__"?'<span class="anki-move-badge">当前</span>':""}</button>`);for(let B of j){let K=B.id===o,J=F?12:12+Math.min(B.depth,5)*18,W=!F&&B.depth>0?'<span class="anki-move-branch">└</span>':"";z.push(`<button type="button" class="anki-move-row${K?" is-selected":""}" style="padding-left:${J}px" data-pick-container="${m(B.id)}"><span class="anki-move-name">${W}${m(F?B.path:B.title)}</span>${K?'<span class="anki-move-badge">当前</span>':""}</button>`)}M.innerHTML=z.length?z.join(""):`<div class="anki-move-empty">没有匹配的${m(c)}</div>`,M.querySelectorAll("[data-pick-container]").forEach(B=>{B.onclick=()=>{I.close(),r(B.dataset.pickContainer||"__all__")}})};I.querySelector("#btn-cb-pick-undo")?.addEventListener("click",()=>{!i||!s||(I.close(),s())}),I.querySelector("#btn-cb-pick-search")?.addEventListener("click",()=>{f=!0,H(),y?.focus()}),I.querySelector("#btn-cb-pick-search-close")?.addEventListener("click",()=>{f=!1,b="",y&&(y.value=""),H(),N()}),h?.addEventListener("click",()=>{b="",y&&(y.value="",y.focus()),H(),N()}),y&&(y.oninput=()=>{b=y.value,H(),N()}),I.querySelector("#btn-cb-pick-add")?.addEventListener("click",()=>{g=!g,N(),g&&E?.focus()}),L?.addEventListener("click",async()=>{if($||!E)return;let F=E.value.split(/\/|::/).map(j=>j.trim()).filter(Boolean);if(!F.length){P&&(P.textContent=`请输入${c}名称`);return}if(typeof v.zoneCreate!="function"){P&&(P.textContent="当前环境不支持新建");return}$=!0,L.disabled=!0,P&&(P.textContent="");try{let j=null,z="__all__";for(let B of F){let K=Vn(l).find(me=>(me.parentId||null)===j&&(me.title||"").trim().toLowerCase()===B.toLowerCase());if(K){j=K.id,z=K.id;continue}let J=await v.zoneCreate({zone:u,parentId:j,title:B}),W=typeof J=="string"?J:String(J?.id||J?.container?.id||J?.deck?.id||J?.folder?.id||"");if(u==="review"&&v.decks?n.deckData=await v.decks():u==="system"&&v.systemTree?n.systemData=await v.systemTree():v.todoTree&&(n.todoData=await v.todoTree()),!W)throw Error("未能确认新建位置，请刷新重试。");j=W,z=W}I.close(),r(z)}catch(j){P&&(P.textContent=String(j instanceof Error?j.message:j))}finally{$=!1,L.disabled=!1}}),I.querySelectorAll("[data-dialog-cancel]").forEach(F=>{F.onclick=()=>I.close()}),H(),ei(l).catch(()=>{}).finally(()=>N())}function Za(e,t,r=!1){let s=n.browseScope||"todo";s!=="all"&&ai({scope:s==="review"?"review":s==="system"?"system":"todo",currentId:n.browseContainerId||"__all__",onSelect:e,onUndo:t,canUndo:r,allowCreate:!0})}function sd(e){let{rule:t,inherited:r}=e,s={"":"继承上级",hold:"标注并进入留存判断",tag:"只标注"};return`<div class="settings-group">
+<div class="settings-group-title">待办设置 · ${m(e.path)}</div>
+<label class="settings-row settings-input-row">稍后累计阈值
+      <input type="number" class="settings-num" data-folder-later="threshold" min="0" max="1000000" step="1" placeholder="继承上级" value="${m(t.threshold??"")}">
+</label>
+<label class="settings-row settings-input-row">达到稍后阈值时
+      <select class="settings-select" data-folder-later="action">
+        ${Object.entries(s).map(([i,a])=>`<option value="${i}" ${i===(t.action||"")?"selected":""}>${a}</option>`).join("")}
+      </select>
+</label>
+<div class="settings-hint">阈值留空或选择继承上级时，依次使用上级文件夹和全局默认设置。0 表示关闭。<br>
+      上级设置为 ${r.threshold} 次，${s[r.action]}。</div>
+</div>`}function id(){let e=G.settings,t=k.querySelector('[data-folder-later="threshold"]'),r=k.querySelector('[data-folder-later="action"]');!t||!r||(t.onchange=r.onchange=async()=>{if(e.saving||!t.reportValidity())return;let s={};t.value!==""&&(s.threshold=t.valueAsNumber),r.value&&(s.action=r.value),e.saving=!0,t.disabled=r.disabled=!0;try{let i=await v.saveFolderLater({id:e.id,rule:s});e.data=i,n.studySettings&&(n.studySettings.laterFolders=i.laterFolders),w("已保存")}catch(i){w(String(i.message||i))}finally{e.saving=!1,e===G.settings&&n.screen==="nodeSettings"&&x()}})}var G={stats:{data:null,error:"",folderId:null,title:"",tab:"review"},settings:{data:null,error:"",zone:"todo",id:"",saving:!1,optimizing:!1,optimizeNote:"",fields:null,baseline:null,armedReset:!1}},Vr=0;function ad(e,t){return t==="review"||t==="todo"?t:e&&!e.startsWith("review-deck:")&&!e.startsWith("system-folder:")?"todo":"review"}async function Nt(e=null,t="",r){let s=++Vr,i=ad(e,r);if(G.stats={data:null,error:"",folderId:e,title:t,tab:i},n.screen="nodeStats",x(),typeof requestAnimationFrame=="function"&&await new Promise(a=>requestAnimationFrame(()=>setTimeout(a,0))),!(s!==Vr||n.screen!=="nodeStats"))try{let a=new URLSearchParams({days:"30"});e&&a.set("folderId",e);let o=await fetch(`/api/stats?${a.toString()}`).then(async l=>{let c=await l.json().catch(()=>({}));if(!l.ok||c.error)throw new Error(c.error||`统计加载失败 (${l.status})`);return c});if(s!==Vr||n.screen!=="nodeStats")return;G.stats={data:o,error:"",folderId:e,title:o.title||t,tab:i},x()}catch(a){if(s!==Vr||n.screen!=="nodeStats")return;G.stats.error=String(a.message||a),x()}}async function Kr(e,t,r=""){G.settings={data:null,error:"",zone:e,id:t,saving:!1,optimizing:!1,optimizeNote:"",fields:null,baseline:null,armedReset:!1},n.screen="nodeSettings",x();try{let s=new URLSearchParams({zone:e,id:t}),i=await fetch(`/api/zone/config?${s.toString()}`).then(async a=>{let o=await a.json().catch(()=>({}));if(!a.ok)throw new Error(o.error||`设置加载失败 (${a.status})`);return o});G.settings.data=i,!i.path&&r&&(G.settings.data.path=r),e==="review"&&i.effective&&(G.settings.fields=Zn(i.effective),G.settings.baseline=Zn(i.inherited||i.effective)),x()}catch(s){G.settings.error=String(s.message||s),x()}}function Ga(){let{data:e,error:t,title:r,folderId:s,tab:i}=G.stats,a=i==="todo"?"todo":"review",l=s?e?.title||r||si(a,s):a==="todo"?"全部待办目录":"全部牌组",c=e?.summary||{},d=e?.daily||[],u=e?.ratings||[],b=(e?.forecast||[]).slice(0,7),f=Math.max(1,...d.map(I=>Number(I.answers)||0)),g=[["卡片总数",c.total],["检测卡",c.tests],["新卡",c.newCards],["已学",c.learned],["待办推送",c.pushing],["暂停",c.suspended]],$=u.reduce((I,T)=>I+(Number(T)||0),0)||1;return`
     <div class="appbar">
-      <button type="button" class="ab-btn" id="btn-node-settings-back" title="返回">${svgIcon('corner-up-left', 20)}</button>
-      <div class="ab-title">${reviewZone ? '牌组选项' : '文件夹设置'}</div>
-      <div class="abbar-right">
-        ${editable ? '<button type="button" class="ab-btn" id="btn-node-settings-save" title="保存">✓</button>' : ''}
-        <button type="button" class="ab-btn" id="btn-drawer" title="菜单">${svgIcon('menu', 20)}</button>
-      </div>
+<button type="button" class="ab-btn" id="btn-node-stats-back" title="返回">${O("corner-up-left",20)}</button>
+<div class="ab-title">统计</div>
+<div class="abbar-right">
+<button type="button" class="ab-btn" id="btn-drawer" title="菜单">${O("menu",20)}</button>
+</div>
+</div>
+<div class="scroll-area">
+<div class="stats-top-controls">
+<div class="stats-mode-tabs" role="tablist" aria-label="统计分类">
+<button type="button" class="stats-mode-tab${i==="review"?" is-active":""}" id="btn-stats-tab-review" role="tab" aria-selected="${i==="review"}">复习统计</button>
+<button type="button" class="stats-mode-tab${i==="todo"?" is-active":""}" id="btn-stats-tab-todo" role="tab" aria-selected="${i==="todo"}">待办统计</button>
+</div>
+<button type="button" class="stats-scope-trigger" id="btn-stats-scope-picker" aria-label="选择统计范围">
+<span class="stats-scope-trigger-label">${m(l)}</span>
+<span class="stats-scope-trigger-caret" aria-hidden="true">▾</span>
+</button>
+</div>
+      ${t?`<div class="empty-hint">${m(t)}</div>`:""}
+      ${!e&&!t?'<div class="empty-hint">正在统计…</div>':e?`
+        ${e.charts?'<div id="mobile-charts"></div>':`<div class="stat-grid">
+          ${g.map(([I,T])=>`<div class="stat-cell"><span class="stat-value">${Number(T)||0}</span><span class="stat-label">${I}</span></div>`).join("")}
+        </div>
+<div class="stat-section">
+<div class="stat-section-title">近 30 天复习</div>
+<div class="stat-bars">
+            ${d.length?d.slice(-30).map(I=>`<div class="stat-bar" title="${m(I.day)}：${Number(I.answers)||0} 次"><span style="height:${Math.max(3,Math.round((Number(I.answers)||0)/f*46))}px"></span></div>`).join(""):'<div class="empty-hint">这段时间没有复习记录</div>'}
+          </div>
+</div>
+<div class="stat-section">
+<div class="stat-section-title">评分分布</div>
+          ${["重来","困难","良好","简单"].map((I,T)=>{let p=Number(u[T])||0;return`<div class="stat-row"><span>${I}</span><span class="stat-bar-inline"><i style="width:${Math.round(p/$*100)}%"></i></span><span class="stat-num">${p}</span></div>`}).join("")}
+        </div>
+<div class="stat-section">
+<div class="stat-section-title">未来 7 天到期</div>
+          ${b.length?b.map(I=>`<div class="stat-row"><span>${m(I.day)}</span><span class="stat-num">${Number(I.count)||0}</span></div>`).join(""):'<div class="empty-hint">近期没有到期卡片</div>'}
+        </div>`}
+      `:""}
     </div>
-    <div class="scroll-area">
-      ${error ? `<div class="empty-hint">${esc(error)}</div>` : ''}
-      ${
-        !data && !error
-          ? '<div class="empty-hint">正在读取设置…</div>'
-          : data
-            ? `
-        ${
-          editable
-            ? `<div class="settings-group">
-                 <div class="settings-group-title">${esc(data.path || '')}${data.inheritedFrom ? `（继承自 ${esc(data.inheritedFrom)}）` : ''}</div>
-                 ${activeDeckFields().map((field) => renderDeckRow(field, zoneNode.settings)).join('')}
+  `}function Ja(){let{data:e,error:t,saving:r,fields:s,armedReset:i,optimizing:a,optimizeNote:o}=G.settings,l=!!(e?.effective&&s),c=G.settings.zone==="review",d=G.settings.zone==="todo"?"待办按阅读排程走，这里的 FSRS 参数不影响它；卡片进了复习牌组才按牌组设置算。":"这个文件夹没有复习参数，复习按卡片所在牌组走。";return`
+    <div class="appbar">
+<button type="button" class="ab-btn" id="btn-node-settings-back" title="返回">${O("corner-up-left",20)}</button>
+<div class="ab-title">${c?"牌组选项":"文件夹设置"}</div>
+<div class="abbar-right">
+        ${l?'<button type="button" class="ab-btn" id="btn-node-settings-save" title="保存">✓</button>':""}
+        <button type="button" class="ab-btn" id="btn-drawer" title="菜单">${O("menu",20)}</button>
+</div>
+</div>
+<div class="scroll-area">
+      ${t?`<div class="empty-hint">${m(t)}</div>`:""}
+      ${!e&&!t?'<div class="empty-hint">正在读取设置…</div>':e?`
+        ${l?`<div class="settings-group">
+<div class="settings-group-title">${m(e.path||"")}${e.inheritedFrom?`（继承自 ${m(e.inheritedFrom)}）`:""}</div>
+                 ${un().map(u=>Ua(u,G.settings)).join("")}
                </div>
+               ${de?Gn(G.settings.id):""}
                <div class="deck-actions">
-                 ${ANDROID_APP ? '' : `<button type="button" class="btn-flat" id="btn-deck-optimize"${optimizing ? ' disabled' : ''}>${optimizing ? '正在优化…' : '优化 FSRS 参数'}</button>`}
-                 <button type="button" class="btn-flat${armedReset ? ' is-armed' : ''}" id="btn-deck-reset">${armedReset ? '确认恢复？' : '恢复继承'}</button>
-               </div>
-               <div class="deck-note">${
-                 optimizing
-                   ? '正在用这个牌组的复习记录重算权重，卡片多时可能要等一会儿。'
-                   : optimizeNote
-                     ? `${esc(optimizeNote)}，已写入本牌组。`
-                     : '优化会用本牌组的复习记录重算 FSRS 权重；改动只作用于这个牌组，子牌组没单独设置时跟着它走。'
-               }</div>`
-            : `<div class="empty-hint">${hint}</div>`
-        }
-        ${saving ? '<div class="empty-hint">正在保存…</div>' : ''}
-      `
-            : ''
-      }
+                 ${de?"":`<button type="button" class="btn-flat" id="btn-deck-optimize"${a?" disabled":""}>${a?"正在优化…":"优化 FSRS 参数"}</button>`}
+                 <button type="button" class="btn-flat${i?" is-armed":""}" id="btn-deck-reset">${i?"确认恢复？":"恢复继承"}</button>
+</div>
+<div class="deck-note">${de?"子牌组未单独设置的参数跟随本牌组。":a?"正在用这个牌组的复习记录重算权重，卡片多时可能要等一会儿。":o?`${m(o)}，已写入本牌组。`:"优化会用本牌组的复习记录重算 FSRS 权重；改动只作用于这个牌组，子牌组没单独设置时跟着它走。"}</div>`:de&&G.settings.zone==="todo"?sd(e):`<div class="empty-hint">${d}</div>`}
+        ${r?'<div class="empty-hint">正在保存…</div>':""}
+      `:""}
     </div>
-  `;
-}
-
-/** 新建子牌组 / 子文件夹：建完展开父级并刷新所在区。 */
-async function submitZoneChild() {
-  const sheet = state.childSheet;
-  if (!sheet || sheet.saving) return;
-  const title = (sheet.draft || '').trim();
-  if (!title) return showToast('名称不能为空');
-  sheet.saving = true;
-  renderOverlays();
-  try {
-    const res = await fetch('/api/zone/create', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ zone: sheet.zone, parentId: sheet.parentId, title }),
-    });
-    const body = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(body.error || '创建失败');
-    state.childSheet = null;
-    // 建完把父级展开，否则新节点藏在折叠里看不到
-    const collapsed =
-      sheet.zone === 'review'
-        ? state.collapsedDecks
-        : sheet.zone === 'system'
-          ? state.collapsedSystemFolders
-          : state.collapsedTodoFolders;
-    collapsed.delete(sheet.parentId);
-    if (body.id) collapsed.delete(body.id);
-    // 待办 / 体系树有行数上限，新节点可能落在上限之外，先标记它再刷新
-    state.revealNodeId = body.id || null;
-    if (body.id) {
-      if (sheet.zone === 'review') state.selectedDeckId = body.id;
-      else if (sheet.zone === 'system') state.selectedSystemId = body.id;
-      else state.selectedTodoId = body.id;
-    }
-    showToast('已创建');
-    if (sheet.zone === 'review') await loadDecks();
-    else if (sheet.zone === 'system') await loadSystem();
-    else await loadTodo();
-    if (body.id) {
-      appEl
-        .querySelector(`[data-tree-node="${body.id}"]`)
-        ?.scrollIntoView({ block: 'center' });
-    }
-  } catch (err) {
-    sheet.saving = false;
-    showToast(String(err.message || err));
-    renderOverlays();
-  }
-}
-
-/** 长按菜单里的重命名：只改容器标题，写完刷新所在区。 */
-async function submitZoneRename() {
-  const sheet = state.renameSheet;
-  if (!sheet || sheet.saving) return;
-  const title = (sheet.draft || '').trim();
-  if (!title) return showToast('名称不能为空');
-  sheet.saving = true;
-  renderOverlays();
-  try {
-    const res = await fetch('/api/zone/rename', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ zone: sheet.zone, id: sheet.id, title }),
-    });
-    const body = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(body.error || '保存失败');
-    state.renameSheet = null;
-    showToast('已重命名');
-    if (sheet.zone === 'review') await loadDecks();
-    else if (sheet.zone === 'system') await loadSystem();
-    else await loadTodo();
-  } catch (err) {
-    sheet.saving = false;
-    showToast(String(err.message || err));
-    renderOverlays();
-  }
-}
-
-/** 删除确认后的落地：子树软删除，卡片回默认容器，删完清掉选中并刷新所在区。 */
-async function submitZoneRemove() {
-  const sheet = state.removeSheet;
-  if (!sheet || sheet.busy) return;
-  sheet.busy = true;
-  renderOverlays();
-  try {
-    const res = await fetch('/api/zone/remove', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ zone: sheet.zone, id: sheet.id }),
-    });
-    const body = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(body.error || '删除失败');
-    state.removeSheet = null;
-    if (sheet.zone === 'review') state.selectedDeckId = null;
-    else if (sheet.zone === 'system') state.selectedSystemId = null;
-    else state.selectedTodoId = null;
-    const token = body.undoToken || '';
-    if (sheet.zone === 'review') await loadDecks();
-    else if (sheet.zone === 'system') await loadSystem();
-    else await loadTodo();
-    showToast('已删除', token ? { actionLabel: '撤销', onAction: () => void undoZoneRemove(token) } : {});
-  } catch (err) {
-    sheet.busy = false;
-    state.removeSheet = null;
-    showToast(String(err.message || err));
-    renderOverlays();
-  }
-}
-
-/** 撤销刚才的删除：服务端按 token 恢复，成功后刷新当前区。 */
-async function undoZoneRemove(token) {
-  try {
-    const res = await fetch('/api/zone/undo', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ token }),
-    });
-    const body = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(body.error || '撤销失败');
-    showToast(body.title ? `已恢复「${body.title}」` : '已恢复');
-    if (state.screen === 'decks' || state.screen === 'review') await loadDecks();
-    else if (state.screen === 'system') await loadSystem();
-    else if (state.screen === 'todo') await loadTodo();
-  } catch (err) {
-    showToast(String(err.message || err));
-  }
-}
-
-/** 设置与统计页的交互绑定。 */
-function bindZoneNodeEvents() {
-  appEl.querySelector('#btn-node-stats-back')?.addEventListener('click', () => {
-    if (zoneNode.stats.folderId) void switchZone(zoneNode.stats.folderId.startsWith('review-deck:') ? 'decks' : 'system');
-    else void switchZone('decks');
-  });
-  appEl.querySelector('#btn-node-settings-back')?.addEventListener('click', () => {
-    const zone = zoneNode.settings.zone;
-    void switchZone(zone === 'review' ? 'decks' : zone === 'system' ? 'system' : 'todo');
-  });
-  bindDeckConfigEvents();
-}
-
-// 浮层渲染：库切换、抽屉、筛选弹层、记忆树、卡片查看与编辑页
-
-function cardKindText(kind, suffix = '卡') {
-  return '<span class="kind-text" data-tone="' + esc(kind) + '">' + kindLabel(kind) + suffix + '</span>';
-}
-
-// 各区独立追溯父级，资料不完整或成环时只展示可确认的路径。
-function editorPath(zone, id, fallback) {
-  const system = zone === 'system';
-  const data = system ? state.systemData : state.todoData;
-  const folders = zone === 'review' ? state.deckData.decks : system ? data.containers : data.folders;
-  const nodes = new Map(folders.map(f => [f.id, f]));
-  if (zone !== 'review') {
-    for (const card of data.cards) nodes.set(card.id, card);
-  }
-  const titles = [];
-  const seen = new Set();
-  while (id && !seen.has(id) && nodes.has(id)) {
-    seen.add(id);
-    const node = nodes.get(id);
-    titles.push(node.title || '未命名');
-    id = system ? node.containerId || node.parentId : node.parentId || node.folderId;
-  }
-  return titles.length ? titles.reverse() : [fallback || '默认'];
-}
-
-function editorLocation(item, creating) {
-  const zone = creating ? item.zone : state.screen === 'system' ? 'system'
-    : ['decks','overview','review','browse'].includes(state.screen) ? 'review' : 'todo';
-  const lines = [];
-  const add = (label, titles) => {
-    const crumbs = titles.map(title => {
-      const chars = Array.from(title);
-      const short = chars.length > 30 ? chars.slice(0,29).join('') + '…' : title;
-      return '<span class="crumb" data-full="' + esc(title) + '">' + esc(short) + '</span>';
-    });
-    lines.push('<button type="button" class="editor-path" aria-expanded="false" aria-label="' +
-      esc(label + ' ' + titles.join(' / ')) + '"><span>' + label + '</span><span class="crumbs">' +
-      crumbs.join('') + '</span></button>');
-  };
-  if (zone !== 'review' || item.kind !== 'cloze') {
-    const path = editorPath(zone === 'review' ? 'todo' : zone, creating ? item.containerId : item.id, item.containerTitle || item.title);
-    add('归属', path);
-  }
-  if (item.kind === 'cloze') add('牌组', editorPath('review', item.deckId, item.deckTitle || '默认牌组'));
-  return '<div class="editor-paths">' + lines.join('') + '</div>';
-}
-
-let pathObserver;
-function bindEditorPaths() {
-  pathObserver?.disconnect();
-  if (typeof ResizeObserver === 'undefined') return;
-  const layout = button => {
-    const el = button.querySelector('.crumbs');
-    const expanded = button.getAttribute('aria-expanded') === 'true';
-    el.querySelector('.crumb-gap')?.remove();
-    for (const crumb of el.children) crumb.hidden = false;
-    if (expanded) return;
-    el.classList.add('measure-path');
-    const fold = el.children.length > 4 && el.scrollWidth > el.clientWidth + 1;
-    el.classList.remove('measure-path');
-    if (fold) {
-      const parts = [...el.children];
-      for (const crumb of parts.slice(2,-2)) crumb.hidden = true;
-      const gap = document.createElement('span');
-      gap.className = 'crumb-gap';
-      gap.textContent = ' / …';
-      parts.at(-2).before(gap);
-      // 手机窄屏上若保留四段仍有多段被截断，优先保留首尾。
-      const ends = [parts[0], parts[1], parts.at(-2), parts.at(-1)];
-      if (ends.filter(part => part.scrollWidth > part.clientWidth + 1).length > 1) {
-        parts[1].hidden = parts.at(-2).hidden = true;
-      }
-    }
-  };
-  pathObserver = new ResizeObserver(entries => entries.forEach(entry => layout(entry.target)));
-  overlayRoot.querySelectorAll('.editor-path').forEach(button => {
-    const crumbs = [...button.querySelectorAll('.crumb')];
-    const short = crumbs.map(el => el.textContent);
-    button.onclick = () => {
-      const expand = button.getAttribute('aria-expanded') !== 'true';
-      button.setAttribute('aria-expanded', String(expand));
-      crumbs.forEach((el, i) => { el.textContent = expand ? el.dataset.full : short[i]; });
-      layout(button);
-    };
-    layout(button);
-    pathObserver.observe(button);
-  });
-}
-
-function renderOverlays() {
-  const parts = [];
-
-  // 库切换浮层
-  if (state.librarySheetOpen) {
-    parts.push(`
-      <div class="sheet-mask" data-close-overlay="library">
-        <div class="zone-switch-sheet" onclick="event.stopPropagation()">
-          <div class="sheet-title">切换资料库</div>
-          ${state.libraries.items
-            .map(
-              (item) =>
-                `<button type="button" class="sheet-item ${item.id === state.libraries.activeId ? 'is-active' : ''}" data-library-id="${esc(item.id)}">${esc(item.name)}</button>`,
-            )
-            .join('')}
-          <button type="button" class="sheet-cancel" data-close-overlay="library">取消</button>
-        </div>
+  `}async function oi(){let e=n.childSheet;if(!e||e.saving)return;let t=(e.draft||"").trim();if(!t)return w("名称不能为空");e.saving=!0,q();try{let r=await fetch("/api/zone/create",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({zone:e.zone,parentId:e.parentId,title:t})}),s=await r.json().catch(()=>({}));if(!r.ok)throw new Error(s.error||"创建失败");n.childSheet=null;let i=e.zone==="review"?n.collapsedDecks:e.zone==="system"?n.collapsedSystemFolders:n.collapsedTodoFolders;i.delete(e.parentId),s.id&&i.delete(s.id),n.revealNodeId=s.id||null,s.id&&(e.zone==="review"?n.selectedDeckId=s.id:e.zone==="system"?n.selectedSystemId=s.id:n.selectedTodoId=s.id),w("已创建"),e.zone==="review"?await Q():e.zone==="system"?await oe():await ae(),s.id&&k.querySelector(`[data-tree-node="${s.id}"]`)?.scrollIntoView({block:"center"})}catch(r){e.saving=!1,w(String(r.message||r)),q()}}async function li(){let e=n.renameSheet;if(!e||e.saving)return;let t=(e.draft||"").trim();if(!t)return w("名称不能为空");e.saving=!0,q();try{let r=await fetch("/api/zone/rename",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({zone:e.zone,id:e.id,title:t})}),s=await r.json().catch(()=>({}));if(!r.ok)throw new Error(s.error||"保存失败");n.renameSheet=null,w("已重命名"),e.zone==="review"?await Q():e.zone==="system"?await oe():await ae()}catch(r){e.saving=!1,w(String(r.message||r)),q()}}function Bt(e){return e.zone==="todo"&&(e.id==="folder:unfiled"||n.todoData?.folders?.some(t=>t.id===e.id&&t.parentId==="folder:unfiled"&&["日记","恢复"].includes(t.title)))}async function ci(){let e=n.removeSheet;if(!(!e||e.busy)){e.busy=!0,q();try{let t=await fetch("/api/zone/remove",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({zone:e.zone,id:e.id,single:!!e.single})}),r=await t.json().catch(()=>({}));if(!t.ok)throw new Error(r.error||"删除失败");n.removeSheet=null,e.zone==="review"?n.selectedDeckId=null:e.zone==="system"?n.selectedSystemId=null:n.selectedTodoId=null;let s=r.undoToken||"";e.zone==="review"?await Q():e.zone==="system"?await oe():await ae(),w(Bt(e)?"已清空":e.zone==="todo"?"已删除":"已取消分类",s?{actionLabel:"撤销",onAction:()=>{di(s)}}:{})}catch(t){e.busy=!1,n.removeSheet=null,w(String(t.message||t)),q()}}}async function di(e){try{let t=await fetch("/api/zone/undo",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({token:e})}),r=await t.json().catch(()=>({}));if(!t.ok)throw new Error(r.error||"撤销失败");if(w(r.title?`已恢复「${r.title}」`:"已恢复"),n.screen==="browse"){await ee(),x();return}n.screen==="decks"||n.screen==="review"?await Q():n.screen==="system"?await oe():n.screen==="todo"&&await ae()}catch(t){w(String(t.message||t))}}function Wa(){let e=k.querySelector("#mobile-charts");e&&v.mountStatistics&&v.mountStatistics(e,G.stats.data.charts,G.stats.tab).catch(()=>{e.textContent="统计图加载失败"});let t=r=>{if(G.stats.tab===r)return;let s=G.stats.folderId;if((!s||(r==="review"?s.startsWith("review-deck:"):!s.startsWith("review-deck:")&&!s.startsWith("system-folder:")))&&G.stats.data){G.stats.tab=r,x();return}Nt(null,r==="todo"?"全部待办目录":"全部牌组",r)};k.querySelector("#btn-stats-tab-review")?.addEventListener("click",()=>t("review")),k.querySelector("#btn-stats-tab-todo")?.addEventListener("click",()=>t("todo")),k.querySelector("#btn-stats-scope-picker")?.addEventListener("click",()=>{let r=G.stats.tab==="todo"?"todo":"review";ai({scope:r,currentId:G.stats.folderId||"__all__",allowCreate:!1,onSelect:s=>{let i=s==="__all__"?null:s,a=si(r,i);Nt(i,a,G.stats.tab)}})}),k.querySelector("#btn-node-stats-back")?.addEventListener("click",()=>{G.stats.tab==="todo"?ce("todo"):G.stats.folderId?.startsWith("system-folder:")?ce("system"):ce("decks")}),k.querySelector("#btn-node-settings-back")?.addEventListener("click",()=>{let r=G.settings.zone;ce(r==="review"?"decks":r==="system"?"system":"todo")}),de&&G.settings.zone==="todo"&&id(),Ya()}function Jn(e,t){let r=new Map;if(Array.isArray(e))for(let a of e)r.set(a.status,(r.get(a.status)??0)+1);let i=Object.entries({applied:"已采用",staged:"待采用",skipped:"已跳过",failed:"失败"}).flatMap(([a,o])=>{let l=r.get(a);return l?[`${o} ${l}`]:[]});return t+(i.length?"："+i.join("，")+"。":"。")}var _={libId:"",id:void 0,busy:!1,treeZoom:null,memZoom:1,mode:"",applying:!1,compare:!1,report:null,minRet:null,workload:null,result:null,note:"",armed:!1},R={token:"",phase:"idle",total:0,nextTitle:"",results:[],running:!1,stopRequested:!1,note:"",hydrated:!1};function to(){let e=n.libraries?.activeId||"";_.libId!==e&&(_.libId=e,Object.assign(_,{id:void 0,busy:!1,mode:"",applying:!1,report:null,minRet:null,workload:null,result:null,note:"",armed:!1}),Object.assign(R,{token:"",phase:"idle",total:0,nextTitle:"",results:[],running:!1,stopRequested:!1,note:"",hydrated:!1}))}function Zr(e){!e||typeof e!="object"||(e.token!==void 0&&(R.token=e.token||""),e.phase&&(R.phase=e.phase),typeof e.total=="number"&&(R.total=e.total),R.nextTitle=e.nextTitle||"",Array.isArray(e.results)&&(R.results=e.results))}function pi(){return!!R.token&&(R.phase==="running"||R.phase==="paused")}function Ie(){let e=k.querySelector("[data-optimizer]");if(!e)return;let t=!!e.querySelector("[data-opt-workload-details]")?.open,r=!!e.querySelector("[data-opt-batch-details]")?.open,s=n.screen==="settings"?null:G.settings.id;e.outerHTML=Gn(s);let i=k.querySelector("[data-optimizer]");if(i){if(t){let a=i.querySelector("[data-opt-workload-details]");a&&(a.open=!0)}if(r){let a=i.querySelector("[data-opt-batch-details]");a&&(a.open=!0)}}Wr(s)}function Gn(e){to();let t=_.id===e,r=e===null,s=_.busy||R.running||_.applying,i=t&&_.result,a=i&&i.assessment,o={passed:"时间切分检查通过",failed:"时间切分检查未通过，采用前需再次确认","skipped-low-samples":"训练样本少于 300，未进行时间切分检查","unsupported-model":"当前模型不支持时间切分检查",error:"时间切分检查失败，已保留原参数"},l={"no-improvement":"同批拟合未改善，已保留原参数","comparison-unavailable":"无法完成同批比较，已保留原参数"},c=[t&&_.note,a&&o[a.healthStatus],a&&l[a.reason]].filter(Boolean);if(i&&_.compare&&i.comparison?.status==="compared"){let{current:g,candidate:$}=i.comparison;c.push("同批对数损失 "+g.logLoss.toFixed(5)+" → "+$.logLoss.toFixed(5),"分桶均方根误差 "+g.rmseBins.toFixed(5)+" → "+$.rmseBins.toFixed(5))}if(t&&_.report){let g=_.report,$=I=>I.label+" "+(I.total?(I.rate*100).toFixed(1)+"%（"+I.pass+"/"+I.total+"）":"—");c.push("记忆保留率（间隔至少 1 天）",...[g.overall,g.byDifficulty.hard,g.byDifficulty.easy,g.byInterval.young,g.byInterval.mature,...g.periods].map($))}if(t&&_.minRet){let g=_.minRet;if(c.push("FSRS-6 · "+(g.source==="custom"?"自定义模型参数":"模型默认参数")),g.recommendedRetention!==null&&Number.isFinite(g.recommendedRetention)){c.push("最低建议留存率约为 "+Math.round(g.recommendedRetention*100)+"%");let $=Number.isFinite(g.minWorkloadIndex)?"最低单位记忆成本指数为 "+g.minWorkloadIndex.toFixed(4)+"。":"";c.push("每档模拟 "+g.samples+" 张新卡，观察 "+g.horizonDays+" 天。"+$)}else c.push(g.reason||"当前无法估算最低建议留存率。")}let d="";if(t&&_.workload){let g=_.workload,$=Number(g.days)||30;c.push("含今天共 "+$+" 个学习日，每日 "+zr(g.dayStartHour)+" 换日。已模拟 "+g.simulated+"/"+g.cards+" 张卡，历史评价 "+g.historyCount+" 条。");let I=Array.isArray(g.results)?g.results:[];for(let T of I){let p=Math.round(T.retention*100)+"%",y=($>0?T.total/$:0).toFixed(1);c.push(p+" 平均 "+y+" 次/日，峰值 "+T.peak)}if(I.length){let T=I.map(y=>"<th>"+m(Math.round(y.retention*100)+"%")+"</th>").join(""),p=[];for(let y=0;y<$;y++){let h=I.map(S=>"<td>"+m(Array.isArray(S.daily)?S.daily[y]??0:0)+"</td>").join("");p.push("<tr><td>第 "+(y+1)+" 天</td>"+h+"</tr>")}d='<details class="opt-details" data-opt-workload-details><summary>逐日工作量（'+m($)+' 天）</summary><div class="opt-table-wrap"><table class="opt-workload-table"><thead><tr><th>学习日</th>'+T+"</tr></thead><tbody>"+p.join("")+"</tbody></table></div></details>"}}let u="",b="";if(r){if(R.running){u=`<button type="button" class="opt-btn opt-btn-danger" data-opt-batch-stop ${R.stopRequested?"disabled":""}>${R.stopRequested?"正在停止…":"停止优化"}</button>`;let g=R.results.length;c.push(R.total>0?"正在层级优化全部牌组（"+g+"/"+R.total+"）"+(R.nextTitle?"："+R.nextTitle:"…"):"正在准备层级优化…")}else pi()?(u=`<button type="button" class="opt-btn opt-btn-secondary" data-opt-batch-resume ${s?"disabled":""}>继续优化</button><button type="button" class="opt-btn opt-btn-danger" data-opt-batch-discard ${s?"disabled":""}>放弃进度</button>`,R.note&&c.push(R.note)):R.phase==="ready"&&R.token?(u=`<button type="button" class="opt-btn opt-btn-primary" data-opt-batch-apply ${s?"disabled":""}>预览并应用</button><button type="button" class="opt-btn opt-btn-danger" data-opt-batch-discard ${s?"disabled":""}>放弃进度</button>`,R.note&&c.push(R.note)):(u=`<button type="button" class="opt-btn opt-btn-secondary" data-opt-batch ${s?"disabled":""}>一键层级优化全部</button>`,R.note&&c.push(R.note));if(R.results.length){let g={applied:"已采用",staged:"待采用",skipped:"已跳过",failed:"失败"},$=R.results.map(T=>{let p=g[T.status]||T.status||"",y=T.reason?" · "+T.reason:"";return'<li><span class="opt-batch-title">'+m(T.title||T.id||"全局")+'</span><span class="opt-batch-status is-'+m(T.status||"")+'">'+m(p+y)+"</span></li>"}).join(""),I=R.total>R.results.length?R.results.length+"/"+R.total:String(R.results.length);b='<details class="opt-details" data-opt-batch-details><summary>批量优化明细（'+m(I)+'）</summary><ul class="opt-batch-list">'+$+"</ul></details>"}}let f=(_.busy&&(_.mode==="optimize"||_.mode==="retention")?`<button type="button" class="opt-btn opt-btn-danger" data-opt-cancel>${_.mode==="retention"?"取消测算":"取消优化"}</button>`:"")+(i?.token&&!s?'<button type="button" class="opt-btn '+(_.armed?"opt-btn-danger is-armed":"opt-btn-primary")+'" data-opt-apply>'+(_.armed?"确认采用未通过健康检查的参数":"应用优化参数")+"</button>":"");return`<div data-optimizer class="opt-panel">
+<label class="settings-row opt-compare-row">
+<span>同时比较当前参数</span>
+      <input type="checkbox" class="opt-compare-check" data-opt-comparison ${_.compare?"checked":""} />
+<span class="switch-pill ${_.compare?"on":""}" aria-hidden="true"></span>
+</label>
+<div class="opt-actions-panel">
+<div class="opt-primary-grid${u?"":" is-single"}">
+<button type="button" class="opt-btn opt-btn-primary" id="btn-deck-optimize" ${s?"disabled":""}>优化 FSRS 参数</button>
+        ${u}
       </div>
-    `);
-  }
-
-  // 左侧导航抽屉（同步已收入此处）
-  if (state.drawerOpen) {
-    parts.push(`
-      <div class="drawer-backdrop" data-close-overlay="drawer">
-        <div class="nav-drawer" onclick="event.stopPropagation()">
-          <div class="drawer-header">
-            <button type="button" class="drawer-library" id="btn-library-switch" title="更换资料库">
-              <span class="drawer-library-caret">
-                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m7 15 5 5 5-5"/><path d="m7 9 5-5 5 5"/></svg>
-              </span>
-              <span class="drawer-library-name">${esc(state.libraries.items.find((item) => item.id === state.libraries.activeId)?.name || '默认库')}</span>
-            </button>
+<div class="opt-tools-grid">
+<button type="button" class="opt-btn" data-opt-retention ${s?"disabled":""}>测算留存度</button>
+<button type="button" class="opt-btn" data-opt-min-ret ${s?"disabled":""}>估算最低留存率</button>
+<button type="button" class="opt-btn" data-opt-workload ${s?"disabled":""}>模拟复习工作量</button>
+</div>
+      ${f?`<div class="opt-state-grid">${f}</div>`:""}
+    </div>
+<div class="deck-note" role="status">${c.length?c.map(m).join("<br>"):r?"使用全库有效复习记录，应用后更新全局默认。":"包含所有子牌组的有效复习记录，应用后更新当前牌组。"}</div>
+    ${d}
+    ${b}
+  </div>`}async function no(){if(!(!R.token||_.applying||_.busy||R.running)){_.applying=!0,R.note="正在准备重排预览…",Ie();try{let e=null;if(v.previewReschedule){let t=await v.previewReschedule({kind:"batch",token:R.token});if(t?.needed){if(!await Wn(t.summary)){await v.cancelReschedule?.(t.token).catch(()=>{}),await v.optimizeBatch({action:"discard",token:R.token}).catch(()=>{}),Object.assign(R,{token:"",phase:"idle",total:0,nextTitle:"",results:[],note:"已取消重排并放弃本次批量优化结果。"}),w("已放弃本次批量优化");return}e=await v.confirmReschedule(t.token)}}e||(e=await v.optimizeBatch({action:"apply",token:R.token})),Array.isArray(e?.results)&&(R.results=e.results),R.phase="done",R.token="",R.nextTitle="",R.note=Jn(R.results,"批量层级优化已完成"),e?.settings?n.studySettings=e.settings:await bt(),_.applying=!1,w("批量层级优化已应用"),n.screen==="settings"?x():Ie()}catch(e){R.note=String(e?.message||e),w(R.note)}finally{_.applying&&(_.applying=!1,Ie())}}}async function Xa(e){if(!v.optimizeBatch)return w("当前环境不支持批量层级优化");if(_.busy||R.running||_.applying)return;Object.assign(_,{id:null,busy:!0,mode:"batch",report:null,minRet:null,workload:null,result:null,note:"",armed:!1}),R.running=!0,R.stopRequested=!1,R.note="",R.phase="running",e||(R.token="",R.total=0,R.nextTitle="",R.results=[]),Ie();let t=!1,r=!1;try{if(!e){let s=await v.optimizeBatch({action:"start"});Zr(s),Ie()}for(;!R.stopRequested&&R.phase==="running"&&R.token;){let s=await v.optimizeBatch({action:"step",token:R.token});if(Zr(s),s.code==="OPTIMIZER_BUSY"){R.note=s.message||"上一项训练尚未退出，请稍后重试。",w(R.note);break}Ie()}R.phase==="ready"?(t=!0,R.note=Jn(R.results,"批量优化已就绪，请预览并确认重排")):R.phase==="done"?(r=!0,R.token="",R.note=Jn(R.results,"批量层级优化已完成")):R.stopRequested&&(R.note=R.token?"已暂停批量优化，可继续或放弃进度。":"已停止批量优化。")}catch(s){if(R.stopRequested){let i=await v.optimizeBatch({action:"status"}).catch(()=>null);i&&Zr(i),R.note=pi()?"已暂停批量优化，可继续或放弃进度。":"已停止批量优化。"}else R.note=String(s?.message||s),w(R.note)}finally{R.running=!1,R.stopRequested=!1,_.busy=!1,_.mode="",Ie()}r?(await bt(),w("批量层级优化已完成"),n.screen==="settings"&&x()):t&&R.token&&await no()}function Wr(e){to();let t=k.querySelector("[data-optimizer]");if(!t)return;function r(){t.isConnected&&Ie()}e===null&&!R.hydrated&&!R.running&&v.optimizeBatch&&(R.hydrated=!0,v.optimizeBatch({action:"status"}).then(a=>{!a||R.running||(Zr(a),pi()?(R.note="存在未完成的批量优化进度，可继续或放弃。",Ie()):a.phase==="ready"&&a.token&&(R.note=Jn(a.results,"存在待确认重排的批量优化结果"),Ie()))}).catch(()=>{})),t.querySelector("[data-opt-comparison]").onchange=a=>{_.compare=a.target.checked,r()};let s=()=>{if(e===null)return!0;let a=Ur();return!a.error&&!a.dirty?!0:(w(a.error||"请先保存牌组选项。"),!1)};async function i(a){if(_.busy||R.running||_.applying||!s())return;if(a==="minRet"&&!v.minimumRetention)return w("当前环境不支持估算最低留存率");if(a==="workload"&&!v.simulateWorkload)return w("当前环境不支持模拟复习工作量");e===null&&R.phase==="done"&&(R.phase="idle",R.note="",R.results=[]);let o=a!=="optimize"&&e===_.id,l={optimize:"正在本机计算参数…",retention:"正在测算留存度…",minRet:"正在估算最低建议留存率…",workload:"正在模拟未来 30 天复习工作量…"};Object.assign(_,{id:e,busy:!0,mode:a,result:o?_.result:null,report:null,minRet:null,workload:null,note:l[a]||"",armed:o?_.armed:!1}),r();try{if(a==="retention"){_.report=await v.optimize({id:e,action:"retention"}),_.note="";return}if(a==="minRet"){_.minRet=await v.minimumRetention(e),_.note="";return}if(a==="workload"){_.workload=await v.simulateWorkload(e),_.note="";return}let c=await v.optimize({id:e});_.result=c,_.note=c.cardCount+" 张卡，"+c.reviewCount+" 条评价，"+c.trainingItemCount+" 个训练样本，用时 "+(c.durationMs/1e3).toFixed(1)+" 秒。"}catch(c){_.note=String(c.message||c)}finally{_.busy=!1,_.mode="",Ie()}}t.querySelector("#btn-deck-optimize").onclick=()=>i("optimize"),t.querySelector("[data-opt-retention]").onclick=()=>i("retention"),t.querySelector("[data-opt-min-ret]").onclick=()=>i("minRet"),t.querySelector("[data-opt-workload]").onclick=()=>i("workload"),t.querySelector("[data-opt-cancel]")?.addEventListener("click",()=>{v.optimize({id:e,action:"cancel"})}),t.querySelector("[data-opt-batch]")?.addEventListener("click",()=>{Xa(!1)}),t.querySelector("[data-opt-batch-resume]")?.addEventListener("click",()=>{Xa(!0)}),t.querySelector("[data-opt-batch-stop]")?.addEventListener("click",()=>{!R.running||R.stopRequested||(R.stopRequested=!0,r(),R.token&&v.optimizeBatch?.({action:"cancel",token:R.token}).catch(()=>{}))}),t.querySelector("[data-opt-batch-apply]")?.addEventListener("click",()=>{no()}),t.querySelector("[data-opt-batch-discard]")?.addEventListener("click",async()=>{if(!(R.running||_.applying||!R.token)){try{await v.optimizeBatch({action:"discard",token:R.token}),Object.assign(R,{token:"",phase:"idle",total:0,nextTitle:"",results:[],note:"已放弃未应用的批量优化进度。"}),w("已放弃进度")}catch(a){R.note=String(a?.message||a),w(R.note)}Ie()}}),t.querySelector("[data-opt-apply]")?.addEventListener("click",async()=>{if(!(_.id!==e||!_.result?.token||_.applying||!s())){if(!_.armed&&_.result.assessment.eligibility==="confirm-required")return _.armed=!0,r();_.applying=!0,r();try{let a;if(fi()){let o=await v.previewReschedule({kind:"optimize",id:e,token:_.result.token,confirmed:_.armed});if(o?.needed){if(!await Wn(o.summary)){await v.cancelReschedule?.(o.token).catch(()=>{});return}a=await v.confirmReschedule(o.token)}}a||(a=await v.optimize({id:e,action:"apply",token:_.result.token,confirmed:_.armed})),e===null?a?.settings&&(n.studySettings=a.settings):G.settings.id===e&&pn(a),_.note="已应用优化参数。",_.result=null,_.armed=!1,_.applying=!1,x(),w(_.note)}catch(a){_.note=String(a.message||a),_.result=null,_.armed=!1,_.applying=!1,Ie()}finally{_.applying&&(_.applying=!1,Ie())}}})}var Gr=[{key:"fsrsWeights",label:"FSRS 参数",kind:"weights",hint:"留空使用模型默认值"},{key:"ignoreRevlogsBefore",label:"忽略此前的复习记录",kind:"date"},{key:"desiredRetention",label:"目标记忆率",kind:"percent",min:70,max:99},{key:"maximumInterval",label:"最长复习间隔",kind:"int",min:1,max:36500,unit:"天"},{key:"newPerDay",label:"每天最多新卡",kind:"limit",min:0,max:1e4,unit:"张"},{key:"reviewPerDay",label:"每天最多复习",kind:"limit",min:0,max:1e4,unit:"张"},{key:"learningSteps",label:"初学间隔",kind:"steps",hint:"空格分隔，单位 s/m/h/d"},{key:"relearningSteps",label:"重学间隔",kind:"steps",hint:"空格分隔，单位 s/m/h/d"},{key:"enableShortTerm",label:"启用短期学习步骤",kind:"switch"},{key:"fsrsVersion",label:"FSRS 模型",kind:"choice",options:["FSRS-6"]},{key:"easyDays",label:"复习轻松日",kind:"days"},{key:"leechThreshold",label:"leech 阈值",kind:"int",min:0,max:1e6,unit:"次"},{key:"leechAction",label:"leech 处理",kind:"choice",options:["suspend","tag"],labels:{suspend:"暂停并标注",tag:"只加标签"}},{key:"prerequisiteReviewDays",label:"记忆先修间隔",kind:"int",min:1,max:36500,unit:"天"}];function Zn(e){let t=e||{},r={};for(let s of Gr){let i=t[s.key];if(s.kind==="days"){r[s.key]=Array.isArray(i)?[...i]:[1,1,1,1,1,1,1];continue}s.kind==="steps"?r[s.key]=Array.isArray(i)?i.join(" "):"":s.kind==="percent"?r[s.key]=Math.round((Number(i)||.9)*100):s.kind==="switch"?r[s.key]=i!==!1:s.kind==="choice"?r[s.key]=s.options.includes(i)?i:s.options[0]:(s.kind,r[s.key]=i==null?"":String(i))}return r}function ui(e,t){return e.kind==="days"?t:e.kind==="weights"?String(t||"").split(/[,，\s]+/).filter(Boolean).map(Number):e.kind==="percent"?Math.round(Number(t)||0)/100:e.kind==="int"?t===""?null:Math.round(Number(t)):e.kind==="limit"?t===""||t===null?null:Math.round(Number(t)):e.kind==="steps"?String(t||"").split(/[\s,]+/).filter(Boolean):e.kind==="switch"?t!==!1:String(t||"")}function un(){return Gr}function Jr(e,t,r){return JSON.stringify(ui(e,t?.[e.key]))!==JSON.stringify(ui(e,r?.[e.key]))}function Ua(e,t){let{fields:r,baseline:s}=t,i=Jr(e,r,s),a=`<span class="deck-label">${m(e.label)}<i class="deck-tag${i?" is-on":""}" data-deck-tag="${e.key}">已改</i></span>`,o=r[e.key];if(e.kind==="percent"){let l=Math.round(Number(o)||0);return`<div class="settings-row" data-deck-row="${e.key}">${a}
+      <span class="deck-step">
+<button type="button" class="step-btn" data-deck-step="${e.key}:-1" ${l<=e.min?"disabled":""}>−</button>
+<span class="step-field">
+          <input type="text" inputmode="numeric" class="step-input" data-deck-percent="${e.key}" value="${l}" maxlength="2" />
+          <i class="step-suffix">%</i>
+</span>
+<button type="button" class="step-btn" data-deck-step="${e.key}:1" ${l>=e.max?"disabled":""}>＋</button>
+</span>
+</div>`}if(e.kind==="int"||e.kind==="limit")return`<div class="settings-row settings-row-input" data-deck-row="${e.key}">${a}
+      <span class="deck-num-wrap">
+        <input type="number" inputmode="numeric" class="text-input deck-num" data-deck-num="${e.key}"
+          value="${m(o)}" min="${e.min}" max="${e.max}" placeholder="${e.kind==="limit"?"不限":""}" />
+<span class="deck-unit">${m(e.unit||"")}</span>
+</span>
+</div>`;if(e.kind==="days")return`<div data-deck-row="easyDays">${a}${Yr("easyDays",o).replaceAll("data-easy-idx=","data-deck-day=")}</div>`;if(e.kind==="date")return`<div class="settings-row settings-input-row" data-deck-row="${e.key}">${a}<input type="date" class="settings-date" aria-label="${m(e.label)}" data-deck-text="${e.key}" value="${m(o)}" /></div>`;if(e.kind==="weights"){let l=`<textarea class="md-textarea settings-css-area" spellcheck="false" data-deck-text="${e.key}" placeholder="${m(e.hint)}">${m(o)}</textarea>`;return`<label class="settings-area-wrap" data-deck-row="${e.key}">${a}${l}</label>`}if(e.kind==="steps")return`<div class="settings-row settings-row-input" data-deck-row="${e.key}">${a}
+      <input type="text" class="text-input deck-text" aria-label="${m(e.label)}" data-deck-text="${e.key}" value="${m(o)}" placeholder="${m(e.hint||"")}" />
+</div>`;if(e.kind==="switch"){let l=o!==!1;return`<div class="settings-row" data-deck-row="${e.key}">${a}
+      <button type="button" class="deck-switch${l?" is-on":""}" data-deck-switch="${e.key}" role="switch" aria-checked="${l}"><i></i></button>
+</div>`}return`<div class="settings-row" data-deck-row="${e.key}">${a}
+    <span class="deck-seg">${e.options.map(l=>`<button type="button" class="seg-btn${o===l?" is-on":""}" data-deck-choice="${e.key}" data-value="${l}">${m(e.labels?.[l]||l)}</button>`).join("")}</span>
+</div>`}function Ur(){let{fields:e,baseline:t,data:r}=G.settings;if(!e||!r?.effective)return{overrides:null,dirty:!1};let s={...r.overrides};for(let a of un()){let o=ui(a,e[a.key]);if(a.kind==="percent"){if(!Number.isFinite(o)||o<a.min/100||o>a.max/100)return{error:`${a.label}需在 ${a.min}%–${a.max}% 之间`}}else if(a.kind==="int"){if(o===null&&!Jr(a,e,t))continue;if(!Number.isInteger(o)||o<a.min||o>a.max)return{error:`${a.label}需为 ${a.min}–${a.max} 的整数`}}else if(a.kind==="limit"){if(o!==null&&(!Number.isInteger(o)||o<a.min||o>a.max))return{error:`${a.label}留空表示不限，或填 0–${a.max}`}}else if(a.kind==="steps"){if(o.length>20)return{error:`${a.label}最多 20 步`};let c=o.find(d=>!/^\d+(?:\.\d+)?[smhd]$/.test(d));if(c)return{error:`${a.label}的「${c}」不是合法步长（单位 s/m/h/d）`}}if(a.kind==="weights"&&o.some(c=>!Number.isFinite(c)))return{error:"FSRS 参数格式无效"};let l=r.effective[a.key];!Object.hasOwn(s,a.key)&&JSON.stringify(o)===JSON.stringify(l)||Object.hasOwn(s,a.key)&&JSON.stringify(o)===JSON.stringify(l)||(Jr(a,e,t)?s[a.key]=o:delete s[a.key])}let i=Object.keys(s).length?s:null;return{overrides:i,dirty:JSON.stringify(i)!==JSON.stringify(r.overrides||null)}}async function ro(e,t){if(fi()){let i=await v.previewReschedule({kind:"deck",id:e,overrides:t});if(i?.needed)return await Wn(i.summary)?{body:await v.confirmReschedule(i.token)}:(await v.cancelReschedule?.(i.token).catch(()=>{}),{cancelled:!0})}let r=await fetch("/api/zone/config",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({id:e,overrides:t})}),s=await r.json().catch(()=>({}));if(!r.ok)throw new Error(s.error||"保存失败");return{body:s}}async function od(){let e=G.settings;if(e.saving||e.optimizing)return;let t=Ur();if(t.error)return w(t.error);if(!t.dirty)return w("没有改动");e.saving=!0,x();try{let r=await ro(e.id,t.overrides);if(e.saving=!1,r.cancelled){x();return}pn(r.body),w("已保存"),x()}catch(r){e.saving=!1,w(String(r.message||r)),x()}}function pn(e){let t=G.settings;t.data={...t.data,effective:e.effective||t.data?.effective||null,inherited:e.inherited||null,inheritedFrom:e.inheritedFrom||t.data?.inheritedFrom||null,overrides:e.overrides||null},e.effective&&(t.fields=Zn(e.effective),t.baseline=Zn(e.inherited||e.effective))}async function ld(){let e=G.settings;if(!(e.optimizing||e.saving)){e.optimizing=!0,e.optimizeNote="",x();try{let t=await fetch("/api/zone/optimize",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({id:e.id})}),r=await t.json().catch(()=>({}));if(!t.ok)throw new Error(r.error||"优化失败");pn(r),e.optimizing=!1,e.optimizeNote=`已用 ${Number(r.reviewCount)||0} 条复习、${Number(r.cardCount)||0} 张卡重算参数`,w("参数已优化"),x()}catch(t){e.optimizing=!1,e.optimizeNote="",w(String(t.message||t)),x()}}}async function cd(){let e=G.settings;if(!e.saving){if(!e.armedReset){e.armedReset=!0,x(),setTimeout(()=>{G.settings.armedReset&&(G.settings.armedReset=!1,n.screen==="nodeSettings"&&x())},4e3);return}e.armedReset=!1,e.saving=!0,x();try{let t=await ro(e.id,null);if(e.saving=!1,t.cancelled){x();return}pn(t.body),w("已恢复继承"),x()}catch(t){e.saving=!1,w(String(t.message||t)),x()}}}function ft(){let{fields:e,baseline:t}=G.settings;if(e)for(let r of un()){let s=k.querySelector(`[data-deck-tag="${r.key}"]`);s&&s.classList.toggle("is-on",Jr(r,e,t))}}function Qa(e,t){return Math.min(e.max,Math.max(e.min,Math.round(Number(t)||e.min)))}function eo(e,t,r){let s=k.querySelector(`[data-deck-step="${e}:-1"]`),i=k.querySelector(`[data-deck-step="${e}:1"]`);s&&(s.disabled=r<=t.min),i&&(i.disabled=r>=t.max)}function Ya(){k.querySelector("#btn-node-settings-save")?.addEventListener("click",()=>{od()}),k.querySelector("#btn-deck-reset")?.addEventListener("click",()=>{cd()}),de?n.screen==="nodeSettings"&&Wr(G.settings.id):k.querySelector("#btn-deck-optimize")?.addEventListener("click",()=>{ld()}),k.querySelectorAll("[data-deck-day]").forEach(e=>{e.onchange=()=>{G.settings.fields.easyDays[Number(e.dataset.deckDay)]=bi(e.value),ft()}}),k.querySelectorAll("[data-deck-step]").forEach(e=>{e.addEventListener("click",()=>{let[t,r]=e.getAttribute("data-deck-step").split(":"),s=Gr.find(l=>l.key===t),i=G.settings;if(!s||!i.fields)return;let a=Qa(s,Number(i.fields[t])+Number(r));i.fields[t]=a;let o=k.querySelector(`[data-deck-percent="${t}"]`);o&&(o.value=String(a)),eo(t,s,a),ft()})}),k.querySelectorAll("[data-deck-percent]").forEach(e=>{let t=e.getAttribute("data-deck-percent"),r=Gr.find(s=>s.key===t);r&&(e.addEventListener("input",()=>{G.settings.fields[t]=e.value.trim(),ft()}),e.addEventListener("blur",()=>{let s=Qa(r,e.value);G.settings.fields[t]=s,e.value=String(s),eo(t,r,s),ft()}))}),k.querySelectorAll("[data-deck-num]").forEach(e=>{e.addEventListener("input",()=>{G.settings.fields[e.getAttribute("data-deck-num")]=e.value.trim(),ft()})}),k.querySelectorAll("[data-deck-text]").forEach(e=>{e.addEventListener("input",()=>{G.settings.fields[e.getAttribute("data-deck-text")]=e.value,ft()})}),k.querySelectorAll("[data-deck-switch]").forEach(e=>{e.addEventListener("click",()=>{let t=e.getAttribute("data-deck-switch"),r=G.settings;r.fields[t]=r.fields[t]===!1;let s=r.fields[t]!==!1;e.classList.toggle("is-on",s),e.setAttribute("aria-checked",String(s)),ft()})}),k.querySelectorAll("[data-deck-choice]").forEach(e=>{e.addEventListener("click",()=>{let t=e.getAttribute("data-deck-choice"),r=e.getAttribute("data-value");if(t==="fsrsVersion"&&r!==G.settings.fields[t]){let s=G.settings;s.fields.fsrsWeights=r===s.data.effective.fsrsVersion?s.data.effective.fsrsWeights.join(", "):"",k.querySelector('[data-deck-text="fsrsWeights"]').value=s.fields.fsrsWeights}G.settings.fields[t]=r,e.parentElement.querySelectorAll(".seg-btn").forEach(s=>s.classList.toggle("is-on",s===e)),ft()})})}var dd=[{id:"s1",label:"S1 鲜明",colors:["#bf3946","#c77420","#268c52","#2672c4"]},{id:"s2",label:"S2 中亮",colors:["#a63440","#ad6521","#237848","#2462a8"]},{id:"s3",label:"S3 沉稳",colors:["#8c2e39","#94571e","#1f663f","#21538c"]},{id:"s4",label:"S4 柔和",colors:["#752933","#7c4b1d","#1c5636","#1e4775"]}];function Un(e){return e==="s1"||e==="s2"||e==="s3"||e==="s4"?e:"s3"}function so(e){let t=Un(e);return`<div class="grade-style-block"><div class="grade-style-head"><span>深色评分按钮亮度</span><span class="grade-style-sub">深色模式下生效</span></div><div class="grade-style-grid" role="group" aria-label="深色评分按钮亮度">${dd.map(s=>{let i=s.id===t,a=s.colors.map(o=>`<span class="grade-style-dot" style="background:${o}"></span>`).join("");return`<button type="button" class="grade-style-opt${i?" is-active":""}" data-dark-grade-style="${s.id}" aria-pressed="${i?"true":"false"}"><span class="grade-style-dots" aria-hidden="true">${a}</span><span class="grade-style-label">${s.label}</span></button>`}).join("")}</div></div>`}function io(e,t){e&&e.querySelectorAll("[data-dark-grade-style]").forEach(r=>{r.addEventListener("click",()=>{let s=Un(r.dataset.darkGradeStyle);t(s)})})}function ao(e){return(e.conflicts?.length?e.conflicts:e.conflict?[e.conflict]:[]).flatMap(r=>(r.sources?.length?r.sources:[r]).flatMap(s=>{let{peerDeviceId:i,digest:a}=s,o=r.generation;return!s.online||!i||!a||!o||!/^[a-f0-9]{64}$/.test(a)||!/^[a-f0-9]{64}$/.test(o)?[]:[{peerDeviceId:i,digest:a,generation:o,name:s.deviceName||r.peerName||i,older:s.relation==="localAhead"}]}))}function oo(e){let t=ao(e);return t.length?`<label>接收来源<select id="sync-force-source" class="text-input">
+    ${t.length>1?'<option value="">请选择设备和基准</option>':""}
+    ${t.map((r,s)=>`<option value="${s}">${m(r.name)} · ${r.generation.slice(0,12)}${r.older?"（旧基准，采用会回退本机）":""}</option>`).join("")}
+  </select></label>`:'<div class="sync-field-hint">没有可核实的在线来源，请重新检查。</div>'}function lo(e,t){if(!t||!/^\d+$/.test(t))return;let r=ao(e)[Number(t)];if(!r)return;let{generation:s,digest:i,peerDeviceId:a}=r;return JSON.stringify({generation:s,digest:i,peerDeviceId:a})}var Ce;function Xr(e){let t=Ce?.id===e?Ce.info?.conflict:null;if(!t)return"整库恢复记录不一致，请前往强制同步界面核对。";let r=t.at>0&&Number.isFinite(new Date(t.at).getTime())?`于 ${new Date(t.at).toLocaleString("zh-CN")}`:"（时间未知）";return`${t.peerName} ${r} 进行过一次强制同步，请前往强制同步界面确认。`}async function Qr(e){let t=n.sync?.sharedId||n.libraries?.activeId;if(typeof window.KasaneriNative?.storageSession=="function"||!t||e&&e.libraryId!==n.libraries?.activeId||!e&&Ce?.id===t)return;let r={id:t,info:Ce?.id===t?Ce.info:void 0};Ce=r;try{let s=await gi();if(Ce!==r||n.screen!=="sync"||t!==(n.sync?.sharedId||n.libraries?.activeId))return;r.info=s;let i=k.querySelector("#force-request-note");i&&(i.textContent=Xr(t)),e&&n.syncModal===e&&e.tab==="force"&&!ne&&!e.forcePrompt&&(s.conflict&&s.targets?.length&&(e.forcePrompt=s),x())}catch(s){e&&n.syncModal===e&&e.tab==="force"&&w(s.message||String(s)),Ce===r&&!r.info&&yi()}}function mi(e,t="general"){if(ne)return;if(!e)return w("请先打开资料库");let r=(n.sync?.libraries||[]).find(i=>i.id===e),s=(n.libraries?.items||[]).find(i=>i.id===e);n.syncFullConfirm=!1,n.syncModal={type:"editLib",tab:t,libraryId:e,libName:r?.name||s?.name||"当前资料库",libGroup:String(r?.group??(e===n.libraries?.activeId?n.sync?.libraryGroup:"")??"").trim(),shareDraft:{},forcePrompt:null,removeConfirm:!1},x(),t==="force"&&Qr(n.syncModal)}function yi(){Ce=void 0}function co(){k.querySelector("#btn-review-restore-cancel")?.addEventListener("click",async()=>{if(!(ne||n.syncModal?.libraryId!==n.libraries?.activeId))try{let e=await v.syncConfig({dismissRestore:!0,libraryPaused:!0});if(e.error)throw Error(e.error);n.sync=e.sync,n.syncModal=null,x()}catch(e){w(e.message||String(e))}})}var ud=e=>/ECONNREFUSED|EHOSTUNREACH|ETIMEDOUT|ECONNRESET|ENETUNREACH|fetch failed|连接被拒绝|连接超时|This operation was aborted|对端暂时不可达/i.test(e);function uo(e,t){let r=Array.isArray(e.addresses)?e.addresses:[],s=[e.name,e.deviceId,...r].filter(Boolean).map(String),i=typeof e.name=="string"?e.name:"",a=(t||[]).filter(l=>s.includes(String(l.peer||""))||i&&String(l.peer||"").includes(i)).sort((l,c)=>Number(c.at||0)-Number(l.at||0))[0],o=typeof a?.message=="string"?a.message:"";return!!(a&&!a.ok&&Date.now()-Number(a.at||0)<6e5&&o&&!ud(o))}var es=new WeakMap;function Ft(e){try{typeof performance<"u"&&typeof console<"u"&&console.log(`[kn-boot] ${performance.now().toFixed(0)}ms ${e}`)}catch{}}function Yn(e){return JSON.stringify([e.title,e.content,e.answer,e.tagsText,e.kind,e.mode,e.pendingOwner?.targetId||""])}function Xn(e){es.set(e,Yn(e))}function Qn(e){let t=n[e];if(!t||t.saving||n.busy||document.getElementById("discard-edit"))return;let r=Yn(t),s=()=>{n[e]!==t||t.saving||n.busy||Yn(t)!==r||(n[e]=null,nr(t),e==="cardEdit"&&(n.editOverflowOpen=!1,n.outlineSheet=null),q())};if(r===es.get(t))return s();let i=document.createElement("dialog");i.id="discard-edit",i.setAttribute("aria-labelledby","discard-heading"),i.innerHTML='<strong id="discard-heading">放弃未保存的修改？</strong><div class="sheet-foot"><button class="btn-flat danger">确认</button><button class="btn-flat" autofocus>取消</button></div>';let[a,o]=i.querySelectorAll("button");o.onclick=()=>i.close(),a.onclick=()=>{i.close(),s()},i.onclose=()=>i.remove(),document.body.append(i),i.showModal()}var wi=["hlDisambigSheet","linkHighlightPlan","linkHighlightSelect","hlFilterOpen","splitOverflowOpen","outlineSheet","tagPicker","dueSheet","cardInfoSheet","prioritySheet","memorySheet","movePlan","createPlan","removeSheet","createSheet","childSheet","cardNodeMenu","renameSheet","zoneNodeMenu","treeBlankMenu","editOverflowOpen","cardEdit","viewOverflowOpen","cardView","triageSession","againSheet","todoOverflowOpen","overflowOpen","browsePopup","libraryMenuOpen","drawerOpen","librarySheetOpen"];function er(){if(zt())return!0;if(n.zoneMenuOpen)return n.zoneMenuOpen=!1,bn(),!0;let e=document.querySelector?.(".library-dialog[open],#confirm-card-action[open]");if(e)return e.hasAttribute("aria-busy")||e.close(),!0;if(C.treePicker)return Oe(),!0;let t=document.getElementById("format-dialog")||document.getElementById("discard-edit");if(t)return t.close(),!0;let r=wi.find(s=>n[s]);return r?(r==="cardEdit"||r==="createSheet"?Qn(r):r==="cardView"?mn():r==="triageSession"?ts():(n[r]=typeof n[r]=="boolean"?!1:null,q()),!0):n.screen==="todo-study"?(ce("todo"),!0):n.screen==="graph"?(ce("system"),!0):n.screen==="nodeStats"||n.screen==="nodeSettings"?(ce("decks"),!0):n.screen==="review"?(Ht(n.selectedDeckId,n.selectedDeckTitle),!0):n.screen==="browse"?n.browseSelectMode?(n.browseSelectMode=!1,n.browseSelectAll=!1,n.browseExcluded=new Set,n.browsePendingIds=null,n.browseSelected&&n.browseSelected.clear(),x(),!0):(n.browseReturnScreen==="overview"?Ht(n.selectedDeckId,n.selectedDeckTitle):n.browseReturnScreen==="todo"||n.browseReturnScreen==="system"||n.browseReturnScreen==="decks"?ce(n.browseReturnScreen):ce("decks"),!0):n.screen==="sync"&&n.syncModal?(n.syncModal=null,n.syncFullConfirm=!1,x(),!0):n.screen==="overview"||n.screen==="sync"||n.screen==="settings"||n.screen==="decks"||n.screen==="system"?(ce("todo"),!0):!1}function po(){C.localPrefs.theme==="system"&&(yn(),n.screen==="graph"&&at())}function hi(e){n.screen=e.screen,e.screen==="overview"?(n.selectedDeckId=e.deckId,n.selectedDeckTitle=e.deckTitle):e.screen==="settings"?bt():e.screen==="browse"&&ee().then(()=>x()).catch(()=>{}),n.splitLastLandscape=ie(),window.KasaneriNative?.firstLibrarySetup?.()&&(n.librarySheetOpen=!0),x(),n.splitLastLandscape&&tr()&&(typeof window.requestAnimationFrame=="function"?window.requestAnimationFrame(()=>ze()):ze());let t=()=>{try{let r=window.KasaneriNative?.scaleInfo?.();if(!r)return;JSON.parse(r)?.hasFtsPending&&window.KasaneriNative?.scaleIdleMaintenance&&window.KasaneriNative.scaleIdleMaintenance(500)}catch{}};typeof window.requestIdleCallback=="function"?window.requestIdleCallback(t,{timeout:4e3}):typeof setTimeout=="function"&&setTimeout(t,3e3)}function vi(e="todo"){let t=()=>{le();let r=[];e!=="decks"&&r.push(v.decks().then(s=>{s&&(n.deckData=s),(n.screen==="decks"||n.screen==="overview")&&x()})),e!=="system"&&r.push(v.systemTree().then(s=>{s&&(n.systemData=s),n.screen==="system"&&x()})),e!=="todo"&&r.push(v.todoTree().then(s=>{s&&(n.todoData=s),n.screen==="todo"&&x()})),Promise.allSettled(r)};typeof window.requestAnimationFrame=="function"&&typeof setTimeout=="function"?window.requestAnimationFrame(()=>setTimeout(t,0)):typeof setTimeout=="function"?setTimeout(t,80):t()}function fo(){Ft("initBoot"),document.getElementById("btn-toggle-frame")?.addEventListener("click",t=>{let r=document.body.dataset.frame==="phone"?"full":"phone";document.body.dataset.frame=r,t.target.textContent=r==="phone"?"满屏视图":"手机框视图"}),document.getElementById("btn-dev-theme")?.addEventListener("click",t=>{let r=document.body.dataset.theme==="light"?"dark":"light";ge({theme:r}),t.target.textContent=r==="light"?"深色模式":"浅色模式"}),document.getElementById("btn-reset-db")?.addEventListener("click",async()=>{try{await v.resetDemo(),n.screen="decks",n.snapshot=null,n.memorySheet=null,n.outlineSheet=null,n.againSheet=null,n.cardView=null,n.cardEdit=null,n.drawerOpen=!1,n.overflowOpen=!1,n.browsePopup=null,n.browseFilter="all",n.browseQuery="",n.browseScope="todo",n.browseContainerId="__all__",n.browseError="",n.browseSelectMode=!1,n.browseSelected&&n.browseSelected.clear(),await Q(),w("隔离测试库已重置")}catch(t){w(t.message)}}),window.__kasaneriHandleBack=er,window.addEventListener?.("kn-theme-change",po),Si?.addEventListener?.("change",po),yn();let e=(()=>{try{let t=JSON.parse(localStorage.getItem(ns)||"null");return t&&t.screen?t.screen:""}catch{return""}})();if(e==="overview"||e==="decks"?Promise.allSettled([v.decks()]).then(([t])=>{t.status==="fulfilled"&&t.value&&(n.deckData=t.value),Ft("decks-ready"),hi(fn()),Ft("render"),vi("decks")}):e==="system"?Promise.allSettled([v.systemTree()]).then(([t])=>{t.status==="fulfilled"&&t.value&&(n.systemData=t.value),Ft("system-ready"),hi(fn()),Ft("render"),vi("system")}):Promise.allSettled([v.todoTree()]).then(([t])=>{t.status==="fulfilled"&&t.value&&(n.todoData=t.value),Ft("todo-ready"),hi(fn()),Ft("render"),vi("todo")}),typeof window<"u"&&typeof window.addEventListener=="function"){let t=null;window.addEventListener("resize",()=>{clearTimeout(t),t=setTimeout(()=>{let r=ie();r!==n.splitLastLandscape&&(n.splitLastLandscape=r,r?ze():x()),cn(document.getElementById("app")||document)},90)})}}var pd={todo:"待办树",system:"体系树",memory:"记忆树"};function bo(e){return(Array.isArray(e)?e:[]).map(t=>t&&typeof t=="object"?String(t.title??""):"").filter(t=>t)}function mo(e){let t=[];if(!Array.isArray(e))return t;for(let r of e){if(!r||typeof r!="object")continue;let s=r,i=typeof s.peerDeviceId=="string"?s.peerDeviceId:"",a=s.partition==="todo"||s.partition==="system"||s.partition==="memory"?s.partition:"";if(!i||!a)continue;let o=bo(s.local),l=bo(s.remote);t.push({id:`tree:${i}:${a}`,kind:"structure",zone:a,title:pd[a],nodeId:`tree:${a}`,localTitle:`本机整树（${o.length} 节点）`,remoteTitle:`对端整树（${l.length} 节点）`,remoteContent:l.join(`
+`),localSummary:`本机：${o.join("、")}`,remoteSummary:`对端：${l.join("、")}`,treeConflict:!0,treePeerDeviceId:i,treePartition:a,readOnly:!0})}return t}function ki(e){return e?.treeConflict===!0&&!!e.treePeerDeviceId&&!!e.treePartition}async function yo(e,t,r,s){let i=s.session(),a=t?.treePeerDeviceId||"",o=t?.treePartition;if(!e||!t||!i||!a||!o||!s.resolve){s.toast("当前环境不支持整树裁决，请刷新后重试。");return}try{await s.resolve({peerDeviceId:a,partition:o,choice:r,session:i}),e.selectedId="",await s.refresh(e),s.toast("已应用冲突裁决")}catch(l){s.toast(`整树裁决失败：${l?.message||String(l)}`),await s.refresh(e)}s.render()}var fd=/^ver::(.+)::(\d+)$/;function $i(e){let t=fd.exec(String(e??""));return t?t[1]:null}function rs(e){let t=e.category==="review"||e.category==="todo"?e.category:"operation",r=typeof e.label=="string"?e.label:"",s=typeof e.rating=="number"&&Number.isFinite(e.rating)?e.rating:null;return{...e,category:t,label:r,rating:s,kind:t==="review"?"fsrs":t==="todo"?"reading":"",action:t==="todo"?r:null,pending:!1}}var bd=32,is="只读预览：当前挂载资料库的冲突暂不支持在手机上裁决。",md=500,xi=new WeakMap;function We(e){return typeof e=="string"?e:e==null?"":String(e)}function yd(e){let t=[];for(let r of Array.isArray(e)?e:[]){if(!r||typeof r!="object")continue;let s=r;if(s.kind!=="content"||typeof s.nodeId!="string"||!s.nodeId.trim())continue;let i=(Array.isArray(s.versions)?s.versions:[]).filter(b=>!!(b&&typeof b=="object"&&typeof b.id=="string"&&b.id)),a=i.find(b=>b.id===s.localVersionId)||null,o=i.filter(b=>b!==a);if(!o.length)continue;let l=s.nodeId.trim(),c=a?.value||null,d=o.map(b=>{let f=b.value||null;return{versionId:b.id,deleted:f===null,title:We(f?.title),content:We(f?.content),answer:We(f?.answer),summary:We(f?.title)||(f===null?"（已删除）":""),deviceName:b.originDeviceName,modifiedAt:b.createdAt}}),u=We(c?.title)||We(o.find(b=>b.value?.title)?.value?.title)||l;t.push({id:`content:${l}`,kind:"content",nodeId:l,title:u,readOnly:!0,contentConflict:!0,contentLocalVersionId:a?.id||"",contentVersionIds:i.map(b=>b.id),branches:d,...a?{localDeleted:c===null,localTitle:We(c?.title),localContent:We(c?.content),localAnswer:We(c?.answer),localDeviceName:a.originDeviceName,localModifiedAt:a.createdAt}:{}})}return t}function Ti(e){let t=e?.contentVersionIds;return Array.isArray(t)?t.filter(r=>typeof r=="string"&&r!==""):[]}function yt(e){let t=e,r=Ti(e);return!!(t&&t.readOnly===!0&&t.contentConflict===!0&&t.kind==="content"&&t.nodeId&&t.contentLocalVersionId&&r.length>=2&&new Set(r).size===r.length&&r.includes(t.contentLocalVersionId||"")&&Array.isArray(t.branches)&&t.branches.some(s=>s&&typeof s.versionId=="string"&&s.versionId!==t.contentLocalVersionId))}function Ei(e){if(!Array.isArray(e))return[];let t=[];for(let r of e){if(!r||typeof r!="object")continue;let s=r.id;typeof s!="string"||!s||t.push({...r,readOnly:!0})}return t}async function as(e){let t=e.session();if(!t)throw Error("无法确认当前挂载资料库。");let r=[],s=[],i=[],a=!1,o=null,l=0;for(let c=0;c<md;c++){let d=await e.list({offset:l,limit:bd});if(e.session()!==t)throw Error("资料库已切换，请重新查看冲突。");if(!d||typeof d!="object")throw Error("未能读取冲突列表。");if(typeof d.error=="string"&&d.error)throw Error(d.error);if(r.push(...Ei(d.content)),s.push(...Ei(d.schedule)),i.push(...Ei(d.settings)),a=d.more===!0,o=typeof d.nextOffset=="number"&&Number.isInteger(d.nextOffset)?d.nextOffset:null,!a){if(e.treeList){let b=await e.treeList();if(e.session()!==t)throw Error("资料库已切换，请重新查看冲突。");r.push(...mo(b))}let u=e.contentList??(typeof v.syncContentConflicts=="function"?()=>v.syncContentConflicts({}):null);if(u){let b=yd(await u());if(e.session()!==t)throw Error("资料库已切换，请重新查看冲突。");if(b.length){let f=new Set(b.map(g=>g.nodeId||""));for(let g=r.length-1;g>=0;g--)r[g].kind==="content"&&!r[g].treeConflict&&f.has(r[g].nodeId||"")&&r.splice(g,1);r.push(...b)}}return{content:r,schedule:s,settings:i,more:a,nextOffset:o,readOnly:!0,source:"mounted"}}if(o===null||o<=l)throw Error("冲突列表分页异常，请重新查看冲突。");l=o}throw Error("冲突列表分页过多，请重新查看冲突。")}var gd=32,go=100;function hd(e){return e==="review"||e==="todo"?e:null}async function ho(e,t,r,s,i){if(Array.isArray(t.remoteHistory)&&t.remoteHistory.length>0)return"skipped";let a=typeof s.peerDeviceId=="string"?s.peerDeviceId.trim():"",o=hd(s.category),l=String(s.nodeId??t.nodeId??t.cardId??"").trim();if(!a||!o||!l)return"skipped";let c=e.syncConflictPeerHistory;if(typeof c!="function")return t.remoteHistoryError="当前环境不支持读取对端当前学习历史。","failed";let d=[],u=0,b=0;for(let f=0;f<go;f++){if(i()||t.readOnly!==!0||!r.includes(t))return"stale";let g;try{g=await c({peerDeviceId:a,nodeId:l,category:o,offset:u})}catch(p){return i()||t.readOnly!==!0||!r.includes(t)?"stale":(t.remoteHistoryError=p instanceof Error?p.message:String(p),"failed")}if(i()||t.readOnly!==!0||!r.includes(t))return"stale";let $=g&&typeof g=="object"?g:null;if(typeof $?.error=="string"&&$.error)return t.remoteHistoryError=$.error,"failed";let I=$?.history,T=$?.total;if(!Array.isArray(I)||I.length>1e3||!gn(T)||!Number.isSafeInteger(T))return t.remoteHistoryError="对端返回的学习历史数据无效。","failed";if(d.push(...Li(I)),b=T,u+=I.length,I.length===0||u>=b)break;if(f+1>=go)return t.remoteHistoryError="对端学习历史分页过多，未能全部加载。","failed"}return t.remoteHistory=d,t.remoteHistoryTotal=b,delete t.remoteHistoryError,"loaded"}function vd(e){let t=rs(e),r=t.category,i=(typeof e.kind=="string"&&e.kind?e.kind:"")||t.kind,o=(typeof e.action=="string"&&e.action?e.action:null)??(r==="todo"&&t.label||null);return{...t,kind:i,action:o}}function gn(e){return typeof e=="number"&&Number.isInteger(e)&&e>=0}function wd(e){if(!e||typeof e!="object")return!1;let t=e;return!(typeof t.error=="string"&&t.error||t.kind!=="schedule"||t.readOnly!==!0||!Array.isArray(t.localHistory)||!Array.isArray(t.remoteHistory)||!gn(t.localHistoryTotal)||!gn(t.remoteHistoryTotal)||!gn(t.offset)||!gn(t.limit)||t.limit<1||typeof t.more!="boolean"||!gn(t.nextOffset))}function Li(e){let t=[];for(let r of e)!r||typeof r!="object"||t.push(vd(r));return t}function mt(e){return typeof e=="string"?e.trim():""}function wo(e){return Array.isArray(e)?e.filter(t=>typeof t=="string"&&t.trim()!==""):[]}function hn(e){if(!e||e.readOnly!==!0||e.adjudicable!==!0||e.localHistoryLoading===!0||e.localHistoryError||e.remoteHistoryError||e.localHistoryLoaded!==!0||!Array.isArray(e.localHistory)||!Array.isArray(e.remoteHistory))return!1;let t=mt(e.localOpId),r=mt(e.remoteOpId),s=wo(e.pair);return!!(t&&r&&s.length===2&&s.includes(t)&&s.includes(r))}function Sd(e,t){if(t.kind!=="schedule"||t.readOnly!==!0)return;let r=mt(t.localOpId),s=mt(t.remoteOpId),i=wo(t.pair);t.adjudicable===!0&&!!(r&&s&&i.length===2&&i.includes(r)&&i.includes(s))?(e.adjudicable=!0,e.localOpId=r,e.remoteOpId=s,e.pair=i):delete e.adjudicable}async function So(e){let t=e.modal;if(!t||t.type!=="conflicts"||t.tab!=="schedule"||t.readOnly!==!0)return"skipped";let r=$i(e.selectedId??t.selectedId),s=Array.isArray(t.data?.schedule)?t.data.schedule:[],i=r&&s.find(l=>l.id===r)||null;if(!i||i.readOnly!==!0)return"skipped";if(i.localHistoryLoaded===!0)return"loaded";if(i.localHistoryLoading===!0)return"skipped";let a=e.session();if(!a)return i.localHistoryError="无法确认当前挂载资料库。","failed";let o=()=>e.session()!==a||!!(e.isCurrent&&!e.isCurrent());i.localHistoryLoading=!0,delete i.localHistoryError;try{if(typeof e.syncConflictDetail=="function"){let u=null,b=!1;try{u=await e.syncConflictDetail({id:i.id,offset:0,limit:gd})}catch{b=!0}if(o()||i.readOnly!==!0||!s.includes(i))return"stale";if(!b&&wd(u)){let f=i;f.localHistory=Li(u.localHistory),f.remoteHistory=Li(u.remoteHistory),f.localHistoryTotal=u.localHistoryTotal,f.remoteHistoryTotal=u.remoteHistoryTotal,f.historyOffset=u.offset,f.historyLimit=u.limit,f.historyMore=u.more,f.historyNextOffset=u.nextOffset,Sd(f,u),i.localHistoryLoaded=!0;let g=await ho(e,f,s,{peerDeviceId:u.peerDeviceId??i.peerDeviceId,category:u.category??i.category,nodeId:u.nodeId||i.nodeId},o);return(g==="failed"||g==="stale")&&delete i.adjudicable,o()?"stale":"loaded"}}let l=String(i.nodeId||i.cardId||"").trim();if(!l)return i.localHistoryError="未能确定冲突卡片，无法读取本机完整学习记录。","failed";if(typeof e.cardHistory!="function")return i.localHistoryError="当前环境不支持读取本机学习记录。","failed";let c=await e.cardHistory(l,"all");if(o()||i.readOnly!==!0||!s.includes(i))return"stale";let d=Array.isArray(c?.rows)?c.rows:[];return i.localHistory=d.map(u=>rs(u)),i.localHistoryLoaded=!0,await ho(e,i,s,{peerDeviceId:i.peerDeviceId,category:i.category,nodeId:i.nodeId},o),o()?"stale":"loaded"}catch(l){return o()?"stale":(i.localHistoryError=l instanceof Error?l.message:String(l),"failed")}finally{i.localHistoryLoading=!1}}function ko(e){if(!e)return!1;if(e.readOnly===!0)return!0;let t=e.data;return t?[t.content,t.schedule,t.settings].some(r=>Array.isArray(r)&&r.some(s=>s?.readOnly===!0)):!1}var kd=/^settingChoice:[0-9a-f]{64}$/;function ss(e){if(!e||e.kind!=="settings"||e.deckId)return"";let t=e.choiceKey,r=typeof t=="string"&&t?t:e.id;return typeof r=="string"&&kd.test(r)?r:""}function rr(e){return!!(e&&e.readOnly===!0&&ss(e))}function $d(e,t){return t?rr(t):e.some(r=>rr(r))}async function $o(e){let t=e.session();if(!t)return{status:"failed",error:"无法确认当前挂载资料库。"};if(e.isCurrent&&!e.isCurrent())return{status:"stale",error:"资料库已切换，已刷新冲突列表。"};let r=e.currentEntry?.();if(!hn(r)||r?.id!==e.id||xi.get(r)&&xi.get(r)!==t)return{status:"stale",error:"排程冲突详情不完整，请重新查看冲突列表。"};let s=mt(r.localOpId),i=mt(r.remoteOpId);if(!s||!i)return{status:"stale",error:"排程冲突详情不完整，请重新查看冲突列表。"};if(typeof e.resolve!="function")return{status:"failed",error:"当前环境不支持裁决挂载资料库排程冲突。"};try{let a=await e.resolve({id:e.id,choice:e.choice,localOpId:s,remoteOpId:i,session:t});if(e.session()!==t||e.isCurrent&&!e.isCurrent())return{status:"stale",error:"资料库已切换，已刷新冲突列表。"};let o=e.currentEntry?.();return!hn(o)||o?.id!==e.id||mt(o.localOpId)!==s||mt(o.remoteOpId)!==i?{status:"stale",error:"排程冲突已变化，已刷新冲突列表。"}:a&&typeof a=="object"&&typeof a.error=="string"&&a.error?{status:"failed",error:a.error}:(xi.set(r,t),{status:"resolved"})}catch(a){let o=a instanceof Error?a.message:String(a);return e.session()!==t||e.isCurrent&&!e.isCurrent()?{status:"stale",error:"资料库已切换，已刷新冲突列表。"}:/已变化|已解决|不存在|请重新查看/.test(o)?{status:"stale",error:o}:{status:"failed",error:o}}}async function xo(e){let t=e.entry,r=ss(t);if(!r||t.readOnly!==!0)return{status:"failed",error:is};if(e.choice!=="local"&&e.choice!=="remote")return{status:"failed",error:"无效的设置冲突选择。"};let s=e.session();if(!s)return{status:"failed",error:"无法确认当前挂载资料库。"};if(e.isCurrent&&!e.isCurrent())return{status:"stale",error:"资料库已切换，已刷新冲突列表。"};let i=e.currentEntry?.();if(e.currentEntry&&(!i||i.id!==t.id||ss(i)!==r))return{status:"stale",error:"设置冲突已变化，已刷新冲突列表。"};if(typeof e.resolve!="function")return{status:"failed",error:"当前环境不支持裁决挂载资料库设置冲突。"};let a=e.now?e.now():Date.now();try{let o=await e.resolve({key:r,choice:e.choice,now:a});if(e.session()!==s||e.isCurrent&&!e.isCurrent())return{status:"stale",error:"资料库已切换，已刷新冲突列表。"};let l=e.currentEntry?.();return e.currentEntry&&(!l||l.id!==t.id||ss(l)!==r)?{status:"stale",error:"设置冲突已变化，已刷新冲突列表。"}:{status:"resolved",value:o}}catch(o){let l=o instanceof Error?o.message:String(o);return e.session()!==s||e.isCurrent&&!e.isCurrent()?{status:"stale",error:"资料库已切换，已刷新冲突列表。"}:/已变化|已解决|不存在/.test(l)?{status:"stale",error:l}:{status:"failed",error:l}}}function Eo(e,t,r){return e==="content"&&yt(t)?{localAllowed:!0,remoteAllowed:!0,hint:""}:e==="settings"&&rr(t)?{localAllowed:!0,remoteAllowed:r,hint:r?"":"暂不能采用对端设置：对端设置尚未完整同步。"}:e==="schedule"&&hn(t)?{localAllowed:!0,remoteAllowed:!0,hint:""}:e==="structure"&&ki(t)?{localAllowed:!0,remoteAllowed:!0,hint:""}:{localAllowed:!1,remoteAllowed:!1,hint:is}}function Io(e,t,r,s,i,a=[]){return(e||t)&&!xd(r,s,i,a)}function xd(e,t,r,s=[]){return e==="schedule"&&hn(t)||e==="structure"&&ki(t)||e==="settings"&&$d(r,t)||e==="content"&&(t?yt(t):s.some(i=>yt(i)))}var Ii=new WeakMap;function Ed(e,t){return e.length===t.length&&[...e].sort().join(`
+`)===[...t].sort().join(`
+`)}async function Id(e){let t=String(e.nodeId||"").trim(),r=String(e.choice||"").trim(),s=Array.isArray(e.expectedHeads)?e.expectedHeads.filter(l=>typeof l=="string"&&l.trim()!==""):[];if(!t||s.length<2||new Set(s).size!==s.length)return{status:"failed",error:"卡片内容冲突版本不完整，请重新查看冲突列表。"};if(r!=="local"&&!s.includes(r))return{status:"failed",error:"无效的内容冲突选择。"};let i=e.session();if(!i)return{status:"failed",error:"无法确认当前挂载资料库。"};if(e.isCurrent&&!e.isCurrent())return{status:"stale",error:"资料库已切换，已刷新冲突列表。"};let a=e.currentEntry?e.currentEntry():void 0,o=l=>!!(l&&yt(l)&&l.nodeId===t&&Ed(Ti(l),s));if(e.currentEntry&&(!o(a)||a&&Ii.get(a)&&Ii.get(a)!==i))return{status:"stale",error:"卡片内容冲突已变化，请重新查看冲突列表。"};if(typeof e.resolve!="function")return{status:"failed",error:"当前环境不支持裁决挂载资料库卡片内容冲突。"};try{let l=await e.resolve({nodeId:t,expectedHeads:s,choice:r});if(e.session()!==i||e.isCurrent&&!e.isCurrent())return{status:"stale",error:"资料库已切换，已刷新冲突列表。"};if(e.currentEntry&&!o(e.currentEntry()))return{status:"stale",error:"卡片内容冲突已变化，已刷新冲突列表。"};let c=l&&typeof l=="object"?l.error:void 0;return typeof c=="string"&&c?{status:"failed",error:c}:(a&&Ii.set(a,i),{status:"resolved"})}catch(l){let c=l instanceof Error?l.message:String(l);return e.session()!==i||e.isCurrent&&!e.isCurrent()?{status:"stale",error:"资料库已切换，已刷新冲突列表。"}:/已变化|已解决|不存在|请重新查看/.test(c)?{status:"stale",error:c}:{status:"failed",error:c}}}async function Ld(e,t,r,s){let i=String(t?.nodeId||""),a=Ti(t),o=r==="local"?"local":a.includes(r)?r:"";if(!e||!yt(t)||!o){s.toast("卡片内容冲突不完整，请刷新后重试。");return}let l=e.data&&Array.isArray(e.data.content)?e.data.content:null,c=await Id({nodeId:i,expectedHeads:a,choice:o,resolve:s.resolve,session:s.session,currentEntry:l?()=>l.find(d=>d.nodeId===i):void 0});c.status==="resolved"?(e.selectedId="",await s.refresh(e),s.toast("已应用冲突裁决")):(s.toast(c.error||(c.status==="stale"?"资料库或冲突已变化，已刷新冲突列表。":"冲突裁决失败，请重试")),c.status==="stale"&&(e.selectedId="",await s.refresh(e))),s.render()}function Lo(){let e=typeof window<"u"&&typeof window.KasaneriNative?.storageSession=="function"?String(window.KasaneriNative?.storageSession?.()||""):"";return e?`${n.libraries?.activeId||""}|${e}`:""}async function vo(e){try{let t=await as({list:r=>v.syncConflictsList?v.syncConflictsList(r):Promise.reject(Error("当前环境不支持读取挂载库冲突。")),treeList:()=>v.syncTreeConflicts?v.syncTreeConflicts({}):Promise.resolve([]),contentList:()=>v.syncContentConflicts?v.syncContentConflicts({}):Promise.resolve([]),session:Lo});n.syncModal===e&&(e.data=t)}catch(t){return w(`刷新冲突列表失败：${t instanceof Error?t.message:String(t)}`),!1}try{let t=v.syncStatus?(await v.syncStatus())?.sync:null;t&&(n.sync=t)}catch{}return!0}function Td(){typeof document>"u"||typeof document.addEventListener!="function"||document.addEventListener("click",e=>{let t=e.target,r=t&&typeof t.closest=="function"?t.closest("[data-content-resolve]"):null,s=n.syncModal;if(!r||!s||s.type!=="conflicts"||s.tab!=="content"||s.readOnly!==!0)return;let i=r.getAttribute("data-content-resolve")||"",a=(Array.isArray(s.data?.content)?s.data.content:[]).find(o=>o.nodeId===i&&yt(o));if(!a){w("卡片内容冲突已变化，已刷新冲突列表。"),vo(s),x();return}Ld(s,a,r.getAttribute("data-content-choice")||"",{session:Lo,resolve:v.syncContentResolve,refresh:vo,toast:w,render:x})})}Td();var Co='<div class="sync-field-hint" data-conflict-readonly="1" style="margin:0 0 10px;">只读预览：当前挂载资料库的冲突暂不支持在手机上裁决。</div>',Cd="border-left:3px solid #e53935;background:rgba(239,68,68,0.12);",Ao="white-space:pre-wrap;overflow-wrap:anywhere;padding:3px 8px;margin-bottom:4px;border-radius:0 4px 4px 0;",ir=`${Ao}border-left:3px solid transparent;`,gt=`${Ao}${Cd}`;function Mo(e,t){let r=e.length,s=t.length,i=e.map(()=>!1),a=t.map(()=>!1);if(!r||!s||r*s>25e4)return{matchA:i,matchB:a};let o=s+1,l=new Int32Array((r+1)*o);for(let u=r-1;u>=0;u--)for(let b=s-1;b>=0;b--)l[u*o+b]=e[u]===t[b]?l[(u+1)*o+b+1]+1:Math.max(l[(u+1)*o+b],l[u*o+b+1]);let c=0,d=0;for(;c<r&&d<s;)e[c]===t[d]?(i[c]=!0,a[d]=!0,c++,d++):l[(c+1)*o+d]>=l[c*o+d+1]?c++:d++;return{matchA:i,matchB:a}}function Ad(e,t){let r=String(e??"").replace(/\r\n?/g,`
+`).split(`
+`),s=String(t??"").replace(/\r\n?/g,`
+`).split(`
+`),i=r.join(`
+`)===s.join(`
+`),{matchA:a,matchB:o}=i?{matchA:r.map(()=>!0),matchB:s.map(()=>!0)}:Mo(r,s);return{local:r.map((l,c)=>({changed:!a[c],text:l})),remote:s.map((l,c)=>({changed:!o[c],text:l}))}}function Md(e){if(!e.length||e.length===1&&e[0].text==="")return'<span class="sync-field-hint">（空）</span>';let t=[];for(let r of e){let s=t[t.length-1];s&&s.changed===r.changed?s.lines.push(r.text):t.push({changed:r.changed,lines:[r.text]})}return t.map(r=>`<div class="kn-diff-paragraph${r.changed?" is-changed":""}" data-diff="${r.changed?"changed":"same"}" style="${r.changed?gt:ir}">${r.lines.map(m).join(`
+`)}</div>`).join("")}function Mi(e){if(typeof e!="number"||!Number.isFinite(e)||e<=0)return"—";let t=new Date(e),r=s=>String(s).padStart(2,"0");return`${t.getFullYear()}-${r(t.getMonth()+1)}-${r(t.getDate())} ${r(t.getHours())}:${r(t.getMinutes())}:${r(t.getSeconds())}`}function ht(e){let t=e?[e.deviceName,e.device,e.peerName,e.peer,e.sourceDevice].find(s=>typeof s=="string"&&s.trim()!==""):void 0,r=e?[e.modifiedAt,e.updatedAt,e.versionAt,e.at].find(s=>typeof s=="number"&&Number.isFinite(s)&&s>0):void 0;return`${t||"设备未知"} · ${typeof r=="number"?Mi(r):"修改时间未知"}`}function Ci(e,t,r,s,i){if(!t&&!s)return`<div class="kn-diff-field"><div class="sync-field-hint">${m(e)}</div><div class="sync-field-hint">（双方均未提供）</div></div>`;if(!t){let l=s&&i!==""?`<div class="kn-diff-paragraph is-changed" data-diff="changed" style="${gt}">（此版本未提供该字段）</div>`:'<span class="sync-field-hint">（未提供）</span>';return`<div class="kn-diff-field"><div class="sync-field-hint">${m(e)}</div>${l}</div>`}let a=Ad(r,s?i:"");return`<div class="kn-diff-field"><div class="sync-field-hint">${m(e)}</div>${Md(a.local)}</div>`}function Pd(e){return typeof e=="string"?e:Array.isArray(e)?e.map(t=>{if(typeof t=="string")return t;if(t&&typeof t=="object"){let r=t,s=r.name??r.title??r.label??r.id;return s!==void 0?String(s):JSON.stringify(t)}return String(t)}).join(`
+`):JSON.stringify(e)}function Ai(e,t,r){if(t===void 0&&r===void 0)return"";let s=JSON.stringify(t??null)!==JSON.stringify(r??null),i=t!==void 0?Pd(t):"（此版本未提供）";return`<div class="kn-diff-field"><div class="sync-field-hint">${m(e)}</div><div class="kn-diff-paragraph${s?" is-changed":""}" data-diff="${s?"changed":"same"}" style="${s?gt:ir}">${m(i)}</div></div>`}function Pi(e,t){if(e.deleted)return`<div class="kn-diff-paragraph is-changed" data-diff="changed" style="${gt}">${e.heading.startsWith("本机")?"本机已删除该卡片":"此版本已删除该卡片"}</div>`;let r=[];return r.push(Ci("标题",e.hasTitle,e.title,t.hasTitle,t.title)),r.push(Ci("正文",e.hasContent,e.content,t.hasContent,t.content)),r.push(`<div class="kn-diff-field" style="border-top:1px solid var(--border);padding-top:8px;margin-top:8px;">${Ci("答案",e.hasAnswer,e.answer,t.hasAnswer,t.answer)}</div>`),r.push(Ai("附件",e.attachments,t.attachments)),r.push(Ai("高亮",e.highlights,t.highlights)),r.push(Ai("阅读点",e.readingPoints,t.readingPoints)),r.join("")}var qd={1:"重来",2:"困难",3:"良好",4:"简单"},Dd={read:"读完",later:"稍后",pending:"置于末尾",easy:"简单",done:"完成",dismiss:"完成",pause:"暂停",resume:"恢复",bury:"搁置",enroll:"加入复习",unenroll:"退回待办"};function To(e){let t=String(e.kind??""),r=Number(e.rating||0),s=e.action!=null?String(e.action):"",i=String(e.category??""),a=typeof e.label=="string"?e.label:"",o=t==="reading"||i==="todo"||s!==""&&!(r>0),l=o?"待办":r>0||t==="fsrs"||t==="review"||i==="review"?"复习":"操作",c="—";o?c=`待办操作 · ${s?Dd[s]||s:a||"待办操作"}`:r>0?c=`复习评分 · ${qd[r]||String(r)}`:a?c=a:t&&(c=t);let d=[],u=e.stability;typeof u=="number"&&Number.isFinite(u)&&d.push(`稳定性 S ${u.toFixed(2)}`),typeof e.dueAt=="number"&&Number.isFinite(e.dueAt)&&e.dueAt>0&&d.push(`下次到期 ${Mi(e.dueAt)}`),e.pending&&d.push("待发"),e.undone&&d.push("已撤销");let b=[Mi(e.at),l,c,d.length?d.join(" · "):"—"],f=JSON.stringify([e.at??null,t,e.rating??null,s,i,a,e.stability??null,e.dueAt??null,!!e.pending,!!e.undone]);return{cells:b,sig:f}}function qi(e,t){let r=[];if(e.deleted)return`<div class="kn-diff-paragraph is-changed" data-diff="changed" style="${gt}">${e.heading.startsWith("本机")?"本机已删除该卡片":"此版本已删除该卡片"}</div>`;if(e.hasSummary||t.hasSummary){let b=!e.hasSummary||!t.hasSummary||e.summary!==t.summary,f=e.hasSummary?e.summary:"（此版本未提供摘要）";r.push(`<div class="kn-diff-paragraph${b?" is-changed":""}" data-diff="${b?"changed":"same"}" style="${b?gt:ir}">${m(f)}</div>`)}if(e.loading)return r.push('<div class="sync-field-hint" data-history-state="loading">正在读取本机完整学习记录…</div>'),r.join("");if(e.error)return r.push(`<div class="sync-field-hint" data-history-state="error">${m(e.error)}</div>`),r.join("");if(!e.historyProvided)return r.push('<div class="sync-field-hint">未提供学习记录。</div>'),r.join("");if(!e.history.length)return r.push('<div class="sync-field-hint">（无学习记录）</div>'),r.join("");let s=e.history.map(To),i=t.historyProvided?t.history.map(To):null,a=s.map(()=>!1),o=[];if(i){let b=Mo(s.map(f=>f.sig),i.map(f=>f.sig));a=b.matchA,o=b.matchB}let l=i?i.filter((b,f)=>!o[f]):[],c=0,d=s.map((b,f)=>{if(!(i?!a[f]:!1))return`<tr>${b.cells.map(T=>`<td>${m(T)}</td>`).join("")}</tr>`;let $=l[c++]||null;return`<tr class="kn-diff-row is-changed" data-diff="changed">${b.cells.map((T,p)=>!$||$.cells[p]!==T?`<td class="is-cell-diff" style="${`background:rgba(239,68,68,0.12);${p===0?"border-left:3px solid #e53935;":""}`}">${m(T)}</td>`:`<td>${m(T)}</td>`).join("")}</tr>`}).join(""),u=i?"":'<div class="sync-field-hint">对端学习记录未提供，暂无法标出差异。</div>';return r.push(`<table class="kn-schedule-table" data-history-table="1"><thead><tr><th>时间</th><th>类别</th><th>操作</th><th>详情</th></tr></thead><tbody>${d}</tbody></table>${u}`),r.join("")}var Od={desiredRetention:"目标保留率",maximumInterval:"最大间隔（天）",enableFuzz:"间隔微调",newCardsPerDay:"每日新卡上限",reviewsPerDay:"每日复习上限",dayStartHour:"学习日开始时间（时）",actualDayStartHour:"实际日开始时间（时）",studySettings:"学习与牌组设置",weights:"FSRS-6 权重参数",fsrsParameters:"FSRS-6 权重参数"};function sr(e){if(e&&typeof e=="object"&&!Array.isArray(e))return e;if(typeof e=="string"){let t=e.trim();if(!t.startsWith("{"))return null;try{let r=JSON.parse(t);return r&&typeof r=="object"&&!Array.isArray(r)?r:null}catch{return null}}return null}function _t(e,t){return(t==="dayStartHour"||t==="actualDayStartHour")&&typeof e=="number"?zr(e):e===void 0?"—":e===null?"（空）":typeof e=="string"?e===""?"（空字符串）":e:typeof e=="number"||typeof e=="boolean"?String(e):JSON.stringify(e)}function Po(e){let t=Array.isArray(e.diffs)?e.diffs:[],r=sr(e.localValue),s=sr(e.remoteValue),i=[],a=new Set,o=(l,c,d,u)=>{a.has(l)||(a.add(l),i.push({key:l,label:c||Od[l]||l,local:d,remote:u,changed:d!==u}))};if(r&&s){for(let l of t){if(!l||typeof l.key!="string"||!l.key||l.key===e.key&&!(l.key in r))continue;let c=l.key in r?_t(r[l.key],l.key):l.local??"—",d=l.key in s?_t(s[l.key],l.key):l.remote??"—";o(l.key,String(l.label||""),c,d)}for(let l of Object.keys(r))a.has(l)||o(l,"",_t(r[l],l),l in s?_t(s[l],l):"—");for(let l of Object.keys(s))a.has(l)||o(l,"","—",_t(s[l],l));return i}if(t.length){for(let l of t)l&&o(typeof l.key=="string"&&l.key?l.key:e.key||e.id,String(l.label||""),l.local??"—",l.remote??"—");return i}return o(e.key||e.id,e.title||"",_t(e.localValue,e.key),_t(e.remoteValue,e.key)),i}function Di(e,t){return e.length?e.map(r=>{let s=t==="local"?r.local:r.remote;return`<div class="kn-diff-paragraph${r.changed?" is-changed":""}" data-diff="${r.changed?"changed":"same"}" data-setting-key="${m(r.key)}" style="${r.changed?gt:ir}"><div style="font-weight:600;">${m(r.label)}</div><div>${m(s)}</div></div>`}).join(""):'<div class="sync-field-hint">（未提供设置项）</div>'}function Oi(e){let r=e.nodes.map(i=>`<div class="kn-diff-paragraph${i.changed?" is-changed":""}" data-diff="${i.changed?"changed":"same"}" style="${i.changed?gt:ir}padding-left:${8+i.depth*18}px;">${m(i.title)}${i.tag?`<span class="kn-diff-tag" style="margin-left:6px;">${m(i.tag)}</span>`:""}</div>`).join("")||'<div class="sync-field-hint">（无节点数据）</div>',s=e.note?`<div class="sync-field-hint" style="margin-top:6px;">${m(e.note)}</div>`:"";return`<div class="kn-structure-tree" style="display:flex;flex-direction:column;gap:2px;">${r}</div>${s}`}var Hi=[["content","卡片内容冲突","内容"],["structure","结构冲突","结构"],["schedule","排程冲突","排程"],["settings","设置冲突","设置"]],Oo=[["todo","待办区","待办树"],["system","体系区","体系树"],["memory","记忆区","记忆树"]],qo={todo:"todo",todotree:"todo","todo-tree":"todo",待办:"todo",待办区:"todo",待办树:"todo",system:"system",systemtree:"system","system-tree":"system",体系:"system",体系区:"system",体系树:"system",memory:"memory",mem:"memory",memorytree:"memory","memory-tree":"memory",记忆:"memory",记忆区:"memory",记忆树:"memory"};function Hd(e){let t=[],r=[];for(let a of Array.isArray(e?.content)?e.content:[])!a||typeof a.id!="string"||!a.id||(a.kind==="structure"?r.push(a):t.push(a));let s=a=>(Array.isArray(a)?a:[]).filter(o=>o&&typeof o.id=="string"),i=a=>[...new Map(a.map(o=>[o.nodeId||o.id,o])).values()];return{content:i(t),structure:r,schedule:i(s(e?.schedule)),settings:s(e?.settings)}}function os(e){let t=e.zone??e.tree??e.area??e.partition;if(typeof t=="string"){let r=t.trim(),s=qo[r]??qo[r.toLowerCase()];if(s)return s}return"todo"}function Rd(e){return{content:new Set(e.content.map(t=>t.nodeId||t.id)).size,structure:new Set(e.structure.map(os)).size,schedule:new Set(e.schedule.map(t=>t.nodeId||t.id)).size,settings:new Set(e.settings.map(jt)).size}}function jt(e){if(e.scope==="global")return"global";let t=String(e.key||""),r=e.id.startsWith("settings:")?e.id.slice(9):e.id;if(e.deckId)return`deckOverrides:${e.deckId}`;let s=/^deckOverrides:(.+)$/.exec(t)||/^deckOverrides:(.+)$/.exec(r);if(s)return`deckOverrides:${s[1]}`;if(e.scope==="deck")return`deckOverrides:${t||r}`;let i=/^deck(?:Choice)?[:.]/i.exec(t)||/^deck(?:Choice)?[:.]/i.exec(r);return i?`deckOverrides:${String(t.replace(i[0],"")||r.replace(i[0],""))}`:"global"}function Nd(e){let t=jt(e);if(t==="global")return{scope:"global",deckKey:"",deckLabel:""};let r=t.slice(14);return{scope:"deck",deckKey:r,deckLabel:String(e.deckTitle||e.deckName||r)}}function ar(...e){let t=e.find(s=>typeof s=="string"&&s.trim()!=="");if(!t)return"（无摘要）";let r=t.replace(/\s+/g," ").trim();return r.length>60?`${r.slice(0,60)}…`:r}var Bd=e=>({deviceName:e.remoteDeviceName??e.remoteDevice,modifiedAt:e.remoteModifiedAt}),lr=e=>({deviceName:e.localDeviceName??e.localDevice,modifiedAt:e.localModifiedAt});function Bi(e,t){let r=(Array.isArray(t.branches)?t.branches:[]).filter(o=>o&&typeof o=="object");if(r.length)return r.map((o,l)=>({index:l,branch:o,deleted:!!o.deleted,tag:`冲突版本 ${l+1}${o.deleted?"（已删除）":""}`,label:ht(o),snippet:ar(o.summary,o.title,o.content,o.answer)}));let s=ht(Bd(t)),i=(...o)=>o.some(l=>l in t&&t[l]!==void 0);if(e==="content")return i("remoteTitle","remoteContent","remoteAnswer","remoteSummary")?[{index:0,tag:"冲突版本 1",label:s,snippet:ar(t.remoteSummary,t.remoteTitle,t.remoteContent,t.remoteAnswer)}]:[];if(e==="structure"){let o=i("remoteTitle","remoteContent","remoteAnswer");return[{index:0,deleted:!o,tag:`冲突版本 1${o?"":"（已删除）"}`,label:s,snippet:ar(t.remoteSummary,t.remoteTitle)||"对端已删除该父卡"}]}return e==="schedule"?i("remoteSummary")||Array.isArray(t.remoteHistory)||!!(t.remoteOpId&&t.remoteOpId.trim())?[{index:0,tag:"冲突版本 1",label:s,snippet:ar(t.remoteSummary)}]:[]:i("remoteValue")||Array.isArray(t.diffs)&&t.diffs.length>0?[{index:0,tag:"冲突版本 1",label:s,snippet:ar(t.title,t.key)}]:[]}function Do(e){if(!("remoteValue"in e))return!1;let t=e.remoteValue;return t==null||typeof t=="string"&&["","请核对桌面端设置"].includes(t.trim())?!1:sr(e.localValue)!==null?sr(t)!==null:!0}function Fd(e,t){if(t.readOnly===!0)return Eo(e,t,Do(t));if(e==="content")return{localAllowed:!1,remoteAllowed:!1,hint:"暂不能在这里裁决：冲突版本信息不完整，无法保证整张卡片一起替换，仅支持对比预览。"};if(e==="structure")return{localAllowed:!1,remoteAllowed:!1,hint:"暂不能在这里裁决：缺少该分区的完整树对比，仅支持查看差异。"};if(e==="schedule"){let a=(Array.isArray(t.pair)?t.pair.filter(c=>typeof c=="string"&&c.trim()!==""):[]).length===2,o=a&&typeof t.localOpId=="string"&&t.localOpId.trim()!=="",l=a&&typeof t.remoteOpId=="string"&&t.remoteOpId.trim()!=="";return{localAllowed:o,remoteAllowed:l,hint:o&&l?"":"暂不能在这里裁决：排程版本信息不完整，请等待同步完成后重试。"}}let r=jt(t)!==""&&(t.key==="studySettings"||jt(t).startsWith("deckOverrides:")),s=!!r&&Do(t);return{localAllowed:!!r,remoteAllowed:s,hint:s?"":r?"暂不能采用对端设置：对端设置尚未完整同步。":"暂不能在这里裁决：请等待完整设置版本同步后再试。"}}function zd(e){let t=String(e??"");if(t.startsWith("obj::"))return{stage:"object",objectKey:t.slice(5)};if(t.startsWith("ver::")){let r=t.slice(5),s=r.lastIndexOf("::"),i=Number(r.slice(s+2));if(s>0&&Number.isInteger(i)&&i>=0)return{stage:"version",entryId:r.slice(0,s),versionIndex:i}}return{stage:"list"}}function Ri(e,t,r){return(t==="content"?e.content:t==="schedule"?e.schedule:t==="settings"?e.settings:e.structure).find(i=>i.id===r)||null}function _d(e,t,r){if(t==="structure"&&r.startsWith("zone:"))return e.structure.filter(i=>os(i)===r.slice(5));if(t==="settings"&&r.startsWith("setting::")){let i=r.slice(9),a=new Set;return e.settings.filter(o=>jt(o)===i&&!a.has(o.key||o.id)&&a.add(o.key||o.id))}if(t==="content"||t==="schedule"){let i=(t==="content"?e.content:e.schedule).filter(a=>a.nodeId===r);if(i.length)return i}let s=Ri(e,t,r);return s?[s]:[]}var or="display:block;width:100%;text-align:left;padding:10px 12px;margin-bottom:8px;",Ni="font-weight:600;margin:8px 0 6px;",Ho="display:flex;align-items:center;gap:8px;flex-wrap:wrap;",jd=(e,t,r)=>{let s=t.reason?`<div class="sync-field-hint">${m(t.reason)}</div>`:"";return`<button type="button" class="sync-btn kn-conflict-item" data-conflict-select="obj::${m(t.id)}" style="${or}"><div style="font-weight:600;">${m(r)}</div>${s}<div class="sync-field-hint">冲突版本 ${Bi(e,t).length} 个</div></button>`};function Vd(e,t,r){if(e==="content"||e==="schedule"){let o=e==="content"?t.content:t.schedule,l=e==="content"?"卡片内容冲突":"排程冲突";return o.length?o.map(c=>jd(e,c,c.title||c.nodeId||c.id)).join(""):`<div class="sync-empty-hint">当前「${l}」暂无待处理冲突。</div>`}if(e==="settings"){let o=t.settings.filter(u=>jt(u)==="global"),l=new Map;for(let u of t.settings){let b=jt(u);b!=="global"&&(l.has(b)||l.set(b,{entry:u,label:Nd(u).deckLabel}))}let c=o.length?`<button type="button" class="sync-btn kn-conflict-item" data-conflict-select="obj::setting::global" style="${or}"><div style="font-weight:600;">全局设置 (1)</div><div class="sync-field-hint">整套全局设置为一个裁决对象；点击后选择冲突版本。</div></button>`:'<div class="sync-field-hint">暂无全局设置冲突。</div>',d=[...l.entries()].map(([u,b])=>`<button type="button" class="sync-btn kn-conflict-item" data-conflict-select="obj::setting::${m(u)}" style="${or}"><div style="font-weight:600;">${m(b.label)}</div><div class="sync-field-hint">${m(u)} · 整套牌组设置为一个裁决对象。</div></button>`).join("");return`<div class="kn-conflict-group-title" style="${Ni}">全局设置</div>${c}<div class="kn-conflict-group-title" style="${Ni}">复习牌组设置 (${l.size})</div>${d||'<div class="sync-field-hint">暂无复习牌组设置冲突。</div>'}`}let s=Oo.map(([o,l,c])=>{let d=t.structure.filter(u=>os(u)===o);return d.length?`<button type="button" class="sync-btn kn-conflict-item" data-conflict-select="obj::${m(`zone:${o}`)}" style="${or}"><div style="font-weight:600;">${l} → ${c} (${d.length})</div><div class="sync-field-hint">按整棵树一次裁决；点击后选择冲突版本预览对比。</div></button>`:`<div class="kn-conflict-item is-empty" style="padding:10px 12px;margin-bottom:8px;border:1px dashed var(--border);border-radius:8px;opacity:.75;"><div style="font-weight:600;">${l} → ${c} (0)</div><div class="sync-field-hint">该分区暂无结构冲突。</div></div>`}).join(""),a=r.structure===0?'<div class="sync-empty-hint" style="margin-top:8px;">当前「结构冲突」暂无待处理冲突。</div>':"";return s+a}function Kd(e,t,r){let s=t.startsWith("zone:")?Oo.find(([o])=>o===t.slice(5)):void 0,i=s?`${s[1]} → ${s[2]}`:r[0].title||r[0].nodeId||r[0].key||r[0].id,a=[`<div class="kn-conflict-nav" style="${Ho}"><button type="button" class="sync-btn" data-conflict-select="">返回对象列表</button><strong>${m(i)}</strong></div>`];for(let o of r){(r.length>1||s)&&a.push(`<div class="kn-conflict-group-title" style="${Ni}">${m(o.title||o.nodeId||o.id)}</div>`),a.push(`<div class="kn-conflict-item is-local" style="padding:8px 12px;margin-bottom:8px;border:1px solid var(--border);border-radius:8px;"><div style="font-weight:600;">本机原本版本${o.localDeleted?"（已删除）":""}</div><div class="sync-field-hint">${m(ht(lr(o)))}</div></div>`);let l=Bi(e,o);if(!l.length){a.push('<div class="sync-field-hint">未找到可对比的冲突版本。</div>');continue}a.push(l.map(c=>`<button type="button" class="sync-btn kn-version-item" data-conflict-select="ver::${m(o.id)}::${c.index}" style="${or}"><div style="font-weight:600;">${m(c.tag)}</div><div>${m(c.label)}</div><div class="sync-field-hint">${m(c.snippet)}</div></button>`).join(""))}return a.join("")}function Zd(e){return{heading:"本机原本版本",meta:ht(lr(e)),deleted:e.localDeleted===!0,hasTitle:"localTitle"in e,title:String(e.localTitle??""),hasContent:"localContent"in e,content:String(e.localContent??""),hasAnswer:"localAnswer"in e,answer:String(e.localAnswer??""),attachments:e.localAttachments,highlights:e.localHighlights,readingPoints:e.localReadingPoints}}function Gd(e,t){let r=t.branch;return r?r.deleted?{heading:t.tag,meta:t.label,deleted:!0,hasTitle:!1,title:"",hasContent:!1,content:"",hasAnswer:!1,answer:"",attachments:r.attachments,highlights:r.highlights,readingPoints:r.readingPoints}:{heading:t.tag,meta:t.label,hasTitle:"title"in r,title:String(r.title??""),hasContent:"content"in r,content:String(r.content??""),hasAnswer:"answer"in r,answer:String(r.answer??""),attachments:r.attachments,highlights:r.highlights,readingPoints:r.readingPoints}:{heading:t.tag,meta:t.label,hasTitle:"remoteTitle"in e,title:String(e.remoteTitle??""),hasContent:"remoteContent"in e,content:String(e.remoteContent??""),hasAnswer:"remoteAnswer"in e,answer:String(e.remoteAnswer??""),attachments:e.remoteAttachments,highlights:e.remoteHighlights,readingPoints:e.remoteReadingPoints}}function Jd(e,t){let r=Array.isArray(e.localHistory)?e.localHistory:null,s=Array.isArray(e.remoteHistory)?e.remoteHistory:null;return{local:{heading:"本机原本版本",meta:ht(lr(e)),deleted:e.localDeleted===!0,loading:e.localHistoryLoading===!0,error:e.localHistoryError,hasSummary:"localSummary"in e,summary:String(e.localSummary??""),historyProvided:r!==null,history:r||[]},remote:{heading:t.tag,meta:t.label,deleted:t.deleted===!0,hasSummary:"remoteSummary"in e,summary:String(e.remoteSummary??""),historyProvided:s!==null,history:s||[],error:e.remoteHistoryError}}}function Wd(e,t){let r=Array.isArray(e.childTitles)?e.childTitles:[],s=Number(e.childCount||r.length||0),i=e.localDeleted?[{title:"（本机已删除该父卡）",depth:0,changed:!0,tag:"删除差异"}]:[{title:String(e.localTitle||e.title||e.nodeId||"未命名"),depth:0,changed:!0,tag:"本机父卡"},...r.map(b=>({title:String(b),depth:1,changed:!0}))],a={heading:"本机原本版本",meta:ht(lr(e)),nodes:i,note:e.localDeleted?"本机已删除该父卡。":`本机仍有 ${s} 张子卡；此处仅显示父卡与子卡名称。`},o=t.branch;if(!(o?!o.deleted:"remoteTitle"in e||"remoteContent"in e||"remoteAnswer"in e))return{local:a,remote:{heading:t.tag,meta:t.label,nodes:[{title:"（此版本已删除该父卡）",depth:0,changed:!0,tag:"删除差异"}],note:e.remoteSummary?String(e.remoteSummary):"对端已删除该父卡。"}};let c=String(o?o.title??"":e.remoteTitle??""),d=String(o?o.content??"":e.remoteContent??""),u=[{title:c||"未命名",depth:0,changed:!0,tag:"对端版本"}];if(d)for(let b of d.replace(/\r\n?/g,`
+`).split(`
+`))u.push({title:b,depth:1,changed:!0});return{local:a,remote:{heading:t.tag,meta:t.label,nodes:u,note:"对端未提供完整树结构，仅显示已有内容。"}}}function vt(e,t,r,s){return`<div class="kn-conflict-pane" data-pane="${e}" style="min-width:0;"><div class="kn-pane-title">${m(t)}</div><div class="sync-field-hint" style="margin-bottom:6px;">${m(r)}</div>${s}</div>`}function Ud(e,t,r,s,i,a){let o=`<div class="kn-conflict-nav" style="${Ho}"><button type="button" class="sync-btn" data-conflict-select="obj::${m(s)}">返回版本列表</button><strong>${m(t.title||t.nodeId||t.key||t.id)}</strong></div>${t.reason?`<div class="sync-field-hint" style="margin-top:4px;">${m(t.reason)}</div>`:""}`,l,c,d="";if(e==="content"){let f=Zd(t),g=Gd(t,r);l=vt("local",f.heading,f.meta,Pi(f,g)),c=vt("remote",g.heading,g.meta,Pi(g,f)),[f.attachments,f.highlights,f.readingPoints,g.attachments,g.highlights,g.readingPoints].some(I=>I!==void 0)||(d='<div class="sync-field-hint" style="margin-top:8px;">该卡片未提供附件、高亮或阅读点信息。</div>')}else if(e==="schedule"){let f=Jd(t,r);l=vt("local",f.local.heading,f.local.meta,qi(f.local,f.remote)),c=vt("remote",f.remote.heading,f.remote.meta,qi(f.remote,f.local))}else if(e==="settings"){let f=Po(t);l=vt("local","本机原本版本",ht(lr(t)),Di(f,"local")),c=vt("remote",r.tag,r.label,Di(f,"remote"))}else{let f=Wd(t,r);l=vt("local",f.local.heading,f.local.meta,Oi(f.local)),c=vt("remote",f.remote.heading,f.remote.meta,Oi(f.remote))}let u=i?"":`<div class="kn-conflict-pane-tabs" style="padding:0 0 8px;border-bottom:none;">${[["compare","上下对照"],["local","本机原本"],["remote","冲突版本"]].map(([f,g])=>`<button type="button" class="sync-btn${a===f?" is-primary":""}" data-conflict-pane="${f}">${g}</button>`).join("")}</div>`,b=i?`<div class="kn-conflict-grid" style="align-items:stretch;">${l}${c}</div>`:a==="local"?`<div class="kn-conflict-stack">${l}</div>`:a==="remote"?`<div class="kn-conflict-stack">${c}</div>`:`<div class="kn-conflict-stack">${l}${c}</div>`;return`${o}${u}${b}${d}`}function Yd(e,t,r,s){let i=Fd(e,t),a=e==="content"?r.index:-1,o=e==="content"&&yt(t),l=(u,b,f)=>{let g=`sync-btn${u==="remote"?" is-primary":""}`;if(!f)return`<button type="button" class="${g}" disabled title="${m(i.hint)}">${b}</button>`;if(o){let $=u==="local"?"local":r.branch?.versionId||"";return $?`<button type="button" class="${g}" data-content-resolve="${m(t.nodeId||"")}" data-content-choice="${m($)}">${b}</button>`:`<button type="button" class="${g}" disabled title="请先选择冲突版本">${b}</button>`}return`<button type="button" class="${g}" data-resolve-conflict="${m(t.id)}" data-resolve-tab="${e}" data-resolve-choice="${u}" data-resolve-branch="${a}">${b}</button>`},c=i.localAllowed&&i.remoteAllowed,d=i.hint?`<div class="sync-field-hint" data-adjudication-hint="disabled" style="flex:1 1 100%;">${m(i.hint)}</div>`:"";return`<div class="kn-conflict-sticky-bar kn-conflict-foot" data-adjudication="${c?"enabled":"disabled"}">${d}${l("local",`保留原本${s}`,i.localAllowed)}${l("remote","采用此版本",i.remoteAllowed)}</div>`}function Ro(e,t){let r=e?.data||{},s=Hd(r),i=Rd(s),a=Hi.some(([T])=>T===e?.tab)?e.tab:"content",o=e?.libraryName||r.libraryName||t,l=typeof window<"u"?window.innerWidth>=768:!0,c=e?.pane==="local"||e?.pane==="remote"?e.pane:"compare",d=Number(e?.zoom),u=Number.isFinite(d)&&d>0?Math.min(1.6,Math.max(.8,d)):1,b=Hi.find(([T])=>T===a)?.[2]||"内容",f=zd(e?.selectedId),g="list",$="",I="";if(f.stage==="version"){let T=Ri(s,a,f.entryId),p=T&&Bi(a,T).find(y=>y.index===f.versionIndex)||null;if(T&&p){let y=a==="structure"?os(T):null;g="version",$=Ud(a,T,p,y?`zone:${y}`:T.id,l,c),I=Yd(a,T,p,b)}}else if(f.stage==="object"){let T=_d(s,a,f.objectKey);T.length&&(g="object",$=Kd(a,f.objectKey,T))}return g==="list"&&($=Vd(a,s,i)),Io(e?.readOnly===!0,[...s.content,...s.structure,...s.schedule,...s.settings].some(T=>T?.readOnly===!0),a,f.stage==="version"?Ri(s,a,f.entryId):null,s.settings,s.content)&&($=Co+$),`
+    <div class="sync-modal-backdrop" data-sync-close-modal>
+<div class="sync-modal kn-conflict-modal" role="dialog" aria-label="同步冲突处理" onclick="event.stopPropagation()" style="font-size:${(13*u).toFixed(2)}px;">
+<div class="sync-modal-head">
+          <h3>同步冲突处理 · ${m(o)}</h3>
+<div style="display:flex;align-items:center;gap:6px;">
+<button type="button" class="ab-btn" data-conflict-zoom="out" aria-label="缩小" title="缩小">−</button>
+<button type="button" class="ab-btn" data-conflict-zoom="in" aria-label="放大" title="放大">＋</button>
+<button type="button" class="ab-btn" data-sync-close-modal aria-label="关闭">${O("x",18)}</button>
+</div>
+</div>
+<div class="kn-conflict-tabs" role="tablist" aria-label="冲突类别" style="display:flex;gap:4px;padding:10px 20px 0;border-bottom:1px solid var(--border);overflow-x:auto;flex:none;">
+          ${Hi.map(([T,p])=>`<button type="button" class="sync-modal-tab${a===T?" is-active":""}" role="tab" aria-selected="${a===T}" data-conflict-tab="${T}">${p} (${i[T]})</button>`).join("")}
+        </div>
+<div class="sync-modal-body kn-conflict-body" data-conflict-stage="${g}">
+          ${$}
+        </div>
+        ${I}
+      </div>
+</div>
+  `}function Vt(e){return Number.isSafeInteger(e)&&e>=0}function Xd(e,t=Date.now()){if(!e)return null;let r=Number(e.checkedAt);return!Number.isFinite(r)||r<=0||r>t||e.online===!0&&t-r>=6e5||!Vt(e.pendingSend)||!Vt(e.pendingApply)?null:{pendingSend:e.pendingSend,pendingApply:e.pendingApply,checkedAt:r}}function Qd(e){return new Date(e).toLocaleString("zh-CN")}function No(e,t=Date.now()){let r=Xd(e,t);return r?`${r.pendingSend} / ${r.pendingApply} · ${Qd(r.checkedAt)}`:"未知"}function ls(e,t=0,r){return Number.isFinite(t)&&t>0?{text:`${t} 项冲突`,tone:"error"}:r?{text:"待核对",tone:"warn"}:Vt(e)?e>0?{text:`未同步 ${e} 项`,tone:"warn"}:{text:"最新",tone:"ok"}:{text:"待核对",tone:"warn"}}function cs(e,t=0,r){if(Number.isFinite(t)&&t>0)return{text:`${t} 项冲突`,tone:"error"};if(r)return{text:"待核对",tone:"warn"};if(!e||!e.totals||!e.totals.complete)return{text:"待核对",tone:"warn"};let s=e.totals;return!Vt(s.pendingSend)||!Vt(s.pendingReceive)||!Vt(s.pendingApply)?{text:"待核对",tone:"warn"}:s.pendingReceive>0||s.pendingApply>0?{text:"待同步",tone:"warn"}:s.pendingSend>0?{text:`未同步 ${s.pendingSend} 项`,tone:"warn"}:{text:"最新",tone:"ok"}}function Bo(e,t){if(!e||!Array.isArray(e.devices)||!t)return null;let r=e.devices.find(s=>s.deviceId===t);return r?!r.comparable||r.unknown||!Vt(r.pendingSend)?"未知":r.pendingSend>0?`未同步 ${r.pendingSend} 项`:"已同步":null}function Fo(e){let t=e.totals,r=`并集总数 ${t.totalUnion} 项 · 未知设备 ${t.unknownDevices} 台 · 待发送 ${t.pendingSend} 项 · 待接收 ${t.pendingReceive} 项 · 待应用 ${t.pendingApply} 项`,s=e.devices.map(i=>i.unknown||i.pendingSend===null||i.pendingReceive===null||i.pendingApply===null?`${i.deviceId} 未知`:`${i.deviceId} 待发送 ${i.pendingSend} · 待接收 ${i.pendingReceive} · 待应用 ${i.pendingApply}`);return s.length?`${r}；${s.join("；")}`:r}function eu(e){let t=e.peerName||"对端设备",r=typeof e.at=="number"&&Number.isFinite(e.at)&&e.at>0?e.at:0,s=r>0&&Number.isFinite(new Date(r).getTime())?`于 ${new Date(r).toLocaleString("zh-CN")}`:"（时间未知）";return`${t} ${s} 进行过一次强制同步。请选择以哪一端为准。`}function tu(e,t){if(!e.syncEnabled)return{text:"已关闭同步",tone:"paused"};if(!t.globalOn||e.paused)return{text:"已暂停",tone:"paused"};if(e.restoreBlocked)return{text:"待确认覆盖",tone:"warn"};if(e.conflicts>0)return{text:`${e.conflicts} 项冲突`,tone:"error"};if(!e.sharedPeers.length)return{text:"未共享",tone:"muted"};let r=e.gapSummary?cs(e.gapSummary,e.conflicts,e.error):ls(e.pendingCount,e.conflicts,e.error),s=r.text==="最新";return e.active&&(t.syncScanActive||t.syncTransferring||(t.running||t.checkingPeer)&&!s)?{text:t.syncTransferring?"同步中":(t.syncScanActive||t.running)&&!t.syncStep&&!t.hasLink?"检测中":"检查中",tone:"info"}:e.active&&t.pendingPush?{text:"待推送",tone:"info"}:r}function nu(e,t){return e===null||!Number.isSafeInteger(e)?"未知":e+" 条目"+(t>0?" · ~"+Math.ceil(t/1024)+" KiB":"")}function zo(e,t){let r=e.filter(u=>u.syncEnabled),s=r.length>0&&r.every(u=>u.paused),i=t.globalOn&&r.some(u=>!u.paused),a=new Map;for(let u of e){let b=u.group.trim(),f=a.get(b);f?f.push(u):a.set(b,[u])}let o=[...a.keys()].sort((u,b)=>u===""?-1:b===""?1:u.localeCompare(b)),l=u=>{let b=tu(u,t),f=u.active?t.expandedLibs[u.id]??t.defaultActiveOpen:!!t.expandedLibs[u.id],g=u.lastOkPeer?t.peerNameLookup(u.lastOkPeer):"未知",$=u.lastOk>0?`${g} · ${new Date(u.lastOk).toLocaleString("zh-CN")}`:"—",I=u.restoreGeneration?u.restoreGeneration.slice(0,12):"",T=u.active?t.syncScanActive?`${t.syncStep} / 4 · ${t.syncStep*25}%`:t.checkingPeer||u.pendingCount?"0 / 4 · 0%":b.text==="最新"?"已完成":"未知":u.pendingCount?"0 / 4 · 0%":b.text==="最新"?"已完成":"未知",p=u.cards!==null?`${u.cards.toLocaleString()} / ${u.assets!==null?u.assets.toLocaleString():"—"}`:"—",y=t.globalOn&&!u.paused&&u.syncEnabled,h=u.paused||!u.syncEnabled,S=u.active?' id="btn-sync-copy-id"':"";return`
+      <details class="sync-entry"${u.active?' id="sync-lib-details"':""} data-sync-lib-details="${m(u.id)}"${f?" open":""}>
+        <summary class="sync-entry-summary"${u.active?' id="btn-sync-toggle-lib"':""}>
+<span class="sync-chevron"></span>
+<span class="sync-card-title">${m(u.name)}${u.active?"":' <small class="sync-field-hint">（其他库）</small>'}</span>
+<span class="sync-status-text tone-${b.tone}">${m(b.text)}</span>
+        </summary>
+<div class="sync-card-body">
+<div class="sync-kv"><span>资料库标识</span><button type="button" class="sync-copy-inline sync-kv-mono"${S} data-copy-lib-id="${m(u.sharedId||u.id)}">${m(u.sharedId||u.id)}</button></div>
+<div class="sync-kv"><span>资料库路径</span><span>${m(u.path||"应用内部存储")}${u.pending?' · <span class="sync-kv-err">目录权限已失效</span>':""}</span></div>
+<div class="sync-kv"><span>共享给</span><span>${u.sharedPeers.length?m([...new Set(u.sharedPeers)].join(", ")):"未共享"}</span></div>
+<div class="sync-kv"><span>上一次同步成功</span><span>${m($)}</span></div>
+          ${I?`<div class="sync-kv"><span>整库回溯编号</span><span class="sync-kv-mono">${m(I)}</span></div>`:""}
+          <div class="sync-kv"><span>同步进度</span><span${u.active?" data-sync-progress":""}>${m(T)}</span></div>
+<div class="sync-kv"><span>待发队列</span><span>${m(nu(u.pendingCount,u.pendingBytes))}</span></div>
+<div class="sync-kv"><span>卡片 / 附件</span><span>${m(p)}</span></div>
+<div class="sync-kv"><span>同步冲突</span><span>${u.conflicts}</span></div>
+          ${u.gapSummary?`<div class="sync-kv"><span>差距核对</span><span>${m(Fo(u.gapSummary))}</span></div>`:""}
+          <div class="sync-card-foot">
+<button type="button" class="sync-btn"${u.active?' id="btn-sync-pause-lib"':""} data-lib-pause="${m(u.id)}" data-lib-paused="${h?"1":"0"}">${h?"恢复":"暂停"}</button>
+<button type="button" class="sync-btn"${u.active?' id="btn-sync-rescan-lib"':""} data-lib-rescan="${m(u.id)}"${y?"":" disabled"}>重新扫描</button>
+<button type="button" class="sync-btn"${u.active?' id="btn-sync-view-conflicts"':""} data-lib-conflicts="${m(u.id)}" data-lib-name="${m(u.name)}">查看冲突 (<span${u.conflicts>0?' style="color:#dc2626;font-weight:700"':""}>${m(String(u.conflicts??0))}</span>)</button>
+<button type="button" class="sync-btn"${u.active?' id="btn-sync-edit-lib"':""} data-lib-edit="${m(u.id)}">编辑</button>
+            ${u.active?"":`<button type="button" class="sync-btn" data-sync-switch-lib="${m(u.id)}">打开此库</button>`}
           </div>
-          <button type="button" class="drawer-item ${state.screen === 'decks' ? 'active' : ''}" id="drawer-decks">
-            <span>牌组</span>
-          </button>
-          <button type="button" class="drawer-item ${state.screen === 'browse' ? 'active' : ''}" id="drawer-browse">
-            <span>卡片浏览</span>
-          </button>
-          <button type="button" class="drawer-item" id="drawer-sync">
-            <span>同步</span>
-            <span style="font-size:12px;color:var(--text-muted);">↻</span>
-          </button>
-          <div class="drawer-sep"></div>
-          <button type="button" class="drawer-item ${state.screen === 'nodeStats' ? 'active' : ''}" id="drawer-stats">
-            <span>统计</span>
-            <span style="font-size:12px;color:var(--text-muted);">▤</span>
-          </button>
-          <button type="button" class="drawer-item ${state.screen === 'settings' ? 'active' : ''}" id="drawer-settings">
-            <span>设置</span>
-            <span style="font-size:12px;color:var(--text-muted);">⚙</span>
-          </button>
-        </div>
-      </div>
-    `);
-  }
-
-  // 卡片浏览器自定义下拉菜单（牌组 / 左列 / 右列 / 排序 / 筛选）
-  if (state.browsePopup === 'deck') {
-    const decks = state.deckData.decks || [];
-    parts.push(`
-      <div class="popup-backdrop" data-close-overlay="browsePopup">
-        <div class="popup-menu align-deck" onclick="event.stopPropagation()">
-          <button type="button" class="popup-item ${state.browseDeckId === '__all__' ? 'is-selected' : ''}" data-set-cb-deck="__all__">全部牌组</button>
-          ${decks.map((d) => `<button type="button" class="popup-item ${state.browseDeckId === d.id ? 'is-selected' : ''}" data-set-cb-deck="${esc(d.id)}">${esc(d.title)}</button>`).join('')}
-        </div>
-      </div>
-    `);
-  }
-
-  if (state.browsePopup === 'col1') {
-    const opts = [['title', '标题'], ['question', '问题'], ['answer', '答案'], ['tags', '标签']];
-    parts.push(`
-      <div class="popup-backdrop" data-close-overlay="browsePopup">
-        <div class="popup-menu align-left" onclick="event.stopPropagation()">
-          ${opts.map(([v, l]) => `<button type="button" class="popup-item ${state.browseCol1 === v ? 'is-selected' : ''}" data-set-col1="${v}">${l}</button>`).join('')}
-        </div>
-      </div>
-    `);
-  }
-
-  if (state.browsePopup === 'col2') {
-    const opts = [['due', '到期'], ['status', '状态'], ['deck', '牌组'], ['answer', '答案'], ['tags', '标签']];
-    parts.push(`
-      <div class="popup-backdrop" data-close-overlay="browsePopup">
-        <div class="popup-menu align-right-col" onclick="event.stopPropagation()">
-          ${opts.map(([v, l]) => `<button type="button" class="popup-item ${state.browseCol2 === v ? 'is-selected' : ''}" data-set-col2="${v}">${l}</button>`).join('')}
-        </div>
-      </div>
-    `);
-  }
-
-  if (state.browsePopup === 'sort') {
-    const opts = [
-      ['default', '默认顺序'],
-      ['title', '按标题'],
-      ['due', '按到期时间'],
-      ['deck', '按牌组'],
-    ];
-    parts.push(`
-      <div class="popup-backdrop" data-close-overlay="browsePopup">
-        <div class="popup-menu" onclick="event.stopPropagation()">
-          ${opts.map(([v, l]) => `<button type="button" class="popup-item ${state.browseSort === v ? 'is-selected' : ''}" data-set-sort="${v}">${l}</button>`).join('')}
-        </div>
-      </div>
-    `);
-  }
-
-  if (state.browsePopup === 'filter') {
-    const opts = [
-      ['all', '全部卡片'],
-      ['paused', '仅看：待办暂停'],
-      ['hold', '仅看：留存判断'],
-      ['blocked', '仅看：先修锁定'],
-      ['leech', '仅看：leech'],
-    ];
-    parts.push(`
-      <div class="popup-backdrop" data-close-overlay="browsePopup">
-        <div class="popup-menu" onclick="event.stopPropagation()">
-          ${opts.map(([v, l]) => `<button type="button" class="popup-item ${state.browseFilter === v ? 'is-selected' : ''}" data-set-filter="${v}">${l}</button>`).join('')}
-        </div>
-      </div>
-    `);
-  }
-
-  // 复习页右上角溢出菜单
-  if (state.overflowOpen && state.snapshot?.item?.card) {
-    const isHold = Boolean(state.snapshot.item.card.state?.hold);
-    parts.push(`
-      <div class="popup-backdrop" data-close-overlay="overflow">
-        <div class="popup-menu" onclick="event.stopPropagation()">
-          <button type="button" class="popup-item" id="menu-edit-current">编辑卡片</button>
-          <div class="popup-sep"></div>
-          <button type="button" class="popup-item" id="menu-pause-active">待办暂停</button>
-          <button type="button" class="popup-item" id="menu-hold-active">${isHold ? '取消留存判断' : '留存判断'}</button>
-          <button type="button" class="popup-item" id="menu-bury-active">记忆搁置</button>
-        </div>
-      </div>
-    `);
-  }
-
-  // 重来选先修子卡弹窗
-  if (state.againSheet) {
-    const { choices, selected } = state.againSheet;
-    parts.push(`
-      <div class="sheet-backdrop" data-close-overlay="again">
-        <div class="sheet" onclick="event.stopPropagation()">
-          <div class="sheet-handle"></div>
-          <div class="sheet-head">
-            <div class="sheet-title">选择要一起重来的先修子卡</div>
-            <button type="button" class="ab-btn" data-close-overlay="again">${svgIcon('x', 18)}</button>
-          </div>
-          <div class="sheet-body">
-            <div style="padding:4px 16px 10px;font-size:12px;color:var(--text-muted);">
-              不勾选 = 只重来当前卡；勾选的先修卡会一起重来（可撤销）
+</div>
+      </details>
+    `},c=o.map(u=>{let b=a.get(u)||[];return b.sort((g,$)=>g.active!==$.active?g.active?-1:1:g.name.localeCompare($.name)),(u?`<div class="sync-group-heading">${m(u)}${b.length>1?` <span>(${b.length})</span>`:""}</div>`:"")+b.map(l).join("")}).join(""),d=e.find(u=>u.active)?.group?.trim()||"";return`
+    <div class="sync-panel is-split">
+<div class="sync-panel-head">
+<div class="sync-panel-title">${t.panelIcon}<span>资料库 (${e.length})</span>${d?`<span class="sync-group-badge">${m(d)}</span>`:""}</div>
+<div class="sync-panel-actions">
+<button type="button" class="sync-btn" id="btn-sync-all-pause-lib" data-all-paused="${s?"1":"0"}"${r.length?"":" disabled"}>${s?"全部恢复":"全部暂停"}</button>
+<button type="button" class="sync-btn" id="btn-sync-now"${i?"":" disabled"}>全部重新扫描</button>
+<button type="button" class="sync-btn" id="btn-sync-add-lib">添加资料库</button>
+</div>
+</div>
+      ${c||'<div class="sync-empty-row">暂无资料库。</div>'}
+    </div>
+  `}function _o(e){let{serverLibs:t,registryItems:r,activeLib:s,peers:i,shares:a}=e;if(Array.isArray(t)&&t.length>0)return t.map(c=>({id:String(c.id||""),sharedId:String(c.sharedId||c.id||""),name:String(c.name||c.id||"资料库"),path:String(c.path||"应用内部存储"),active:!!c.active,external:!!c.external,group:String(c.group||""),pending:!!r.find(d=>d.id===c.id)?.pending,paused:!!c.paused,syncEnabled:c.syncEnabled!==!1,connected:!!c.connected,lastOk:Number(c.lastOk||0),lastOkPeer:String(c.lastOkPeer||""),pendingCount:Number.isSafeInteger(c.pendingCount)?Number(c.pendingCount):null,pendingBytes:Number(c.pendingBytes||0),conflicts:Number(c.conflicts||0),gapSummary:c.gapSummary??null,error:c.error?String(c.error):null,cards:typeof c.cards=="number"?c.cards:null,assets:typeof c.assets=="number"?c.assets:null,restoreGeneration:String(c.restoreGeneration||""),restoreBlocked:!!c.restoreBlocked,sharedPeers:Array.isArray(c.sharedPeers)?c.sharedPeers.map(String):[]}));let o=s?.id||"default",l=[{id:o,sharedId:e.libSharedId||o,name:e.libName,path:e.libPath,active:!0,external:!!s?.external,pending:!!s?.pending,group:e.libGroup,paused:e.libPaused,syncEnabled:e.libSyncEnabled,connected:e.connected,lastOk:e.lastOk,lastOkPeer:e.lastOkPeer,pendingCount:Number.isSafeInteger(e.pendingCount)?Number(e.pendingCount):null,pendingBytes:Number(e.pendingBytes||0),cards:e.cards,assets:e.assets,conflicts:e.conflicts,restoreGeneration:e.restoreGeneration,restoreBlocked:e.restoreBlocked,gapSummary:e.gapSummary??null,error:e.error?String(e.error):null,sharedPeers:e.acceptedPeerNames}];for(let c of r){if(c.id===s?.id)continue;let d=a.filter(u=>u.sharedId===c.id&&u.status==="accepted").map(u=>i.find(b=>String(b.deviceId||"").toLowerCase()===String(u.targetId||"").toLowerCase())?.name||String(u.targetId||""));l.push({id:c.id,sharedId:c.id,name:c.name||c.id,path:c.path||"应用存储",active:!1,external:!!c.external,pending:!!c.pending,group:"",paused:!1,syncEnabled:!0,connected:!1,lastOk:0,lastOkPeer:"",pendingCount:null,pendingBytes:0,cards:null,assets:null,conflicts:0,restoreGeneration:"",restoreBlocked:!1,sharedPeers:d})}return l}function jo(e){let{modal:t,allLibRows:r,peers:s,shares:i,selfId:a,globalOn:o,syncFullConfirm:l,hasRecoveryAdv:c,forceProgress:d}=e,u=t.tab==="sharing"?"sharing":t.tab==="advanced"?"advanced":t.tab==="force"?"force":"general",b=Array.isArray(e.forceHistory)?e.forceHistory:[],f=r.find(L=>L.id===t.libraryId)||r.find(L=>L.active)||r[0],g=!!(f?.active&&(!t.libraryId||t.libraryId===f.id)),$=f?.name||"当前资料库",I=f?.sharedId||a,T=f?.group??"",p=f?.path||"应用内部存储",y=f?f.paused:!1,h=f?f.syncEnabled:!0,S=s.filter(L=>!!L.deviceId),E=t.shareDraft||{};return`
+    <div class="sync-modal-backdrop" data-sync-close-modal>
+<div class="sync-modal" role="dialog" aria-label="编辑资料库" onclick="event.stopPropagation()">
+<div class="sync-modal-head">
+          <h3>编辑资料库（${m($)}）</h3>
+<button type="button" class="ab-btn" data-sync-close-modal aria-label="关闭">${O("x",18)}</button>
+</div>
+<div class="sync-modal-tabs sync-force-tabs">
+<button type="button" class="sync-modal-tab${u==="general"?" is-active":""}" data-sync-lib-tab="general">常规</button>
+<button type="button" class="sync-modal-tab${u==="sharing"?" is-active":""}" data-sync-lib-tab="sharing">共享</button>
+<button type="button" class="sync-modal-tab${u==="advanced"?" is-active":""}" data-sync-lib-tab="advanced">高级</button>
+<button type="button" class="sync-modal-tab${u==="force"?" is-active":""}" data-sync-lib-tab="force">强制同步</button>
+</div>
+<div class="sync-modal-body">
+          ${u==="general"?`
+            <label class="sync-field">
+<span>资料库名称</span>
+              <input type="text" class="text-input" id="sync-lib-name" value="${m(t.libName??$)}" /><small class="sync-field-hint">在此重命名将同步本地库</small>
+</label>
+<label class="sync-field">
+<span>资料库组（可选，用于分组显示）</span>
+              <input type="text" class="text-input" id="sync-lib-group-input" value="${m(t.libGroup??T)}" placeholder="留空则不分组" />
+</label>
+<div class="sync-field">
+<span>资料库标识</span>
+<div class="sync-pass-row">
+                <input type="text" class="text-input sync-kv-mono" value="${m(I)}" readonly />
+<button type="button" class="sync-btn" id="btn-sync-copy-lib-id" data-copy-lib-id="${m(I)}">复制标识</button>
+</div>
+              <small class="sync-field-hint">资料库标识是对照同一资料库同步的唯一标识，与命名无关。</small>
+</div>
+            ${g?`
+            <div class="sync-field">
+<span>资料库路径</span>
+<div class="sync-pass-row">
+                <input type="text" class="text-input sync-kv-mono" id="sync-lib-path-input" value="${m(t.pickedPath??p)}" placeholder="输入或选择资料库路径" spellcheck="false" />
+<button type="button" class="sync-btn" id="sync-lib-path">选择路径</button>
+</div>
+              <small class="sync-field-hint">若资料库已有数据，更改资料库路径也会迁移原路径数据。</small>
+</div>`:`
+            <div class="sync-field">
+<span>资料库路径</span>
+              <input type="text" class="text-input sync-kv-mono" value="${m(p)}" readonly />
+</div>`}
+          `:u==="sharing"?`
+            <div class="sync-share-list">
+              ${S.length?S.map(L=>{let M=String(L.deviceId||""),P=e.relationFn(i,I,M),H=P?.status==="accepted"||P?.status==="pending",N=Object.prototype.hasOwnProperty.call(E,M)?!!E[M]:H,F=P?.direction==="in"&&P.status==="pending"||!H&&!!L.paused;return`
+                  <label class="sync-share-row">
+                    <input type="checkbox" data-lib-share-peer="${m(M)}" ${N?"checked":""} ${F?"disabled":""} />
+<div>
+                      <strong>${m(L.name||M)}</strong>
+<div class="sync-field-hint">${m([M,e.statusTextFn(P),L.paused?"已暂停":""].filter(Boolean).join(" · "))}</div>
+</div>
+</label>
+                `}).join(""):'<div class="sync-empty-hint">暂无已配对设备。请在“设备”中添加设备后再共享。</div>'}
             </div>
-            ${choices.map((c) => `
-              <div class="again-row">
-                <input type="checkbox" data-again-check="${esc(c.id)}" ${selected.has(c.id) ? 'checked' : ''} />
-                <div class="again-row-title">${esc(c.title)}</div>
-                <button type="button" class="ab-btn ab-btn-accent" data-inspect-card="${esc(c.id)}">查看</button>
+          `:u==="force"?`
+            <div class="sync-adv-card sync-force-section">
+              ${e.forceUnsupported?`
+                <div class="sync-confirm-inline sync-force-unsupported">
+                  <strong>当前挂载库暂不支持强制同步</strong>
+<div class="sync-field-hint">不可发起强制同步，也不可接受对端覆盖。</div>
+</div>
+              `:`
+              ${e.forceNotice?`
+                <div class="sync-confirm-inline sync-force-wrap">
+                  <strong>当前提醒</strong>
+<div>${m(e.forceNotice)}</div>
+</div>`:""}
+              <div class="sync-adv-row sync-force-row">
+<div class="sync-force-info">
+                  <strong>强制同步</strong>
+<div class="sync-field-hint">以此端为准同步各端，覆盖前双端均自动存档。</div>
+</div>
+<button type="button" class="sync-btn is-warn" id="btn-sync-force"${!g||d?" disabled":""}>强制同步</button>
+</div>
+              ${g?"":'<div class="sync-field-hint">发起与接受对端覆盖仅能在切换到此资料库后执行。</div>'}
+              ${g&&t.forcePrompt?`
+                <div class="sync-confirm-inline sync-force-wrap">
+                  <strong>${m(t.forcePrompt.conflict?"强制同步冲突":"强制同步")}</strong>
+<div>${m(t.forcePrompt.conflict?eu(t.forcePrompt.conflict):"这会覆盖其他端的对应资料库，是否进行？")}</div>
+<div class="sync-field-hint">目标设备：${m((t.forcePrompt.targets||[]).map(L=>L.name).join("、"))}</div>
+                  ${t.forcePrompt.conflict?oo(t.forcePrompt):""}
+                  ${ru(d)}
+                  <div class="sync-actions sync-force-actions">
+                    ${t.forcePrompt.conflict?`<button type="button" class="sync-btn" id="btn-sync-force-adopt"${d?" disabled":""}>以对端为准</button>`:""}
+                    <button type="button" class="sync-btn is-danger" id="btn-sync-force-confirm"${d?" disabled":""}>以此端为准</button>
+<button type="button" class="sync-btn" id="btn-sync-force-cancel"${d?" disabled":""}>取消</button>
+</div>
+</div>
+              `:""}
+              ${g&&c&&!t.forcePrompt?`
+                <div class="sync-adv-row sync-force-row">
+<div class="sync-force-info">
+                    <strong>接受对端覆盖同步</strong>
+                    ${f?.restoreBlocked?'<div class="sync-field-hint">取消待覆盖并暂停本库：仅清除本机待覆盖状态。</div>':""}
+                  </div>
+<div class="sync-actions sync-force-actions">
+<button type="button" class="sync-btn is-warn" id="btn-review-restore-adv">以对端为准</button>
+                    ${f?.restoreBlocked?'<button type="button" class="sync-btn" id="btn-review-restore-cancel">取消待覆盖并暂停本库</button>':""}
+                  </div>
+</div>
+              `:""}
+              <div class="sync-field-hint">方向说明：「以此端为准」覆盖其他端；「以对端为准」覆盖本机；「取消」不改变数据。</div>
+<div class="sync-force-history">
+                <strong>强制同步历史</strong>
+                ${b.length?b.map(L=>`<div class="sync-force-history-row">
+<div class="sync-force-history-meta"><span>${m(typeof L.at=="number"&&Number.isFinite(L.at)&&L.at>0?new Date(L.at).toLocaleString("zh-CN"):"时间未知")}</span><span>${m(String(L.device??""))}</span><span>${m(String(L.direction??""))}</span><span>${m(String(L.result??""))}</span></div>
+                    ${L.backup?`<div class="sync-field-hint">存档：${m(String(L.backup))}</div>`:""}
+                  </div>`).join(""):'<div class="sync-field-hint">暂无强制同步记录。</div>'}
               </div>
-            `).join('')}
-          </div>
-          <div class="sheet-foot">
-            <button type="button" class="btn-flat" data-close-overlay="again">取消</button>
-            <button type="button" class="btn-flat danger" id="btn-confirm-again">
-              ${selected.size > 0 ? `一起重来 (${selected.size + 1} 张)` : '只重来当前卡'}
-            </button>
-          </div>
-        </div>
-      </div>
-    `);
-  }
-
-  // 卡片查看页（底部操作已全部收进右上角 ⋮ 菜单）
-  if (state.cardView) {
-    const c = state.cardView;
-    const isCloze = c.kind === 'cloze';
-    const isHold = Boolean(c.state?.hold);
-    const isPaused = isCloze && !c.state?.reviewEnabled && !isHold;
-
-    parts.push(`
-      <div class="full-page">
-        <div class="appbar">
-          <button type="button" class="ab-btn" data-close-overlay="cardView">${svgIcon('corner-up-left', 20)}</button>
-          <div class="appbar-title">${cardKindText(c.kind)}</div>
-          <button type="button" class="ab-btn" id="btn-view-memory" title="关系树" aria-label="关系树">${svgIcon('relation-tree', 20)}</button>
-          ${isHold ? '' : '<button type="button" class="ab-btn ab-btn-accent" id="btn-view-edit">编辑</button>'}
-          <button type="button" class="ab-btn" id="btn-view-overflow" title="更多">${svgIcon('more-vertical', 18)}</button>
-        </div>
-        <div class="scroll-area">
-          <div class="card-canvas">
-            <div class="card-subtle-head">
-              <div class="card-title-line">${esc(c.title)}</div>
-              <div class="card-tags-line">
-                ${c.deckTitle ? `<span class="tag-chip">${esc(c.deckTitle)}</span>` : ''}
-                ${isPaused ? '<span class="tag-chip paused">待办暂停</span>' : ''}
-                ${isHold ? '<span class="tag-chip hold">留存判断</span>' : ''}
-                ${c.prerequisites?.blocked ? '<span class="tag-chip">先修锁定</span>' : ''}
-                ${(c.tags || []).filter((t) => t.raw !== 'hold').map((t) => `<span class="tag-chip ${t.raw === 'leech' ? 'leech' : ''}">${esc(t.label)}</span>`).join('')}
-              </div>
+              `}
             </div>
-            <div class="md-body">${c.contentHtml || '<p style="color:var(--text-muted)">（空）</p>'}</div>
-            ${isCloze ? `
-              <hr class="anki-answer-hr" />
-              <div class="md-body">${c.answerHtml || '<p style="color:var(--text-muted)">（无答案内容）</p>'}</div>
-            ` : ''}
-          </div>
-        </div>
-      </div>
-    `);
-
-    if (state.viewOverflowOpen) {
-      parts.push(`
-        <div class="popup-backdrop" data-close-overlay="viewOverflow">
-          <div class="popup-menu" onclick="event.stopPropagation()">
-            ${isCloze && !isHold ? `
-              <button type="button" class="popup-item" id="btn-view-pause">${isPaused ? '恢复复习' : '待办暂停'}</button>
-            ` : ''}
-            <button type="button" class="popup-item" id="btn-view-hold">${isHold ? '取消留存判断' : '留存判断'}</button>
-          </div>
-        </div>
-      `);
-    }
-  }
-
-  // 编辑卡片页（AnkiDroid NoteEditor 风格 + 右上角 ⋮ 状态菜单）
-  if (state.cardEdit) {
-    const e = state.cardEdit;
-    const c = e.card;
-    const isCloze = c.kind === 'cloze';
-    const isHold = Boolean(c.state?.hold);
-    const isPaused = isCloze && !c.state?.reviewEnabled && !isHold;
-    const statusChipHtml = isHold
-      ? '<span class="tag-chip hold">留存判断</span>'
-      : isPaused
-        ? '<span class="tag-chip paused">待办暂停</span>'
-        : '';
-
-    parts.push(`
-      <div class="full-page">
-        <div class="appbar">
-          <button type="button" class="ab-btn" data-close-overlay="cardEdit">${svgIcon('corner-up-left', 20)}</button>
-          <div class="appbar-title">编辑卡片</div>
-          <button type="button" class="ab-btn" id="btn-edit-memory" title="关系树" aria-label="关系树">${svgIcon('relation-tree', 20)}</button>
-          <button type="button" class="ab-btn ab-btn-text" id="btn-toggle-preview">${e.previewMode ? '编辑' : '预览'}</button>
-          <button type="button" class="ab-btn ab-btn-accent" id="btn-save-edit" title="保存">✓</button>
-          <button type="button" class="ab-btn" id="btn-edit-overflow" title="更多">${svgIcon('more-vertical', 18)}</button>
-        </div>
-        <div class="editor-deck-strip">
-          ${editorLocation(c, false)}
-          <span>${statusChipHtml} ${cardKindText(c.kind)}</span>
-        </div>
-        <div class="scroll-area">
-          ${e.previewMode ? `
-            <div class="card-canvas">
-              <div class="card-subtle-head"><div class="card-title-line">${esc(e.title)}</div></div>
-              <div class="md-body">${e.previewHtml.contentHtml}</div>
-              ${isCloze ? `<hr class="anki-answer-hr" /><div class="md-body">${e.previewHtml.answerHtml}</div>` : ''}
-            </div>
-          ` : `
-            <div class="edit-pad">
-              <label class="field-label">标题</label>
-              <input type="text" class="text-input" id="edit-title" value="${esc(e.title)}" />
-
-              <div class="field-line">
-                <label class="field-label" for="edit-content">${isCloze ? '编辑区（正面）' : '正文'}</label>
-                <button class="fold-field" type="button" aria-controls="edit-content" aria-expanded="true" aria-label="展开或收起${isCloze ? '编辑区（正面）' : '正文'}">
-                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
-                </button>
-              </div>
-              <textarea class="md-textarea" id="edit-content">${esc(e.content)}</textarea>
-
-              ${isCloze ? `
-                <div class="field-line">
-                <label class="field-label" for="edit-answer">答案区（背面）</label>
-                <button class="fold-field" type="button" aria-controls="edit-answer" aria-expanded="true" aria-label="展开或收起答案区（背面）">
-                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
-                </button>
-              </div>
-                <textarea class="md-textarea" id="edit-answer">${esc(e.answer)}</textarea>
-              ` : ''}
-
-              <label class="field-label">标签（空格分隔）</label>
-              <input type="text" class="text-input" id="edit-tags" value="${esc(e.tagsText)}" />
+          `:`
+            <div class="sync-adv-card">
+<div class="sync-adv-row sync-force-row">
+<div class="sync-force-info">
+                  <strong>资料库扫描</strong>
+<div class="sync-field-hint">清空退避并立即执行一轮常规增量同步。</div>
+</div>
+<button type="button" class="sync-btn" id="btn-sync-adv-rescan" data-lib-rescan="${m(f?.id||"")}"${!o||y||!h?" disabled":""}>重新扫描</button>
+</div>
+              ${g?`
+              <div class="sync-adv-row sync-force-row">
+<div class="sync-force-info">
+                  <strong>全量同步内容</strong>
+<div class="sync-field-hint">会扫描本机全部卡片、为缺失的卡片补建内容版本，然后立刻同步一轮。</div>
+</div>
+<button type="button" class="sync-btn" id="btn-sync-full"${!o||y||!h?" disabled":""}>全量同步内容</button>
+</div>
+              ${l?`
+                <div class="sync-confirm-inline">
+<span>确定立即执行全量同步内容？</span>
+<div class="sync-actions sync-force-actions">
+<button type="button" class="sync-btn" id="btn-sync-full-cancel">取消</button>
+<button type="button" class="sync-btn is-primary" id="btn-sync-full-ok">确定</button>
+</div>
+</div>
+              `:""}`:'<div class="sync-field-hint sync-adv-hint">全量同步内容请在切换到此资料库后执行；强制同步与接受对端覆盖见「强制同步」页。</div>'}
             </div>
           `}
         </div>
-        ${e.previewMode ? '' : `
-          <div class="format-bar" id="format-bar" role="group" aria-label="Markdown 格式">
-            <div class="format-options" hidden></div>
-            <div class="format-buttons"></div>
+<div class="sync-modal-foot">
+          ${t.removeConfirm?`
+            <button type="button" class="sync-btn" id="btn-sync-lib-remove-cancel">取消</button>
+<button type="button" class="sync-btn is-danger" id="btn-sync-lib-remove-ok">确定移出</button>
+          `:'<button type="button" class="sync-btn is-danger" id="btn-sync-lib-remove">移出同步</button>'}
+          <span class="sync-foot-spacer"></span>
+<button type="button" class="sync-btn" data-sync-close-modal>取消</button>
+<button type="button" class="sync-btn is-primary" id="btn-sync-lib-save">保存</button>
+</div>
+</div>
+</div>
+  `}function ru(e){if(!e)return"";let t=Math.max(0,Math.min(100,Math.round(e.percent))),r=Math.max(0,Math.floor((Date.now()-e.startedAt)/1e3)),s=[e.detail,r>0?`${r}s`:""].filter(Boolean).join(" · ");return`
+    <div class="sync-force-progress" id="sync-force-progress-box">
+<div class="sync-force-progress-head">
+<span id="sync-force-progress-stage">${m(e.stage||"正在处理…")}</span>
+<span id="sync-force-progress-pct">${t}%</span>
+</div>
+      <progress id="sync-force-progress-bar" max="100" value="${t}"></progress>
+<div class="sync-field-hint" id="sync-force-progress-sub">${m(s)}</div>
+</div>
+  `}function Gt(e,t){let r=t?.defaultPort||38641,s=[...t?.peers||[],...t?.outgoing||[]],i=c=>String(c||"").trim().toLowerCase().replace(/^https?:\/\//,"").replace(/\/$/,""),a=new Set,o=new Set;for(let c of s)for(let d of[c.address,...c.addresses||[]]){let u=i(d);if(!u)continue;if(a.add(u),!(/:\d+$/.test(u)&&!u.endsWith("]")))o.add(u),a.add(u+`:${r}`);else if(u.endsWith(`:${r}`)){let f=u.slice(0,-6);f&&!f.startsWith("127.")&&o.add(f)}}let l=new Set(s.map(c=>String(c.deviceId||"").trim().toLowerCase()).filter(Boolean));return(e||[]).filter(c=>{let d=String(c.deviceId||"").trim().toLowerCase();if(d&&l.has(d))return!1;let u=Number(c.port)||r;return!(c.addresses||[]).some(b=>{let f=i(b);if(!f)return!1;let g=/:\d+$/.test(f)&&!f.endsWith("]"),$=g?f.replace(/:\d+$/,""):f,I=g?f:`${$}:${u}`;return a.has(I)||a.has(f)||o.has($)})})}var Vo=0;function Wo(e){let t=(e?.notices||[]).find(r=>Number(r?.at)>Vo);t&&(Vo=Number(t.at),w(t.kind==="rejected"?`${t.name||t.deviceId} 已拒绝配对请求`:`${t.name||t.deviceId} 配对请求已超时，可重试`))}async function Fi(e){let t=await v.syncConfig({pair:e});if(t.error)throw Error(t.error);n.sync=t.sync,n.syncLanPeers=Gt(n.syncLanPeers||[],n.sync),n.syncModal=null,n.syncPeerProbe={},Wo(n.sync),x(),e.action==="add"&&(t.sync.outgoing||[]).some(r=>r.deviceId===e.deviceId)?w("请求已发送，等待对端同意"):e.action==="accept"||e.action==="add"&&(t.sync.peers||[]).some(r=>r.deviceId===e.deviceId)?w("已完成设备配对"):e.action==="reject"?w("已拒绝设备请求"):e.action==="cancel"?w("已取消配对请求"):e.action==="edit"&&w("已保存设备设置")}function Zt(e,t,r){let s=String(r||"").trim().toLowerCase(),i=String(t||"").trim(),a=(e||[]).filter(o=>String(o.sharedId||"")===i&&String(o.targetId||o.deviceId||"").trim().toLowerCase()===s);return a.find(o=>o.status==="accepted"||o.status==="pending")||a[a.length-1]||null}function Ko(e){let t=e?.status==="accepted"?"已授权共享":e?.status==="pending"?e.direction==="in"?"待处理邀请":"等待对端接受":e?.status==="rejected"?"邀请已拒绝":e?.status==="revoked"?"已停止共享":"未共享";return e?.queued?`${t} · 等待送达`:t}async function kn(e,t,r){return typeof window.__knCallNativeSyncAsync=="function"?window.__knCallNativeSyncAsync(e,t,r):r?r():null}function $n(){let e=typeof window.KasaneriNative?.storageSession=="function"?String(window.KasaneriNative?.storageSession?.()||""):"";return e?`${n.libraries?.activeId||""}|${e}`:""}async function su(e){let t=e.selectedId||"",r=await So({modal:e,selectedId:t,syncConflictDetail:v.syncConflictDetail,syncConflictPeerHistory:v.syncConflictPeerHistory,cardHistory:v.cardHistory,session:$n,isCurrent:()=>n.syncModal===e});(r==="loaded"||r==="failed")&&n.syncModal===e&&e.selectedId===t&&x()}async function vn(e){try{let t=await as({session:$n,treeList:()=>v.syncTreeConflicts?v.syncTreeConflicts({}):Promise.resolve([]),list:r=>v.syncConflictsList?v.syncConflictsList(r):Promise.reject(Error("当前环境不支持读取挂载库冲突。"))});n.syncModal===e&&(e.data=t)}catch(t){return w(`刷新冲突列表失败：${t?.message||String(t)}`),!1}try{let t=v.syncStatus?(await v.syncStatus())?.sync:null;t&&(n.sync=t,St())}catch{}return!0}async function iu(e,t,r){let s=e.data?.settings?.find(a=>a.id===t);if(!s){w("设置冲突已变化，已刷新冲突列表。"),await vn(e),x();return}let i=await xo({entry:s,choice:r,resolve:v.settingsSyncResolveConflict,session:$n,isCurrent:()=>n.syncModal===e,currentEntry:()=>n.syncModal===e&&n.syncModal?.type==="conflicts"?n.syncModal.data?.settings?.find(a=>a.id===t):void 0});if(i.status==="resolved"){n.syncModal===e&&(e.selectedId=""),await vn(e),w("已应用冲突裁决"),x();return}w(i.error||(i.status==="stale"?"资料库或冲突已变化，已刷新冲突列表。":"冲突裁决失败，请重试")),i.status==="stale"&&n.syncModal===e&&(e.selectedId="",await vn(e),x())}async function au(e,t,r){let s=await $o({id:t,choice:r,resolve:v.syncScheduleResolve,session:$n,isCurrent:()=>n.syncModal===e,currentEntry:()=>n.syncModal===e&&n.syncModal?.type==="conflicts"?n.syncModal.data?.schedule?.find(i=>i.id===t):void 0});if(s.status==="resolved"){n.syncModal===e&&(e.selectedId=""),await vn(e),w("已应用冲突裁决"),x();return}w(s.error||(s.status==="stale"?"资料库或冲突已变化，已刷新冲突列表。":"冲突裁决失败，请重试")),s.status==="stale"&&n.syncModal===e&&(e.selectedId="",await vn(e),x())}async function wt(e){let t=typeof window.KasaneriNative?.storageSession=="function";if(!t&&!window.KasaneriNative?.syncShares&&!window.KasaneriNative?.syncAsyncCall)return{sync:n.sync};let r=JSON.stringify(e),s=t?await v.syncShares(e):await kn("syncShares",r,()=>JSON.parse(window.KasaneriNative.syncShares(r)));if(s.error)throw Error(s.error);return s.sync&&(n.sync=s.sync),s}async function gi(){if(!window.KasaneriNative?.syncInspectForce&&!window.KasaneriNative?.syncAsyncCall)throw Error("当前环境不支持强制同步检查");let e=await kn("syncInspectForce","",()=>JSON.parse(window.KasaneriNative.syncInspectForce()));if(e.error)throw Error(e.error);return e}async function ou(e=[]){if(!window.KasaneriNative?.syncExecuteForce&&!window.KasaneriNative?.syncAsyncCall)throw Error("当前环境不支持强制同步");let t=JSON.stringify(e),r=await kn("syncExecuteForce",t,()=>JSON.parse(window.KasaneriNative.syncExecuteForce(t)));if(r.error)throw Error(r.error);return r.sync&&(n.sync=r.sync),r}async function Ue(e){if(window.KasaneriNative?.rustSyncStatus&&(e.action==="pause"||e.action==="resume")){if(!e.libraryId||e.libraryId!==n.libraries?.activeId)throw Error("请先打开目标挂载库再修改同步偏好。");let s=e.action==="pause"?{libraryPaused:!0}:{libraryPaused:!1,librarySyncEnabled:!0},i=await v.syncConfig(s);if(i.error)throw Error(i.error);if(n.libraries?.activeId!==e.libraryId)throw Error("资料库已切换，请刷新同步状态。");return n.sync=i.sync,i}if(!window.KasaneriNative?.syncManageLibrary&&!window.KasaneriNative?.syncAsyncCall)throw Error("当前环境不支持多库同步管理");let t=JSON.stringify(e),r=await kn("syncManageLibrary",t,()=>JSON.parse(window.KasaneriNative?.syncManageLibrary?.(t)||"{}"));if(r?.error)throw Error(r.error);return r?.sync&&(n.sync=r.sync),r}var ne=null;window.__knForceProgress=e=>{if(!e)return;let t=Math.max(0,Math.min(100,Math.round(Number(e.percent)||0)));ne={stage:String(e.stage||"正在处理…"),detail:String(e.detail||""),percent:ne?Math.max(ne.percent,t):t,startedAt:ne?.startedAt||Date.now()};let r=k.querySelector("#sync-force-progress-stage"),s=k.querySelector("#sync-force-progress-pct"),i=k.querySelector("#sync-force-progress-bar"),a=k.querySelector("#sync-force-progress-sub");if(r&&(r.textContent=ne.stage),s&&(s.textContent=`${ne.percent}%`),i&&(i.value=ne.percent),a){let o=Math.max(0,Math.floor((Date.now()-ne.startedAt)/1e3));a.textContent=[ne.detail,o>0?`${o}s`:""].filter(Boolean).join(" · ")}};var Uo=e=>{let t=Math.max(0,Math.floor(Number(e)||0)),r=String(Math.floor(t/3600)).padStart(2,"0"),s=String(Math.floor(t%3600/60)).padStart(2,"0"),i=String(t%60).padStart(2,"0");return`${r}:${s}:${i}`};function zi(e){let t=r=>Number.isFinite(r)?r<1024?Number(r.toFixed(1))+" B/s":r<1048576?(r/1024).toFixed(1)+" KiB/s":(r/1048576).toFixed(2)+" MiB/s":"—";return"↓ "+t(e?.down)+"   ↑ "+t(e?.up)}var He=!1,wn=0,Sn=!1;function Vi(e){if(!e)return{state:"off",title:"同步已停用"};if(e.librarySyncEnabled===!1)return{state:"off",title:"当前资料库未启用同步"};let t=Array.isArray(e.peers)?e.peers:[];if(!e.enabled||!t.length)return{state:"off",title:"同步已停用"};if(e.libraryPaused)return{state:"off",title:"同步已暂停"};if(Sn||Number(e.transfers||0)>0)return{state:"running",title:"同步中"};let r=Number(e.conflicts||0),s=e.gapSummary?cs(e.gapSummary,r,e.error):ls(e.pendingCount,r,e.error),i=s.text==="最新"&&!e.restoreBlocked&&!e.error&&!e.pendingPush;if((He||e.running||e.checkingPeer)&&!i)return{state:"running",title:"检查中"};if(e.restoreBlocked)return{state:"warning",title:"待核对整库恢复"};if(r>0)return{state:"warning",title:`${r} 项冲突待处理`};if(e.pendingPush)return{state:"running",title:"有本地改动待同步…"};let a=Number(e.lastOk||0),o=a>0&&Date.now()-a<6e5;return e.connected&&o&&!e.error?{state:"ok",...s}:{state:"error",title:String(e.error||"").trim()?`同步未连接：${String(e.error||"").trim()}`:"同步未连接"}}function St(){let e=Vi(n.sync);if(typeof document>"u"||!document.querySelectorAll)return;document.querySelectorAll("[data-sync-dot]").forEach(r=>{r.dataset.state=e.state,r.title=e.title});let t=document.getElementById?.("btn-drawer");t&&(e.state==="off"?t.removeAttribute?.("data-sync-badge"):t.setAttribute?.("data-sync-badge",e.state))}window.knSyncStep=e=>{if(e<0?Sn=e===-1:wn=e,St(),n.screen!=="sync"||!He&&!n.sync?.running)return;x();let t=k.querySelector("[data-sync-progress]");t&&(t.textContent=wn+" / 4 · "+wn*25+"%")};window.__knSyncUpdated=async e=>{try{if(!v?.syncStatus)return;let t=(await v.syncStatus())?.sync;if(t&&(n.sync=t,St()),n.screen==="sync"&&!n.syncModal){x();return}let r=!!(n.cardEdit||n.createSheet||n.syncModal||n.drawerOpen||n.screen==="cardEdit"||n.screen==="study"||n.screen==="todoStudy");(e?.changed||e?.reloaded)&&!r&&(n.screen==="todo"&&typeof ae=="function"?await ae():n.screen==="decks"&&typeof Q=="function"?await Q():n.screen==="system"&&typeof oe=="function"&&await oe())}catch{}};var Kt=!1,Zo=0,Go=0;window.setInterval?.(async()=>{if(!(Kt||typeof document<"u"&&document.hidden)){if(n.screen!=="sync"){if(!n.sync?.enabled||!v?.syncStatus)return;let e=Date.now();if(e-Go<5e3)return;Go=e,Kt=!0;try{let t=(await v.syncStatus())?.sync;t&&(n.sync=t,St())}catch{}finally{Kt=!1}return}if(!n.sync){Kt=!0;try{let e=(await v.syncStatus())?.sync;e&&n.screen==="sync"&&(n.sync=e,x())}catch{}finally{Kt=!1}return}if(!(He||n.syncModal)){Kt=!0;try{let e=n.sync,t=(await v.syncStatus()).sync;if(!t||n.sync!==e||He||n.screen!=="sync"||n.syncModal)return;let r=k.querySelector("[data-sync-rates]"),s=k.querySelector("[data-sync-uptime]");r&&(r.textContent=zi(t.traffic)),s&&(s.textContent=Uo(t.uptime)),e.traffic=t.traffic,e.uptime=t.uptime;let i=a=>JSON.stringify([a?.logs,a?.libraries,a?.checkingPeer,a?.requests,a?.outgoing,a?.notices,a?.peers,a?.shares,a?.listening,a?.discovering,a?.connected,a?.lastOk,a?.lastOkPeer,a?.pendingCount,a?.pendingBytes,a?.conflicts,a?.restoreBlocked,a?.running,a?.pendingPush,a?.error,a?.transfers]);if(n.screen==="sync"&&!n.syncModal&&t&&i(t)!==i(n.sync)){n.sync=t,n.syncLanPeers=Gt(n.syncLanPeers||[],n.sync),Wo(n.sync),St();let a=Date.now();if(a-Zo>=250){Zo=a;let o=k.querySelector?.(".scroll-area"),l=o?o.scrollTop:0;x();let c=k.querySelector?.(".scroll-area");c&&l>0&&(c.scrollTop=l)}}}finally{Kt=!1}}}},1e3);function us(){n.syncLanPeers=Gt(n.syncLanPeers||[],n.sync);let e=n.sync;if(!e)return`
+      <div class="appbar">
+<button type="button" class="ab-btn" id="btn-sync-back" title="返回">${O("corner-up-left",20)}</button>
+<div class="appbar-title">同步</div>
+</div>
+<div class="scroll-area"><div class="empty-box"><p>正在加载同步配置…</p></div></div>
+    `;let t=(n.libraries?.items||[]).find(D=>D.id===n.libraries?.activeId)||null,r=t?.name||"当前资料库",s=t?.path||"应用内部存储",i=e.sharedId||t?.id||"",a=(e.libraryGroup||"").trim(),o=e.librarySyncEnabled!==!1,l=!!e.enabled,c=!!e.libraryPaused,d=Array.isArray(e.peers)?e.peers:[],u=Array.isArray(e.shares)?e.shares:[],b=d.length>0&&d.every(D=>!!D.paused),f=d.filter(D=>{let U=Zt(u,i,D.deviceId);return U?.status==="accepted"&&!U?.queued}).map(D=>D.name||D.deviceId),g=u.filter(D=>D.direction==="in"&&D.status==="pending"),$=u.some(D=>!!D.queued),I=D=>{let U=n.syncPeerProbe?.[D];return!!(U?.online&&U.checkedAt&&Date.now()-U.checkedAt<6e5)},T=(D,U)=>!!(e.connected&&D.deviceId&&e.lastOkPeer===D.deviceId&&Date.now()-Number(e.lastOk||0)<6e5&&Number(e.lastOk||0)>=(n.syncPeerProbe?.[U]?.checkedAt||0)),p=D=>Number(D.verifiedAt||0)>0&&Date.now()-Number(D.verifiedAt||0)<6e5,y=(D,U)=>!D.paused&&!!(D.deviceId&&e.checkingPeer===D.deviceId||He&&wn>0&&d.length===1||I(U)||T(D,U)||p(D)||uo(D,e.logs)),h=d.some((D,U)=>f.includes(D.name||D.deviceId)&&y(D,U)),S=Number.isSafeInteger(e.pendingCount)?e.pendingCount+" 条目"+(e.pendingBytes>0?" · ~"+Math.ceil(e.pendingBytes/1024)+" KiB":""):"未知",E=typeof e.uptime=="number"?Uo(e.uptime):"—",L=e.pairingId||e.deviceId||"—",M=Array.isArray(e.localAddresses)?e.localAddresses:[],P=n.syncExpanded?.lib!==!1,H=n.syncExpanded?.local!==!1,N=!!n.syncExpanded?.logs,F=!!n.syncExpanded?.events,j=_o({serverLibs:Array.isArray(e.libraries)?e.libraries:void 0,registryItems:n.libraries?.items||[],activeLib:t,libName:r,libPath:s,libSharedId:i,libGroup:a,libPaused:c,libSyncEnabled:o,connected:!!e.connected,lastOk:Number(e.lastOk||0),lastOkPeer:String(e.lastOkPeer||""),pendingCount:e.pendingCount,pendingBytes:e.pendingBytes,gapSummary:e.gapSummary??null,error:String(e.error||""),cards:e.inventory?Number(e.inventory.cards||0):null,assets:e.inventory?Number(e.inventory.assets||0):null,conflicts:Number(e.conflicts||0),restoreGeneration:String(e.restoreGeneration||""),restoreBlocked:!!e.restoreBlocked,acceptedPeerNames:f,peers:d,shares:u}),z=Array.isArray(e.logs)?e.logs:[],B=z.filter(D=>D.ok&&D.changed),K=D=>{let U=d.find(Fe=>Fe.deviceId===D.peer)?.name||D.peer||r,ue=D.library||r,se=[new Date(D.at).toLocaleString("zh-CN"),D.ms>0?`${D.ms} ms`:""].filter(Boolean).join(" · "),xe=D.ok&&D.changed&&(D.pulled||D.pushed)?`（拉取 ${D.pulled||0} / 推送 ${D.pushed||0}）`:"";return`<div class="sync-event"><b>${m(ue+" · "+U)}</b><small>${m(se)}</small><div class="${D.ok?"":"tone-error"}">${m((D.message||"")+xe)}</div></div>`},J=d.length?d.map((D,U)=>{let ue=n.syncPeerProbe?.[U]||null,se=!!D.paused,xe=e.connected&&D.deviceId&&e.lastOkPeer===D.deviceId&&e.lastOk>=(ue?.checkedAt||0),Fe=y(D,U),Gs=!!n.syncExpanded?.peers?.[U],an="disconnected",on="未连接";!l||se?(an="paused",on="已暂停"):Sn||He&&d.length===1?(an="info",on="同步中"):Fe&&(an="ok",on="已连接");let Js=Array.isArray(D.addresses)?D.addresses:D.address?[D.address]:[],ln=D.deviceId||ue?.remoteDeviceId,Ia=Bo(e.gapSummary,ln),La=ln?Zt(u,i,ln):null,Ta=ln?u.filter(he=>String(he.targetId||"").toLowerCase()===String(ln).toLowerCase()&&he.status==="accepted").map(he=>he.name||(n.libraries?.items||[]).find(Fn=>Fn.id===he.sharedId)?.name||he.sharedId).filter(Boolean):[],Dc=Ta.length?[...new Set(Ta)].join("、"):La?.status==="accepted"&&t?.name||"未共享",Oc=new Map((ue?.probes||[]).map(he=>[he.address,he])),Ca=he=>he>0&&he<864e13?new Date(Number(he)).toLocaleString("zh-CN"):"",Hc=Ca(Math.max(D.verifiedAt||0,ue?.seenAt||0,xe?e.lastOk:0))||"未知",Rc=[Ca(D.verifiedAt),D.lastAddress].filter(Boolean).join(" · ")||"未知",Nc=!l||se?on:Sn||He?"同步中":Fe?"最近连接成功":ue?.error?"最近连接失败":"未知",Bc=Js.length?Js.map(he=>{let Fn=Oc.get(he),Fc=Fn?` <small class="${Fn.ok?"tone-ok":"tone-error"}">${m(Fn.message||"")}</small>`:"";return`<div>${m(he)}${Fc}</div>`}).join(""):"未知";return`
+          <details class="sync-entry" data-sync-peer-details="${U}"${Gs?" open":""}>
+            <summary class="sync-entry-summary">
+<span class="sync-chevron"></span>
+<span class="sync-card-title">${m(D.name||Js[0]||"未命名设备")}</span>
+<span class="sync-status-text tone-${an}">${m(Ia?`${on} · ${Ia}`:on)}</span>
+            </summary>
+<div class="sync-card-body">
+<div class="sync-kv"><span>最后可见</span><span>${m(Hc)}</span></div>
+<div class="sync-kv"><span>同步状态</span><span>${m(Nc)}</span></div>
+<div class="sync-kv"><span>地址</span><span class="sync-kv-mono">${Bc}</span></div>
+<div class="sync-kv"><span>延迟</span><span>${ue?.online&&Number.isFinite(ue.latencyMs)?ue.latencyMs+" ms":"未知"}</span></div>
+<div class="sync-kv"><span>传输速率</span><span data-sync-rates>${zi(e.traffic)}</span></div>
+<div class="sync-kv"><span>设备标识</span><span class="sync-kv-mono">${m(ln||"未知")}</span></div>
+<div class="sync-kv"><span>上次验证</span><span>${m(Rc)}</span></div>
+<div class="sync-kv"><span>共享资料库</span><span>${m(Dc)}</span></div>
+<div class="sync-kv"><span>对端剩余待发送 / 待应用</span><span>${m(No(ue))}</span></div>
+<div class="sync-kv"><span>未同步的项目</span><button type="button" class="sync-pending-link" data-sync-pending="${U}">${La?.status==="accepted"?S:"未知"}</button></div>
+<div class="sync-card-foot">
+<button type="button" class="sync-btn" data-pause-peer="${U}">${se?"恢复":"暂停"}</button>
+<button type="button" class="sync-btn" data-probe-peer="${U}">${ue?.checking?"检测中…":"重新检测"}</button>
+<button type="button" class="sync-btn" data-edit-peer="${U}">编辑</button>
+</div>
+</div>
+          </details>
+        `}).join(""):'<div class="sync-empty-row">尚未配对对端设备，点击右上角「添加设备」。</div>',W=n.syncLanState==="idle"?'<div class="sync-lan-hint">请点击发现设备以发现设备</div>':n.syncLanState==="scanning"?'<div class="sync-lan-hint is-scanning">发现中……</div>':n.syncLanPeers.length?`<div class="sync-lan-list">${n.syncLanPeers.map((D,U)=>`
+            <div class="sync-lan-item">
+<div class="sync-lan-info">
+                <strong>${m(D.name||D.deviceId)}</strong>
+<span>${m((D.addresses||[])[0]||"")}</span>
+</div>
+<button type="button" class="sync-btn is-primary" data-add-lan-peer="${U}">添加</button>
+</div>
+          `).join("")}</div>`:'<div class="sync-lan-hint">暂无已发现的局域网设备。</div>',me=!!(e.restoreBlocked&&window.KasaneriRecovery?.request),At=!!((e.restoreBlocked||e.sharedRestore)&&window.KasaneriRecovery?.request),Ve=(()=>{let D=n.syncModal;if(!D)return"";if(D.type==="pending"){let U=d[D.index],ue=U?.deviceId&&Zt(u,i,U.deviceId)?.status==="accepted";return`<div class="sync-modal-backdrop" data-sync-close-modal><div class="sync-modal" role="dialog" onclick="event.stopPropagation()">
+<div class="sync-modal-head"><h3>未同步的项目 · ${m(U?.name||"未知")}</h3></div>
+<div class="sync-modal-body">${ue?'<div class="sync-kv"><span>'+m(r)+"</span><span>"+S+"</span></div><small>本机资料库待处理队列</small>":"未共享"}</div>
+<div class="sync-modal-foot"><button class="sync-btn" data-sync-close-modal>关闭</button></div></div></div>`}if(D.type==="settings")return`
+        <div class="sync-modal-backdrop" data-sync-close-modal>
+<div class="sync-modal" role="dialog" aria-label="同步设置" onclick="event.stopPropagation()">
+<div class="sync-modal-head">
+              <h3>同步设置</h3>
+<button type="button" class="ab-btn" data-sync-close-modal aria-label="关闭">${O("x",18)}</button>
+</div>
+<div class="sync-modal-body">
+<label class="sync-field">
+<span>本机设备名</span>
+                <input type="text" class="text-input" id="sync-cfg-name" value="${m(e.deviceName||"")}" />
+</label>
+<label class="sync-field">
+<span>监听端口</span>
+                <input type="number" class="text-input" id="sync-cfg-port" value="${m(e.port||e.defaultPort||38641)}" min="1024" max="65535" />
+</label>
+<div class="sync-field">
+<span>同步口令</span>
+<div class="sync-pass-row">
+                  <input type="${n.syncPassVisible?"text":"password"}" class="text-input" id="sync-cfg-pass" value="${m(e.passphrase||"")}" placeholder="可留空；若填写，两端须保持一致" autocomplete="new-password" />
+<button type="button" class="sync-btn" id="btn-sync-toggle-pass" title="显示或隐藏口令">${n.syncPassVisible?"隐藏":"显示"}</button>
+                  ${e.hasPassphrase?'<button type="button" class="sync-btn is-danger" id="btn-sync-clear-pass">清除口令</button>':""}
+                </div>
+</div>
+</div>
+<div class="sync-modal-foot">
+<span class="sync-foot-spacer"></span>
+<button type="button" class="sync-btn" data-sync-close-modal>取消</button>
+<button type="button" class="sync-btn is-primary" id="btn-sync-cfg-save">保存</button>
+</div>
+</div>
+</div>
+      `;if(D.type==="editLib")return jo({modal:D,allLibRows:j,peers:d,shares:u,selfId:L,globalOn:l,syncFullConfirm:!!n.syncFullConfirm,forceUnsupported:typeof window.KasaneriNative?.storageSession=="function",hasRecoveryAdv:At,forceNotice:D.libraryId===t?.id&&e.restoreBlocked?Xr(i):"",forceHistory:D.libraryId===t?.id&&Ce?.id===i?Ce.info?.history:[],forceProgress:ne,relationFn:Zt,statusTextFn:Ko});if(D.type==="editPeer"){let U=D.index!==null&&D.index!==void 0,ue=j.map(se=>({id:se.id,sharedId:se.sharedId||se.id,name:se.name}));return`
+        <div class="sync-modal-backdrop" data-sync-close-modal>
+<div class="sync-modal" role="dialog" aria-label="${U?"编辑设备":"添加设备"}" onclick="event.stopPropagation()">
+<div class="sync-modal-head">
+              <h3>${U?"编辑设备":"添加设备"}</h3>
+<button type="button" class="ab-btn" data-sync-close-modal aria-label="关闭">${O("x",18)}</button>
+</div>
+<div class="sync-modal-body">
+<div class="sync-modal-tabs">
+                ${["常规","共享","地址"].map((se,xe)=>`<button type="button" class="sync-modal-tab ${(D.tab||0)===xe?"is-active":""}" data-peer-tab="${xe}">${se}</button>`).join("")}
+              </div>
+              <section ${D.tab?"hidden":""}>
+<label class="sync-field">
+<span>设备名</span>
+                <input type="text" class="text-input" id="sync-peer-modal-name" value="${m(D.name||"")}" placeholder="输入对端设备名称" />
+</label>
+<label class="sync-field"><span>设备标识</span><input class="text-input sync-kv-mono" id="peer-identity" value="${m(D.deviceId||"")}" ${U&&D.deviceId?"readonly":""}></label>
+<div class="sync-field-hint">配对只登记设备，不会自动共享资料库。</div>
+              ${U?`
+              <div class="sync-danger-row" style="margin-top:12px;display:flex;gap:8px;align-items:center;">
+                ${D.removeConfirm?`
+                  <button type="button" class="sync-btn" id="btn-sync-peer-delete-cancel">取消</button>
+<button type="button" class="sync-btn is-danger" id="btn-sync-peer-delete-ok">确定移除</button>
+                `:'<button type="button" class="sync-btn is-danger" id="btn-sync-peer-delete">移除</button>'}
+              </div>`:`            <div class="sync-lan-box">
+<div class="sync-lan-head">
+<span>附近的局域网设备</span>
+<button type="button" class="sync-btn" id="btn-sync-discover-lan"${n.syncLanState==="scanning"?" disabled":""}>${n.syncLanState==="scanning"?"发现中…":"发现设备"}</button>
+</div>
+              ${W}
+            </div>`}
+              </section>
+              <section ${D.tab===1?"":"hidden"}>
+                ${U&&D.deviceId?ue.map(se=>{let xe=se.sharedId||se.id,Fe=Zt(u,xe,D.deviceId),Gs=Fe?.status==="accepted"||Fe?.status==="pending",an=Fe?.direction==="in"&&Fe.status==="pending";return`
+                    <label class="sync-share-row">
+                      <input type="checkbox" data-peer-share-lib="${m(xe)}" data-peer-share-name="${m(se.name||xe)}" ${Gs?"checked":""} ${an?"disabled":""} />
+<div>
+                        <strong>${m(se.name||xe)}</strong>
+<div class="sync-field-hint">${m([xe,Ko(Fe)].filter(Boolean).join(" · "))}</div>
+</div>
+</label>
+                  `}).join(""):'<div class="sync-empty-hint">设备配对完成后可在此直接勾选要共享的资料库。</div>'}
+              </section>
+<div class="sync-field" style="${D.tab===2?"":"display:none"}">
+<span>设备地址</span>
+<div class="sync-addr-list">
+                  ${D.addresses.length?D.addresses.map((se,xe)=>`
+                    <div class="sync-addr-chip">
+<span class="sync-kv-mono">${m(se)}</span>
+<button type="button" class="ab-btn" data-sync-remove-addr="${xe}" aria-label="移除地址">${O("x",15)}</button>
+</div>
+                  `).join(""):'<div class="sync-empty-hint">暂无地址，请在下方添加。</div>'}
+                </div>
+<div class="sync-pass-row">
+                  <input type="text" class="text-input" id="sync-peer-modal-new-addr" value="${m(D.newAddr||"")}" placeholder="多个用逗号分隔" />
+<button type="button" class="sync-btn" id="btn-sync-peer-add-addr">添加</button>
+</div>
+</div>
+              ${D.error?`<div id="sync-peer-error" class="sync-kv-err" role="alert" style="margin-top:8px;">${m(D.error)}</div>`:""}
+            </div>
+            ${U?"":`
+            <div class="sync-modal-foot">
+<span class="sync-foot-spacer"></span>
+<button type="button" class="sync-btn" data-sync-close-modal>取消</button>
+<button type="button" class="sync-btn is-primary" id="btn-sync-peer-save">确认</button>
+</div>`}
           </div>
+</div>
+      `}return D.type==="conflicts"?Ro(D,r):""})(),Bn=(e.requests?.length||0)+(e.outgoing?.length||0)+g.length+(me?1:0),Mt={lib:'<svg class="sync-head-icon" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',history:'<svg class="sync-head-icon" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/></svg>',local:'<svg class="sync-head-icon" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>',devices:'<svg class="sync-head-icon" viewBox="0 0 24 24"><rect x="2" y="4" width="14" height="10" rx="1.5"/><path d="M6 18h6M9 14v4"/><rect x="16" y="8" width="6" height="12" rx="1.2"/></svg>',requests:'<svg class="sync-head-icon" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M3 19c0-3 2.7-5 6-5s6 2 6 5"/><path d="M19 8v6M16 11h6"/></svg>'};return`
+    <div class="appbar sync-appbar">
+<button type="button" class="ab-btn" id="btn-sync-back" title="返回">${O("corner-up-left",20)}</button>
+<div class="appbar-title">同步管理</div>
+</div>
+<div class="scroll-area sync-scroll-area">
+<div class="sync-dashboard">
+<div class="sync-col">
+          ${zo(j,{globalOn:l,syncScanActive:He,syncStep:wn,syncTransferring:Sn||Number(e.transfers||0)>0,running:!!e.running,checkingPeer:String(e.checkingPeer||""),pendingPush:!!e.pendingPush,hasLink:h,expandedLibs:n.syncExpanded?.libs||{},defaultActiveOpen:P,peerNameLookup:D=>d.find(U=>U.deviceId===D)?.name||D,panelIcon:Mt.lib})}
+
+          <div class="sync-panel">
+<div class="sync-panel-head">
+<div class="sync-panel-title">${Mt.history}<span>同步记录</span></div>
+</div>
+            <details class="sync-entry" id="sync-logs-details"${N?" open":""}>
+              <summary class="sync-entry-summary sync-entry-sub" id="btn-sync-toggle-logs">
+<span class="sync-chevron"></span>
+<span class="sync-card-title">最近更改 (${B.length})</span>
+              </summary>
+<div class="sync-card-body">${B.length?B.map(K).join(""):'<div class="sync-empty-row">暂无记录</div>'}</div>
+            </details>
+            <details class="sync-entry" id="sync-events-details"${F?" open":""}>
+              <summary class="sync-entry-summary sync-entry-sub" id="btn-sync-toggle-events">
+<span class="sync-chevron"></span>
+<span class="sync-card-title">事件日志 (${z.length})</span>
+              </summary>
+<div class="sync-card-body">${z.length?z.map(K).join(""):'<div class="sync-empty-row">暂无记录</div>'}</div>
+            </details>
+</div>
+</div>
+
+        <div class="sync-col sync-device-column">
+<div class="sync-panel">
+<div class="sync-panel-head">
+<div class="sync-panel-title">${Mt.local}<span>本机设备</span></div>
+<div class="sync-panel-actions">
+<button type="button" class="sync-btn" id="btn-sync-global-toggle">${l?"暂停同步":"恢复同步"}</button>
+<button type="button" class="sync-btn" id="btn-sync-open-settings">同步设置</button>
+</div>
+</div>
+            <details class="sync-entry" id="sync-local-details"${H?" open":""}>
+              <summary class="sync-entry-summary" id="btn-sync-toggle-local">
+<span class="sync-chevron"></span>
+<span class="sync-card-title">${m(e.deviceName||"安卓设备")}</span>
+              </summary>
+<div class="sync-card-body">
+<div class="sync-kv"><span>设备标识</span><button type="button" class="sync-copy-inline sync-kv-mono" id="btn-sync-copy-self-id">${m(L)}</button></div>
+<div class="sync-kv"><span>同步正文速率（近 5 秒）</span><span data-sync-rates>${zi(e.traffic)}</span></div>
+<div class="sync-kv"><span>监听端口</span><span class="sync-kv-mono ${e.listening===!1?"tone-warn":""}">${e.listening===!1?"未监听":m(e.port||e.defaultPort||38641)}</span></div>
+                ${e.listening!==!1&&M.length?`<div class="sync-kv"><span>本机地址</span><span class="sync-kv-mono">${M.length?M.map(D=>`<div>${m(D.label)} · ${m(D.address)}</div>`).join(""):"未检测到局域网地址"}</span></div>`:""}
+                <div class="sync-kv"><span>局域网发现</span><span class="sync-status-text tone-${e.discovering?"ok":"warn"}">${e.discovering?"已启用":"未启用"}</span></div>
+<div class="sync-kv"><span>运行时间</span><span data-sync-uptime class="sync-kv-mono">${m(E)}</span></div>
+                ${e.version?`<div class="sync-kv"><span>版本</span><span>${m(e.version)}</span></div>`:""}
+              </div>
+            </details>
+</div>
+
+          <div class="sync-panel is-split">
+<div class="sync-panel-head">
+<div class="sync-panel-title">${Mt.devices}<span>设备 (${d.length})</span></div>
+<div class="sync-panel-actions">
+                ${d.length?`<button type="button" class="sync-btn" id="btn-sync-toggle-all-peers">${b?"全部恢复":"全部暂停"}</button>`:""}
+                <button type="button" class="sync-btn" id="btn-sync-add-peer-open">添加设备</button>
+</div>
+</div>
+<div class="sync-entry-list">${J}</div>
+</div>
+
+          <div class="sync-panel is-split">
+<div class="sync-panel-head">
+<div class="sync-panel-title">${Mt.requests}<span>${Bn?`设备请求 (${Bn})`:"设备请求"}</span></div>
+              ${$?'<button type="button" class="sync-btn" id="btn-sync-share-retry">重试发送</button>':""}
+            </div>
+            ${(e.requests||[]).map(D=>`
+              <div class="sync-request-row">
+                <strong>${m(D.name||D.deviceId)}</strong>
+<div class="sync-kv-mono sync-req-sub">${m(D.deviceId)}</div>
+<div class="sync-req-sub">${m((D.addresses||[]).join(" · "))}</div>
+<div class="sync-card-foot">
+<button type="button" class="sync-btn is-primary" data-pair="accept" data-id="${m(D.deviceId)}">同意</button>
+<button type="button" class="sync-btn" data-pair="reject" data-id="${m(D.deviceId)}">拒绝</button>
+</div>
+</div>
+            `).join("")}
+            ${(e.outgoing||[]).map(D=>`
+              <div class="sync-request-row">
+                <strong>${m(D.name||D.deviceId)} · 等待对端同意</strong>
+<div class="sync-kv-mono sync-req-sub">${m(D.deviceId)}</div>
+<div class="sync-req-sub">${m((D.addresses||[]).join(" · "))}</div>
+<div class="sync-card-foot">
+<button type="button" class="sync-btn" data-pair="cancel" data-id="${m(D.deviceId)}">取消</button>
+</div>
+</div>
+            `).join("")}
+            ${g.map(D=>{let U=d.find(se=>String(se.deviceId||"").toLowerCase()===String(D.targetId||"").toLowerCase()),ue=(n.libraries?.items||[]).find(se=>se.id===D.sharedId)||(i===D.sharedId?t:null);return`
+                <div class="sync-request-row">
+                  <strong>请求共享资料库</strong>
+<div class="sync-req-sub">设备名：${m(U?.name||D.targetId)}</div>
+<div class="sync-kv-mono sync-req-sub">标识：${m(D.sharedId)}</div>
+<div class="sync-req-sub">库名：${m(D.name)}</div>
+<div class="sync-card-foot">
+<button type="button" class="sync-btn is-primary" data-share-accept="${m(D.inviteId)}" data-share-existing="${m(ue?.id||"")}">${ue?"接受并关联":"接受并选择存放路径…"}</button>
+<button type="button" class="sync-btn" data-share-reject="${m(D.inviteId)}">拒绝</button>
+</div>
+</div>
+              `}).join("")}
+            ${me?`
+              <div class="sync-request-row is-warn">
+                <strong>待确认强制同步</strong>
+<div class="sync-field-hint" id="force-request-note">${m(Xr(i))}</div>
+<div class="sync-card-foot">
+<button type="button" class="sync-btn is-primary" id="btn-review-restore">前往确认</button>
+</div>
+</div>
+            `:Bn?"":'<div class="sync-empty-row">暂无设备请求。</div>'}
+          </div>
+</div>
+</div>
+</div>
+    ${Ve}
+  `}window.__kasaneriInvitationReady=()=>n.screen==="sync"&&!n.busy&&!n.syncFullConfirm&&!n.syncModal&&!C.pendingAttachment&&!n.syncNewPeerName&&!n.syncNewPeerAddr&&!wi.some(e=>n[e])&&!document.getElementById("discard-edit");window.__kasaneriRecoveryReady=()=>!!(window.__kasaneriInvitationReady()&&(n.sync?.restoreBlocked||n.sync?.sharedRestore));window.__kasaneriRefreshSharing=async()=>{if(window.__kasaneriInvitationReady())try{let e=await v.syncStatus();if(!window.__kasaneriInvitationReady())return;n.sync=e.sync,x()}catch(e){w(e.message)}};async function Jo(e){if(window.KasaneriRecovery&&n.screen==="sync")try{let t=await v.syncStatus();t.sync&&n.screen==="sync"&&(n.sync=t.sync,x())}catch{}w(e.message)}function ps(){k.querySelectorAll("[data-pair]").forEach(t=>t.onclick=()=>Fi({action:t.dataset.pair,deviceId:t.dataset.id}).catch(r=>w(r.message))),k.querySelector("#btn-sync-share-retry")?.addEventListener("click",async()=>{try{await wt({action:"retry"}),w("已重试发送共享请求"),x()}catch(t){w(t.message||String(t))}}),k.querySelectorAll("[data-share-accept]").forEach(t=>{t.addEventListener("click",async()=>{let r=t.getAttribute("data-share-accept"),s=t.getAttribute("data-share-existing")||"",i=(n.sync?.shares||[]).find(a=>a.inviteId===r);if(i){if(s||!window.KasaneriFolders?.choose){try{await wt({action:"accept",inviteId:r,existingId:s,name:i.name}),await le(),w("已接受资料库共享"),x()}catch(a){w(a.message||String(a))}return}C.chosenFolder=async a=>{if(a?.error)return w(a.error);if(a?.ticket)try{await wt({action:"accept",inviteId:r,ticket:a.ticket,name:i.name}),await le(),w("已创建共享资料库并接受共享"),x()}catch(o){w(o.message||String(o))}},window.KasaneriFolders.choose()}})}),k.querySelectorAll("[data-share-reject]").forEach(t=>{t.addEventListener("click",async()=>{let r=t.getAttribute("data-share-reject");try{await wt({action:"reject",inviteId:r}),w("已拒绝共享邀请"),x()}catch(s){w(s.message||String(s))}})}),k.querySelector("#sync-lib-path")?.addEventListener("click",()=>{C.chosenFolder=t=>{if(t?.error)return w(t.error);if(!t?.ticket||n.syncModal?.type!=="editLib")return;n.syncModal.ticket=t.ticket,n.syncModal.pickedPath=t.path,n.syncModal.pathEdited=!1;let r=k.querySelector("#sync-lib-path-input");r&&(r.value=t.path)},window.KasaneriFolders.choose()}),k.querySelector("#btn-invitation")?.addEventListener("click",()=>{if(!window.__kasaneriInvitationReady())return w("请先保存编辑或完成其他操作");window.KasaneriInvitations.request()}),n.sync?.restoreBlocked&&window.KasaneriRecovery?.request&&!n.syncModal?Qr():!n.sync?.restoreBlocked&&!n.syncModal&&yi(),k.querySelector("#btn-review-restore")?.addEventListener("click",()=>{if(!window.__kasaneriRecoveryReady())return w("请先保存编辑、完成文件选择或关闭其他操作");mi(n.libraries?.activeId,"force")}),co(),k.querySelector("#btn-review-restore-adv")?.addEventListener("click",()=>{if(!(ne||n.syncModal?.libraryId!==n.libraries?.activeId)){if(n.syncModal=null,x(),!window.__kasaneriRecoveryReady())return w("请先保存编辑、完成文件选择或关闭其他操作");window.KasaneriRecovery.request()}}),k.querySelector("#btn-sync-back")?.addEventListener("click",async()=>{n.syncModal=null;let t=n.syncReturnScreen||"todo";t==="decks"?(n.screen="decks",await Q()):t==="system"?(n.screen="system",await oe()):(n.screen="todo",await ae())}),k.querySelector("#btn-sync-global-toggle")?.addEventListener("click",async()=>{if(n.sync)try{let t=!n.sync.enabled,r=await v.syncConfig({enabled:t});n.sync=r.sync,n.syncPeerProbe={},x(),t&&n.sync?.peers?.length&&ds(!0)}catch(t){w(t.message||String(t))}}),k.querySelector("#btn-sync-open-settings")?.addEventListener("click",()=>{n.syncPassVisible=!1,n.syncModal={type:"settings"},x()}),k.querySelectorAll("[data-sync-lib-details]").forEach(t=>{t.addEventListener("toggle",()=>{let r=t.getAttribute("data-sync-lib-details")||"";n.syncExpanded.libs||(n.syncExpanded.libs={}),r&&(n.syncExpanded.libs[r]=!!t.open),t.id==="sync-lib-details"&&(n.syncExpanded.lib=!!t.open)})}),k.querySelector("#sync-local-details")?.addEventListener("toggle",t=>{n.syncExpanded.local=!!t.currentTarget?.open}),k.querySelector("#sync-logs-details")?.addEventListener("toggle",t=>{n.syncExpanded.logs=!!t.currentTarget?.open}),k.querySelector("#sync-events-details")?.addEventListener("toggle",t=>{n.syncExpanded.events=!!t.currentTarget?.open}),k.querySelector("#btn-sync-all-pause-lib")?.addEventListener("click",async t=>{let s=t.currentTarget.getAttribute("data-all-paused")==="1";try{await Ue({action:s?"resumeAll":"pauseAll"}),x()}catch(i){w(i?.message||String(i))}}),k.querySelectorAll("[data-lib-pause]").forEach(t=>{t.addEventListener("click",async()=>{let r=t.getAttribute("data-lib-pause")||"",s=t.getAttribute("data-lib-paused")==="1";try{await Ue({action:s?"resume":"pause",libraryId:r}),x()}catch(i){w(i?.message||String(i))}})}),k.querySelectorAll("[data-lib-conflicts]").forEach(t=>{t.addEventListener("click",async()=>{let r=t.getAttribute("data-lib-conflicts")||"",s=t.getAttribute("data-lib-name")||"",i=typeof window.KasaneriNative?.storageSession=="function",a=null,o="";try{if(i){let l=n.libraries?.activeId||"";if(r&&l&&r!==l)throw Error("只能查看当前资料库的冲突，请先打开该资料库。");a=await as({list:c=>v.syncConflictsList?v.syncConflictsList(c):Promise.reject(Error("当前环境不支持读取挂载库冲突。")),treeList:()=>v.syncTreeConflicts?v.syncTreeConflicts({}):Promise.resolve([]),session:$n})}else{let l=r?await Ue({action:"conflictsList",libraryId:r}):await kn("syncConflictsList","{}");l&&typeof l=="object"&&!l.error?a=l.conflicts&&typeof l.conflicts=="object"?l.conflicts:l:o=String(l&&l.error||"未能读取冲突列表")}}catch(l){o=l?.message||String(l)}if(!a){w(`读取冲突失败：${o||"请稍后重试"}`);return}n.syncModal={type:"conflicts",tab:"content",libraryId:r,libraryName:s,pane:"compare",selectedId:"",branchSelection:{},zoom:1,readOnly:i,data:a},x()})}),k.querySelectorAll("[data-conflict-tab]").forEach(t=>{t.addEventListener("click",()=>{n.syncModal?.type==="conflicts"&&(n.syncModal.tab=t.getAttribute("data-conflict-tab")||"content",n.syncModal.selectedId="",x())})}),k.querySelectorAll("[data-conflict-zoom]").forEach(t=>{t.addEventListener("click",()=>{if(n.syncModal?.type!=="conflicts")return;let r=t.getAttribute("data-conflict-zoom")==="out"?-.1:.1,s=Number(n.syncModal.zoom),i=Number.isFinite(s)&&s>0?s:1;n.syncModal.zoom=Math.round(Math.min(1.6,Math.max(.8,i+r))*10)/10,x()})}),k.querySelectorAll("[data-conflict-pane]").forEach(t=>{t.addEventListener("click",()=>{n.syncModal?.type==="conflicts"&&(n.syncModal.pane=t.getAttribute("data-conflict-pane")||"compare",x())})}),k.querySelectorAll("[data-conflict-branch]").forEach(t=>{t.addEventListener("click",()=>{if(n.syncModal?.type==="conflicts"){let r=t.getAttribute("data-conflict-branch")||"",s=Number(t.getAttribute("data-branch-idx")||0);n.syncModal.branchSelection||(n.syncModal.branchSelection={}),n.syncModal.branchSelection[r]=s,x()}})}),k.querySelectorAll("[data-conflict-select]").forEach(t=>{t.addEventListener("click",()=>{n.syncModal?.type==="conflicts"&&(n.syncModal.selectedId=t.getAttribute("data-conflict-select")||"",n.syncModal?.tab==="schedule"&&n.syncModal.selectedId&&su(n.syncModal),x())})}),k.querySelectorAll("[data-resolve-conflict]").forEach(t=>{t.addEventListener("click",async()=>{let r=t.getAttribute("data-resolve-conflict")||"",s=t.getAttribute("data-resolve-tab")||"content",i=t.getAttribute("data-resolve-choice")||"local",a=Number(t.getAttribute("data-resolve-branch")??-1),o=n.syncModal?.type==="conflicts"?n.syncModal:null,l=!!(o&&o.readOnly===!0&&s==="settings"&&rr(o.data?.settings?.find(f=>f.id===r))),c=!!(o&&o.readOnly===!0&&s==="schedule"&&hn(o.data?.schedule?.find(f=>f.id===r))),d=o&&o.readOnly===!0&&s==="structure"?o.data?.content?.find(f=>f.id===r&&f.treeConflict===!0):void 0,u=!!(d&&d.treePeerDeviceId&&d.treePartition);if(o&&ko(o)&&!l&&!c&&!u)return w(is);if(l&&o)return iu(o,r,i==="remote"?"remote":"local");if(c&&o)return au(o,r,i==="remote"?"incoming":"local");if(u&&o&&d)return yo(o,d,i==="remote"?"remote":"local",{session:$n,resolve:v.syncTreeResolve,refresh:vn,toast:w,render:x});let b=n.syncModal?.type==="conflicts"&&n.syncModal.libraryId||"";try{let f=b?await Ue({action:"resolveConflict",libraryId:b,tab:s,id:r,choice:i,branchIndex:a}):await kn("syncResolveConflict",JSON.stringify({tab:s,id:r,choice:i,branchIndex:a}));if(!f||typeof f!="object"||f.error)return w(String(f&&f.error||"冲突裁决失败，请重试"));if(f.sync&&(n.sync=f.sync),n.syncModal?.type==="conflicts"){if(n.syncModal.selectedId="",f.conflicts)n.syncModal.data=f.conflicts;else if(b)try{let g=await Ue({action:"conflictsList",libraryId:b});g&&!g.error?n.syncModal.data=g:w("已应用裁决，但刷新冲突列表失败，请重新打开查看。")}catch{w("已应用裁决，但刷新冲突列表失败，请重新打开查看。")}}w("已应用冲突裁决"),x()}catch(f){w(f?.message||String(f))}})}),k.querySelectorAll("[data-sync-switch-lib]").forEach(t=>{t.addEventListener("click",async()=>{let r=t.getAttribute("data-sync-switch-lib");if(r)try{await v.switchLibrary(r),await le(),await cr()}catch(s){w(s?.message||String(s))}})}),k.querySelector("#btn-sync-add-lib")?.addEventListener("click",()=>{n.librarySheetOpen=!0,le().then(()=>{n.selectedLibraryId=n.libraries.activeId||"",q()})}),k.querySelectorAll("[data-sync-peer-details]").forEach(t=>{t.addEventListener("toggle",()=>{let r=Number(t.getAttribute("data-sync-peer-details"));n.syncExpanded.peers[r]=!!t.open})}),k.querySelectorAll("[data-copy-lib-id]").forEach(t=>{t.addEventListener("click",()=>{ji(t.getAttribute("data-copy-lib-id")||"","已复制资料库标识")})}),k.querySelector("#btn-sync-copy-self-id")?.addEventListener("click",()=>{ji(n.sync?.pairingId||n.sync?.deviceId||"","已复制设备标识")}),k.querySelectorAll("[data-lib-edit]").forEach(t=>{t.addEventListener("click",()=>mi(t.dataset.libEdit||n.libraries?.activeId||""))}),k.querySelectorAll("[data-sync-pending]").forEach(t=>t.onclick=()=>{n.syncModal={type:"pending",index:Number(t.dataset.syncPending)},x()});let e=async t=>{if(!He){if(!n.sync?.enabled)return w("请先点击「恢复同步」");He=!0,window.knSyncStep(0);try{if(t&&t!==n.libraries?.activeId)await Ue({action:"rescan",libraryId:t});else if(!t)await Ue({action:"rescanAll"});else{let r=await v.syncRun(!1);n.sync=r.sync}w("同步完成")}catch(r){await Jo(r)}finally{He=!1,Sn=!1,wn=0,n.screen==="sync"&&x()}}};if(k.querySelector("#btn-sync-now")?.addEventListener("click",()=>{e(void 0)}),k.querySelectorAll("[data-lib-rescan]").forEach(t=>{t.addEventListener("click",()=>{e(t.getAttribute("data-lib-rescan")||n.libraries?.activeId)})}),k.querySelector("#btn-sync-toggle-all-peers")?.addEventListener("click",async()=>{let t=n.sync?.peers||[];if(!t.length)return;let r=t.every(i=>!!i.paused),s=t.map(i=>({...i,paused:!r}));try{let i=await v.syncConfig({peers:s});n.sync=i.sync,x()}catch(i){w(i.message||String(i))}}),k.querySelector("#btn-sync-add-peer-open")?.addEventListener("click",()=>{n.syncModal={type:"editPeer",index:null,name:"",deviceId:"",addresses:[],newAddr:"",tab:0,error:""},x(),_i()}),k.querySelectorAll("[data-probe-peer]").forEach(t=>{t.addEventListener("click",()=>{ds(!1)})}),k.querySelectorAll("[data-edit-peer]").forEach(t=>{t.addEventListener("click",()=>{let r=Number(t.getAttribute("data-edit-peer")),s=n.sync?.peers?.[r];s&&(n.syncModal={type:"editPeer",index:r,deviceId:s.deviceId||"",name:s.name||"",addresses:[...s.addresses||(s.address?[s.address]:[])],newAddr:"",tab:0},x())})}),k.querySelectorAll("[data-pause-peer]").forEach(t=>{t.addEventListener("click",async()=>{let r=Number(t.getAttribute("data-pause-peer")),s=(n.sync?.peers||[]).map((i,a)=>a===r?{...i,paused:!i.paused}:i);try{let i=await v.syncConfig({peers:s});n.sync=i.sync,x()}catch(i){w(i.message||String(i))}})}),k.querySelector("#btn-sync-discover-lan")?.addEventListener("click",()=>{_i()}),k.querySelectorAll("[data-add-lan-peer]").forEach(t=>{t.addEventListener("click",()=>{let r=Number(t.getAttribute("data-add-lan-peer")),s=n.syncLanPeers?.[r];s&&(n.syncModal={type:"editPeer",index:null,deviceId:s.deviceId,name:s.name||s.deviceId||"",addresses:[...s.addresses||[]],newAddr:"",tab:0},x())})}),k.querySelectorAll("[data-sync-close-modal]").forEach(t=>{t.addEventListener("click",()=>{n.syncModal=null,n.syncFullConfirm=!1,x()})}),k.querySelector("#btn-sync-toggle-pass")?.addEventListener("click",()=>{n.syncPassVisible=!n.syncPassVisible,x()}),k.querySelector("#btn-sync-clear-pass")?.addEventListener("click",async()=>{try{let t=await v.syncConfig({passphrase:""});n.sync=t.sync,w("已清除同步口令"),x()}catch(t){w(t.message||String(t))}}),k.querySelector("#btn-sync-cfg-save")?.addEventListener("click",async()=>{let t=k.querySelector("#sync-cfg-name")?.value?.trim()||"",r=Number(k.querySelector("#sync-cfg-port")?.value)||n.sync?.defaultPort||38641,s=k.querySelector("#sync-cfg-pass")?.value??"";try{let i=await v.syncConfig({deviceName:t,port:r,passphrase:s});n.sync=i.sync,n.syncModal=null,w("同步设置已保存"),x()}catch(i){w(i.message||String(i))}}),n.syncModal?.type==="editLib"){let t=n.syncModal;k.querySelector("#sync-lib-name")?.addEventListener("input",r=>{t.libName=r.target.value}),k.querySelector("#sync-lib-group-input")?.addEventListener("input",r=>{t.libGroup=r.target.value}),k.querySelector("#sync-lib-path-input")?.addEventListener("input",r=>{t.pickedPath=r.target.value,t.pathEdited=!0,t.ticket=null}),k.querySelectorAll("[data-lib-share-peer]").forEach(r=>{r.addEventListener("change",()=>{let s=r.getAttribute("data-lib-share-peer");t.shareDraft||(t.shareDraft={}),t.shareDraft[s]=r.checked})}),k.querySelectorAll("[data-sync-lib-tab]").forEach(r=>{r.addEventListener("click",()=>{let s=r.getAttribute("data-sync-lib-tab");ne||(t.tab=s==="force"||s==="sharing"||s==="advanced"?s:"general",t.forcePrompt=null,n.syncFullConfirm=!1,x(),t.tab==="force"&&Qr(t))})}),k.querySelector("#btn-sync-lib-remove")?.addEventListener("click",()=>{t.removeConfirm=!0,x()}),k.querySelector("#btn-sync-lib-remove-cancel")?.addEventListener("click",()=>{t.removeConfirm=!1,x()}),k.querySelector("#btn-sync-lib-remove-ok")?.addEventListener("click",async()=>{try{let r=t.libraryId||n.libraries.activeId;if(r&&r!==n.libraries.activeId)await Ue({action:"editLib",libraryId:r,syncEnabled:!1});else{let s=await v.syncConfig({librarySyncEnabled:!1});n.sync=s.sync}n.syncModal=null,w("已移出同步"),x()}catch(r){w(r.message||String(r))}}),k.querySelector("#btn-sync-lib-save")?.addEventListener("click",async()=>{try{let r=t.libraryId||n.libraries.activeId,s=r===n.libraries.activeId,i=(n.sync?.libraries||[]).find(b=>b.id===r),a=(n.libraries?.items||[]).find(b=>b.id===r),o=String(t.libName??i?.name??a?.name??"").trim();if(!o)throw Error("请输入资料库名称");let l=qr(o,(n.libraries?.items||[]).filter(b=>b.id!==r).map(b=>String(b.name||""))),c=String(t.libGroup??i?.group??"").trim();if(!s)await Ue({action:"editLib",libraryId:r,name:l,group:c}),await le();else{if(t.ticket){let g=JSON.parse(window.KasaneriFolders.applySelection(t.ticket,"bind",l));if(g.error)throw Error(g.error)}else a&&a.name!==l&&await v.renameLibrary(r,l);await le();let b={libraryGroup:c};if(t.ticket)b.libraryPath="";else if(t.pathEdited){let g=String(t.pickedPath??"").trim();if(!g)throw Error("请输入资料库路径");g!==a?.path&&(b.libraryPath=g,b.libraryId=r)}let f=await v.syncConfig(b);n.sync=f.sync,b.libraryPath&&await le()}let d=i?.sharedId||(s?n.sync?.sharedId:"")||r,u=n.sync?.shares||[];for(let[b,f]of Object.entries(t.shareDraft||{})){let g=Zt(u,d,b),$=g?.status==="accepted"||g?.status==="pending";!!f!==$&&(f?await wt({action:"invite",deviceId:b,sharedId:d,name:l}):g?.inviteId&&await wt({action:"revoke",inviteId:g.inviteId}))}n.syncModal=null,w("已保存资料库设置"),x()}catch(r){w(r.message||String(r))}}),k.querySelector("#btn-sync-full")?.addEventListener("click",()=>{n.syncFullConfirm=!0,x()}),k.querySelector("#btn-sync-full-cancel")?.addEventListener("click",()=>{n.syncFullConfirm=!1,x()}),k.querySelector("#btn-sync-full-ok")?.addEventListener("click",async()=>{n.syncFullConfirm=!1,n.syncModal=null;try{let r=await v.syncRun(!0);n.sync=r.sync,w("全量同步内容完成"),x()}catch(r){await Jo(r)}}),k.querySelector("#btn-sync-force")?.addEventListener("click",async()=>{try{let r=await gi();if(n.syncModal!==t||t.tab!=="force"||t.libraryId!==n.libraries?.activeId)return;if(!r.targets?.length)return w("当前库没有已接受共享的设备");t.forcePrompt=r,x()}catch(r){w(r.message||String(r))}}),k.querySelector("#btn-sync-force-cancel")?.addEventListener("click",()=>{t.forcePrompt=null,x()}),k.querySelector("#btn-sync-force-adopt")?.addEventListener("click",()=>{if(ne||n.syncModal!==t||t.libraryId!==n.libraries?.activeId)return;let r=lo(t.forcePrompt,k.querySelector("#sync-force-source")?.value);if(!r)return w("请选择可核实的在线来源");t.forcePrompt=null,n.syncModal=null,x(),window.KasaneriRecovery?.request&&window.__kasaneriRecoveryReady()?window.KasaneriRecovery.request(r):w("请先核对当前库的恢复状态与未保存操作。")}),k.querySelector("#btn-sync-force-confirm")?.addEventListener("click",async()=>{if(ne||n.syncModal!==t||!t.forcePrompt||t.libraryId!==n.libraries?.activeId)return;let s=(Array.isArray(t.forcePrompt?.conflicts)&&t.forcePrompt.conflicts.length?t.forcePrompt.conflicts:t.forcePrompt?.conflict?[t.forcePrompt.conflict]:[]).map(a=>a.generation).filter(Boolean);ne={stage:"操作前自动存档",detail:"",percent:5,startedAt:Date.now()},x();let i=setInterval(()=>{if(!ne)return;let a=k.querySelector("#sync-force-progress-sub");if(a){let o=Math.max(0,Math.floor((Date.now()-ne.startedAt)/1e3));a.textContent=[ne.detail,o>0?`${o}s`:""].filter(Boolean).join(" · ")}},500);try{let a=await ou(s);ne=null,t.forcePrompt=null,n.syncModal=null,w(`已生成强制同步基准并先完成本机存档（通知 ${a.notified||0}/${a.targets||0} 台在线设备）`),x()}catch(a){ne=null,x(),w(a.message||String(a))}finally{clearInterval(i)}})}if(n.syncModal?.type==="editPeer"){let t=n.syncModal,r=t.index!==null&&t.index!==void 0,s=async()=>{let a=(t.newAddr||"").trim().split(/[\s,，]+/).filter(Boolean),o=[...t.addresses];for(let d of a)o.includes(d)||o.push(d);t.addresses=o,t.newAddr="";let l=(t.name||"").trim(),c=(t.deviceId||"").trim().toLowerCase();if(!l)return t.error="请填写设备名",t.tab=0,x(),!1;if(!c)return t.error="请填写有效的对端设备标识",t.tab=0,x(),!1;if(!o.length)return t.error="请至少添加一个设备地址",t.tab=2,x(),!1;t.error="";try{return await Fi({action:r?"edit":"add",index:t.index,deviceId:c,name:l,addresses:o,shared:!1}),r&&(n.syncModal={...t,error:""},x()),!0}catch(d){return t.error=d?.message||String(d),x(),!1}};k.querySelectorAll("[data-peer-tab]").forEach(a=>a.onclick=()=>{t.tab=Number(a.dataset.peerTab),x()}),k.querySelector("#peer-identity")?.addEventListener("input",a=>{t.deviceId=a.target.value,t.error=""}),k.querySelector("#sync-peer-modal-name")?.addEventListener("input",a=>{t.name=a.target.value,t.error=""}),k.querySelector("#sync-peer-modal-name")?.addEventListener("change",()=>{r&&s()}),k.querySelector("#sync-peer-modal-new-addr")?.addEventListener("input",a=>{t.newAddr=a.target.value});let i=()=>{let a=(t.newAddr||"").trim().split(/[\s,，]+/).filter(Boolean);if(!a.length)return;let o=!1;for(let l of a)t.addresses.includes(l)||(t.addresses.push(l),o=!0);t.newAddr="",t.error="",x(),o&&r&&s()};k.querySelector("#btn-sync-peer-add-addr")?.addEventListener("click",i),k.querySelector("#sync-peer-modal-new-addr")?.addEventListener("keydown",a=>{a.key==="Enter"&&(a.preventDefault(),i())}),k.querySelectorAll("[data-sync-remove-addr]").forEach(a=>{a.addEventListener("click",()=>{let o=Number(a.getAttribute("data-sync-remove-addr"));t.addresses.splice(o,1),x(),r&&s()})}),k.querySelectorAll("[data-peer-share-lib]").forEach(a=>{a.addEventListener("change",async o=>{let l=a.getAttribute("data-peer-share-lib")||"",c=a.getAttribute("data-peer-share-name")||l,d=(t.deviceId||"").trim().toLowerCase();if(!l||!d)return;let u=Zt(n.sync?.shares||[],l,d);try{o.target.checked?await wt({action:"invite",deviceId:d,sharedId:l,name:c}):u?.inviteId&&await wt({action:"revoke",inviteId:u.inviteId}),t.error="",x()}catch(b){t.error=b?.message||String(b),x()}})}),k.querySelector("#btn-sync-peer-delete")?.addEventListener("click",()=>{t.removeConfirm=!0,x()}),k.querySelector("#btn-sync-peer-delete-cancel")?.addEventListener("click",()=>{t.removeConfirm=!1,x()}),k.querySelector("#btn-sync-peer-delete-ok")?.addEventListener("click",async()=>{let a=(t.deviceId||"").trim().toLowerCase();try{if(a)await Fi({action:"remove",deviceId:a});else{let o=(n.sync?.peers||[]).filter((c,d)=>d!==t.index),l=await v.syncConfig({peers:o});n.sync=l.sync,n.syncModal=null}w("已移除设备"),x()}catch(o){t.error=o?.message||String(o),x()}}),k.querySelector("#btn-sync-peer-save")?.addEventListener("click",()=>{s()})}}var dr={diary:"日记",browse:"浏览卡片",sync:"同步管理",stats:"统计",settings:"设置"};function xn(){let e=Object.keys(dr),t=Array.isArray(C.localPrefs.drawerOrder)?C.localPrefs.drawerOrder:[];return[...new Set([...t.filter(r=>e.includes(r)),...e])]}function fs(e){return e!=="settings"&&Array.isArray(C.localPrefs.hiddenDrawer)&&C.localPrefs.hiddenDrawer.includes(e)}function Ki(){let e=xn().filter(r=>!fs(r)),t=Vi(n.sync);return e.map((r,s)=>{let i=r==="stats"?"nodeStats":r,a={sync:"↻",stats:"▤",settings:"⚙"}[r],o=r==="settings"&&s>0?'<div class="drawer-sep"></div>':"",l=r==="sync"?`<span class="sync-dot-wrap"><span class="sync-dot" data-sync-dot data-state="${t.state}" title="${m(t.title)}"></span><span aria-hidden="true">${a}</span></span>`:a?`<span aria-hidden="true">${a}</span>`:"";return`${o}<button type="button" class="drawer-item ${n.screen===i?"active":""}" id="drawer-${r}">
+<span>${dr[r]}</span>${l}</button>`}).join("")}function Yo(){return`<div class="settings-group drawer-prefs">
+<div class="settings-group-title">左侧菜单<button type="button" data-drawer-reset>恢复默认</button></div>
+<div class="drawer-pref-list" id="drawer-pref-list">
+      ${xn().map(e=>`<div class="drawer-pref-row" data-drawer-key="${e}">
+<span class="drawer-drag-handle" data-drawer-drag="${e}" role="button" tabindex="0" aria-label="拖动排序${dr[e]}">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="6" r="1"/><circle cx="9" cy="12" r="1"/><circle cx="9" cy="18" r="1"/><circle cx="15" cy="6" r="1"/><circle cx="15" cy="12" r="1"/><circle cx="15" cy="18" r="1"/></svg>
+</span>
+<label><span>${dr[e]}</span><input type="checkbox" data-drawer-show="${e}" ${fs(e)?"":"checked"} ${e==="settings"?"disabled":""}></label>
+</div>`).join("")}
+    </div>
+</div>`}function Xo(){let e=r=>{let s=k.querySelector(".scroll-area"),i=s?s.scrollTop:0;ge(r),x();let a=k.querySelector(".scroll-area");a&&(a.scrollTop=i)};k.querySelector("[data-drawer-reset]")?.addEventListener("click",()=>e({drawerOrder:[],hiddenDrawer:[]})),k.querySelectorAll("[data-drawer-show]").forEach(r=>{r.onchange=()=>{let s=r.dataset.drawerShow||"",i=xn().filter(fs).filter(a=>a!==s);!r.checked&&s&&i.push(s),e({hiddenDrawer:i})}});let t=k.querySelector("#drawer-pref-list");t&&t.querySelectorAll("[data-drawer-drag]").forEach(r=>{r.addEventListener("pointerdown",s=>{if(s.button&&s.button!==0)return;let i=r.closest(".drawer-pref-row");if(!i)return;s.preventDefault(),r.setPointerCapture?.(s.pointerId);let a=[...t.querySelectorAll(".drawer-pref-row")].map(d=>d.dataset.drawerKey||""),o=s.clientY;i.classList.add("is-dragging");let l=d=>{let u=d.clientY-o;i.style.transform=`translateY(${u}px)`;let b=i.getBoundingClientRect(),f=b.top+b.height/2,g=i.previousElementSibling;if(g&&g.classList.contains("drawer-pref-row")){let I=g.getBoundingClientRect();if(f<I.top+I.height/2){let T=i.getBoundingClientRect().top;t.insertBefore(i,g);let p=i.getBoundingClientRect().top;o+=p-T,i.style.transform=`translateY(${d.clientY-o}px)`}}let $=i.nextElementSibling;if($&&$.classList.contains("drawer-pref-row")){let I=$.getBoundingClientRect();if(f>I.top+I.height/2){let T=i.getBoundingClientRect().top;t.insertBefore($,i);let p=i.getBoundingClientRect().top;o+=p-T,i.style.transform=`translateY(${d.clientY-o}px)`}}},c=()=>{r.removeEventListener("pointermove",l),r.removeEventListener("pointerup",c),r.removeEventListener("pointercancel",c);try{r.releasePointerCapture?.(s.pointerId)}catch{}i.classList.remove("is-dragging"),i.style.transform="";let d=[...t.querySelectorAll(".drawer-pref-row")].map(u=>u.dataset.drawerKey||"");d.join(",")!==a.join(",")&&e({drawerOrder:d})};r.addEventListener("pointermove",l),r.addEventListener("pointerup",c),r.addEventListener("pointercancel",c)})})}var X={subTab:"backup",ankiMemory:!0,ankiMedia:!0,busy:!1,busyText:"",lastSummary:""};function lu(e){return e.kind==="anki-import"?`已导入 Anki 包至「${e.batchTitle||"导入"}」：牌组 ${e.decks||0}、卡片 ${e.cards||0}、历史 ${e.history||0}、媒体 ${e.media||0}。`:e.kind==="anki-export"?`已导出 Anki 集合包（.colpkg）：牌组 ${e.decks||0}、检测卡 ${e.cards||0}、历史 ${e.reviews||0}、媒体 ${e.media||0}。`:e.kind==="md-import"?`已导入 Markdown 至体系区「${e.batchTitle||"导入"}」：文件夹 ${e.folders||0}、提取卡 ${e.cards||0}、附件 ${e.media||0}。`:e.kind==="md-export"?`已导出体系区 Markdown（.zip）：文件夹 ${e.folders||0}、提取卡 ${e.cards||0}、附件 ${e.media||0}。`:"操作已完成。"}async function cu(e){if(X.busy=!1,X.busyText="",!e||e.cancel){n.screen==="settings"&&x();return}if(e.error){X.lastSummary=`操作未完成：${e.error}`,w(e.error),n.screen==="settings"&&x();return}let t=lu(e);if(X.lastSummary=t,e.kind==="anki-import"||e.kind==="md-import")try{v.reloadSnapshot&&await v.reloadSnapshot(),await Promise.allSettled([ae(),Q(),oe()])}catch{}w(t),n.screen==="settings"&&x()}typeof window<"u"&&(window.__knExternalTransferResult=cu);function Qo(){let e=X.subTab,t=[["backup","备份 (.kn)"],["anki","复习 (Anki)"],["markdown","Markdown"]],r=!!(typeof window<"u"&&window.KasaneriExternalTransfer),s=X.busy?" disabled":"",i="";return e==="backup"?i=`
+      <div class="settings-group">
+<div class="settings-group-title">Kasaneri 资料库包（.kn）</div>
+<div class="settings-hint">完整迁移全部待办算法、FSRS-6 参数、历史记录、三种关系与附件，请统一使用 .kn 格式。</div>
+<div class="data-action-list">
+<button type="button" class="data-action-btn" id="btn-data-kn-export"${!Jt("export")||X.busy?" disabled":""}>
+<span>导出整库备份（.kn，含附件）</span>
+            <small>自由选择保存位置，不改变当前工作库</small>
+</button>
+<button type="button" class="data-action-btn" id="btn-data-kn-import-new"${!Jt("import")||X.busy?" disabled":""}>
+<span>导入 .kn 为独立新库</span>
+            <small>不继承来源同步关系，单独新建一座资料库</small>
+</button>
+</div>
+</div>`:e==="anki"?i=`
+      <div class="settings-group">
+<div class="settings-group-title">Anki 互通选项（仅 FSRS-6）</div>
+<label class="data-check-row">
+          <input type="checkbox" id="chk-anki-memory"${X.ankiMemory?" checked":""}${s} />
+<span>保留记忆数据<small>映射复习排程、FSRS-6 记忆状态与复习历史；关闭则按新卡处理</small></span>
+</label>
+<label class="data-check-row">
+          <input type="checkbox" id="chk-anki-media"${X.ankiMedia?" checked":""}${s} />
+<span>包含媒体<small>导入或打包图片、音频等引用附件</small></span>
+</label>
+</div>
+<div class="settings-group">
+<div class="settings-group-title">导入与导出</div>
+<div class="data-action-list">
+<button type="button" class="data-action-btn" id="btn-data-anki-import"${!r||X.busy?" disabled":""}>
+<span>导入 Anki 包（.apkg / .colpkg）</span>
+            <small>按原牌组层级导入至复习区「导入(N)」</small>
+</button>
+<button type="button" class="data-action-btn" id="btn-data-anki-export"${!r||X.busy?" disabled":""}>
+<span>导出整库 Anki 集合包（.colpkg）</span>
+            <small>注意：在 Anki 中恢复集合包会替换目标集合</small>
+</button>
+</div>
+</div>`:i=`
+      <div class="settings-group">
+<div class="settings-group-title">Markdown 体系树互通</div>
+<div class="settings-hint">目录层级与体系树对应，Markdown 文档作为提取卡导入；导出包含目录层级、正文与 _media/ 附件，不含学习记录与算法参数。</div>
+<div class="data-action-list">
+<button type="button" class="data-action-btn" id="btn-data-md-import-folder"${!r||X.busy?" disabled":""}>
+<span>导入 Markdown 文件夹</span>
+            <small>选择本机目录，递归映射目录与 .md 文档至体系区</small>
+</button>
+<button type="button" class="data-action-btn" id="btn-data-md-import-zip"${!r||X.busy?" disabled":""}>
+<span>导入 Markdown 压缩包（.zip）</span>
+            <small>解析目录层级、YAML 标题/标签及相对路径附件</small>
+</button>
+<button type="button" class="data-action-btn" id="btn-data-md-export-zip"${!r||X.busy?" disabled":""}>
+<span>导出体系区为 Markdown（.zip）</span>
+            <small>打包体系目录、提取卡正文与引用附件</small>
+</button>
+</div>
+</div>`,`
+    <div class="data-subtabs" role="tablist" aria-label="数据互通分类">
+      ${t.map(([a,o])=>`<button type="button" role="tab" class="data-subtab${e===a?" is-active":""}" aria-selected="${e===a}" data-data-subtab="${a}">${m(o)}</button>`).join("")}
+    </div>
+    ${X.busy?`<div class="data-status-banner is-busy">${m(X.busyText||"正在处理…")}</div>`:""}
+    ${!X.busy&&X.lastSummary?`<div class="data-status-banner">${m(X.lastSummary)}</div>`:""}
+    ${i}
+  `}function el(){if(n.screen!=="settings"||n.settingsTab!=="data")return;k.querySelectorAll("[data-data-subtab]").forEach(t=>{t.addEventListener("click",()=>{let r=t.dataset.dataSubtab||"backup";r!==X.subTab&&(X.subTab=r,x())})}),k.querySelector("#chk-anki-memory")?.addEventListener("change",t=>{X.ankiMemory=t.target.checked}),k.querySelector("#chk-anki-media")?.addEventListener("change",t=>{X.ankiMedia=t.target.checked}),k.querySelector("#btn-data-kn-export")?.addEventListener("click",()=>{let t=n.libraries?.activeId||"";if(!t)return w("请先打开资料库管理确认当前资料库");ur(t)}),k.querySelector("#btn-data-kn-import-new")?.addEventListener("click",()=>{ur("")});let e=(t,r)=>{if(!window.KasaneriExternalTransfer)return w("当前环境不支持外部导入导出");if(!X.busy){X.busy=!0,X.busyText=t,x();try{r()}catch(s){X.busy=!1,X.busyText="",w(String(s?.message||s)),x()}}};k.querySelector("#btn-data-anki-import")?.addEventListener("click",()=>{e("正在读取并导入 Anki 包…",()=>{window.KasaneriExternalTransfer?.importAnki(X.ankiMemory,X.ankiMedia)})}),k.querySelector("#btn-data-anki-export")?.addEventListener("click",()=>{e("正在生成 Anki 集合包（.colpkg）…",()=>{window.KasaneriExternalTransfer?.exportAnki(X.ankiMemory,X.ankiMedia)})}),k.querySelector("#btn-data-md-import-folder")?.addEventListener("click",()=>{e("正在扫描并导入 Markdown 文件夹…",()=>{window.KasaneriExternalTransfer?.importMarkdownFolder()})}),k.querySelector("#btn-data-md-import-zip")?.addEventListener("click",()=>{e("正在解压并导入 Markdown 压缩包…",()=>{window.KasaneriExternalTransfer?.importMarkdownZip()})}),k.querySelector("#btn-data-md-export-zip")?.addEventListener("click",()=>{e("正在导出体系区 Markdown 压缩包…",()=>{window.KasaneriExternalTransfer?.exportMarkdownZip()})})}function rl(){return{tab:k.querySelector?.(".settings-tab.is-active")?.getAttribute?.("data-settings-tab")||"",top:k.querySelector?.(".scroll-area")?.scrollTop||0}}function sl(e){let t=k.querySelector?.(".scroll-area");t&&(t.scrollTop=e?.tab&&e.tab===(n.settingsTab||"appearance")?e.top:0)}var tl=["周一","周二","周三","周四","周五","周六","周日"];async function bt(){if(v.getSettings){n.studySettingsLoading=!0,n.studySettingsError="";try{let e=await v.getSettings();n.studySettings=e.settings||null,n.studySettingsDefaults=e.defaults||null}catch(e){n.studySettingsError=String(e?.message||e)}finally{n.studySettingsLoading=!1,n.screen==="settings"&&x()}}}function fi(){return v.previewReschedule?n.studySettings?!!n.studySettings.rescheduleOnChange:!0:!1}function Wn(e){let t=e?.total||{},r=["涉及 "+(e?.deckCount||0)+" 个牌组，按实际到期学习日统计。","参与重排 "+(t.participating||0)+" 张（提前 "+(t.earlier||0)+" · 延后 "+(t.later||0)+" · 不变 "+(t.unchanged||0)+"）","从未来移至今日或更早："+(t.newlyDue||0)+" 张"];return(t.skipped||0)>0&&r.push("跳过 "+t.skipped+" 张"),typeof document.createElement!="function"||!document.body?.append?Promise.resolve(typeof window.confirm=="function"?window.confirm(`重排到期日预览
+`+r.join(`
+`)):!1):(document.getElementById("reschedule-preview-dialog")?.remove(),new Promise(s=>{let i=!1,a=d=>{i||(i=!0,s(d))},o=document.createElement("dialog");o.id="reschedule-preview-dialog",o.className="library-dialog",o.innerHTML='<strong>重排到期日预览</strong><div class="reschedule-preview-body">'+r.map(d=>"<p>"+m(d)+"</p>").join("")+'</div><footer><button type="button" class="btn-flat" data-resched-cancel autofocus>取消</button><button type="button" class="btn-flat is-primary" data-resched-confirm>保存并重排</button></footer>';let l=o.querySelector("[data-resched-cancel]"),c=o.querySelector("[data-resched-confirm]");l.onclick=()=>{a(!1),o.close()},c.onclick=()=>{a(!0),o.close()},o.addEventListener("cancel",()=>a(!1)),o.onclose=()=>{o.remove(),a(!1)},document.body.append(o),typeof o.showModal=="function"?o.showModal():(o.remove(),a(typeof window.confirm=="function"?window.confirm(`重排到期日预览
+`+r.join(`
+`)):!1))}))}async function _e(e,t="已保存设置"){if(!v.saveSettings)return w("当前环境不支持修改学习设置");try{let r;if(!(Object.keys(e).length===1&&"rescheduleOnChange"in e)&&n.studySettings?.rescheduleOnChange&&v.previewReschedule){let i=await v.previewReschedule({kind:"settings",patch:e});if(i?.needed){if(!await Wn(i.summary)){await v.cancelReschedule?.(i.token).catch(()=>{}),x();return}r=await v.confirmReschedule(i.token)}}r||(r=await v.saveSettings(e)),n.studySettings=r.settings||{...n.studySettings||{},...e},n.studySettingsError="",t&&w(t),x()}catch(r){w(String(r?.message||r)),x()}}function be(e,t,r,s=""){return`
+    <div class="settings-row" ${e?`id="${e}"`:""} ${s} style="cursor:pointer;">
+<span>${m(t)}</span>
+<span class="switch-pill ${r?"on":""}" role="switch" aria-checked="${r?"true":"false"}"></span>
+</div>`}function Zi(e,t,r){let s=r==null;return`
+    <div class="settings-row settings-input-row">
+<span>${m(t)}</span>
+<span class="settings-control">
+        <select class="settings-select" data-limit-mode="${e}">
+          <option value="unlimited" ${s?"selected":""}>不限</option>
+          <option value="count" ${s?"":"selected"}>指定张数</option>
+        </select>
+        <input type="number" class="settings-num" data-limit-count="${e}" min="0" max="10000" step="1"
+          value="${s?"20":m(r)}" ${s?"hidden":""} />
+</span>
+</div>`}function Ae(e,t,r,s,i="study"){return`
+    <label class="settings-row settings-input-row">
+<span>${m(t)}</span>
+      <select class="settings-select" data-set-scope="${i}" data-set-key="${e}">
+        ${s.map(([a,o])=>`<option value="${m(a)}" ${String(r)===String(a)?"selected":""}>${m(o)}</option>`).join("")}
+      </select>
+</label>`}function nl(e,t,r,s="",i="study",a=0){return`
+    <label class="settings-row settings-input-row">
+<span>${m(t)}</span>
+      <input type="text" class="settings-text" data-set-scope="${i}" data-set-key="${e}"
+        value="${m(r??"")}" placeholder="${m(s)}"${a?` maxlength="${a}"`:""} />
+</label>`}function du(e){let t=Number(e);return Number.isFinite(t)?t<=.001?0:t===.5?.5:t===1?1:Math.min(1,Math.max(0,t)):1}function bi(e){let t=Number(e);return!Number.isFinite(t)||t>=.75?1:t<=.25?1e-4:.5}function Yr(e,t,r=!1){let s=Array.isArray(t)&&t.length===7?t:[1,1,1,1,1,1,1],i=`easy_day_steplist_${e}`;return`
+    <div class="easy-days-wrap${r?" is-locked":""}">
+<div class="easy-days-settings">
+<span></span>
+<span class="header min-col">尽量少排</span>
+<span class="header">减少</span>
+<span class="header normal-col">正常</span>
+        ${s.map((a,o)=>{let l=![1,.5,1e-4].includes(Number(a)),c=du(a);return`
+            <span class="day">${tl[o]}${l?`<small class="easy-day-custom">${m(a)}</small>`:""}</span>
+<div class="input-container">
+              <input type="range" class="easy-day-slider" min="0" max="1" step="${l?"any":"0.5"}"
+                value="${c}" list="${i}"
+                aria-label="${tl[o]}轻松日"
+                data-easy-key="${e}" data-easy-idx="${o}" ${r?"disabled":""} />
+</div>`}).join("")}
+      </div>
+      <datalist id="${i}">
+        <option value="0"></option>
+        <option value="0.5"></option>
+        <option value="1"></option>
+      </datalist>
+</div>`}function uu(){let e=n.settingsTab||"appearance";if(e==="other")return qa(C.localPrefs.menuLayouts);if(e==="appearance"){let t=[["","系统默认"],["sans-serif","无衬线 (Sans-serif)"],["serif","衬线 (Serif)"],["monospace","等宽 (Monospace)"],["Noto Sans CJK SC, sans-serif","思源黑体"],["Noto Serif CJK SC, serif","思源宋体"]];return C.localPrefs.fontFamily&&!t.some(([r])=>r===C.localPrefs.fontFamily)&&t.push([C.localPrefs.fontFamily,C.localPrefs.fontFamily]),`
+      <div class="settings-group">
+<div class="settings-group-title">主题</div>
+        ${Ae("theme","界面主题",C.localPrefs.theme,[["dark","深色"],["light","浅色"],["system","跟随系统"]],"local")}
+        ${so(C.localPrefs.darkGradeStyle)}
+      </div>
+<div class="settings-group">
+<div class="settings-group-title">排版与文字</div>
+        ${Ae("fontFamily","正文字体",C.localPrefs.fontFamily,t,"local")}
+        ${fe("fontSize","正文字号",C.localPrefs.fontSize,10,48,1,"local","px")}
+        ${fe("letterSpacing","字间距",C.localPrefs.letterSpacing,-1,10,.5,"local","px")}
+        <div class="settings-hint">正文与卡片内容的显示字号（10–48px）和字间距（−1 至 10px），立即生效并重启保留。</div>
+</div>
+<div class="settings-group">
+<div class="settings-group-title">目录树缩放</div>
+        ${fe("treeZoomMax","默认/最大缩放",C.localPrefs.treeZoomMax,60,120,5,"local","%")}
+        ${fe("treeZoomMin","最小缩放",C.localPrefs.treeZoomMin,35,100,5,"local","%")}
+        <div class="settings-hint">控制待办/体系/复习目录树双指缩放的默认上限（默认 100%）与最小下限（默认 50%）。</div>
+</div>
+<div class="settings-group">
+<div class="settings-group-title">自定义样式 (CSS)</div>
+<div class="settings-area-wrap">
+          <textarea class="md-textarea settings-css-area" id="setting-custom-css" spellcheck="false"
+            aria-label="自定义样式">${m(C.localPrefs.customCss||"")}</textarea>
+<div class="settings-hint">标准 CSS 变量或选择器，失去焦点即保存生效；留空恢复默认。</div>
+</div>
+</div>`}if(e==="general"){let t=n.studySettings||{};return`
+      ${Yo()}
+      <div class="settings-group">
+<div class="settings-group-title">存档与播放</div>
+        ${de&&window.KasaneriNative?.manageLibrary?'<button class="btn-flat" id="local-retention">存档日分界时间与历史保留范围</button>':""}
+        ${be("","音频自动播放",C.localPrefs.audioAutoplay,'data-local-toggle="audioAutoplay"')}
+        ${be("","视频自动播放",C.localPrefs.videoAutoplay,'data-local-toggle="videoAutoplay"')}
+      </div>
+<div class="settings-group">
+<div class="settings-group-title">复习回答按钮</div>
+        ${be("","显示「困难」按钮",C.localPrefs.showHardRating,'data-local-toggle="showHardRating"')}
+        ${be("","显示「简单」按钮",C.localPrefs.showEasyRating,'data-local-toggle="showEasyRating"')}
+        <div class="settings-hint">关闭后复习页仅保留其余评分档位，随时可重新开启。</div>
+</div>
+<div class="settings-group">
+<div class="settings-group-title">操作确认</div>
+        ${be("","删除卡片或待办文件夹前确认",C.localPrefs.confirmDelete,'data-local-toggle="confirmDelete"')}
+        ${be("","取消分类前确认",C.localPrefs.confirmZoneDelete,'data-local-toggle="confirmZoneDelete"')}
+        ${be("","重置单卡待办数据前确认",C.localPrefs.confirmTodoReset,'data-local-toggle="confirmTodoReset"')}
+      </div>
+<div class="settings-group">
+<div class="settings-group-title">仅今日追加额度与先修搁置</div>
+        ${fe("todayExtraNew","仅今日追加新卡额度",t.todayExtraNew??0,0,9999,1,"study","张")}
+        ${fe("todayExtraReview","仅今日追加复习额度",t.todayExtraReview??0,0,9999,1,"study","张")}
+        ${be("","搁置新卡阶段的直接先修父卡",t.buryNew!==!1,'data-study-toggle="buryNew"')}
+        ${be("","搁置复习阶段的直接先修父卡",t.buryReview!==!1,'data-study-toggle="buryReview"')}
+        ${be("","搁置学习中的直接先修父卡",t.buryLearning!==!1,'data-study-toggle="buryLearning"')}
+      </div>`}if(e==="review"||e==="reading"){if(n.studySettingsLoading&&!n.studySettings)return'<div class="empty-hint">正在读取资料库学习设置…</div>';if(n.studySettingsError&&!n.studySettings)return`<div class="empty-hint">${m(n.studySettingsError)}</div>`;let t=n.studySettings||{};if(e==="review"){let r=i=>Array.isArray(i)?i.join(" "):"",s=Array.isArray(t.fsrsWeights)&&t.fsrsWeights.length?t.fsrsWeights.join(", "):"";return`
+        <div class="settings-group">
+<div class="settings-group-title">每日上限与学习日</div>
+          ${Zi("newPerDay","每天最多新卡",t.newPerDay)}
+          ${Zi("reviewPerDay","每天最多复习",t.reviewPerDay)}
+          ${Ae("dayStartHour","学习日开始时间（时）",t.dayStartHour??4,Fr())}
+          ${Ae("actualDayStartHour","实际日开始时间（时）",t.actualDayStartHour??0,Fr())}
+          <small>学习日用于排程、额度和评分统计。实际日用于日记、新增和编辑日期。存档分界在本库的历史保留范围中设置。</small>
+          ${fe("learnAheadMinutes","学习提前限制",t.learnAheadMinutes??20,0,1440,1,"study","分钟")}
+          ${be("","新卡不受复习上限影响",!!t.newCardsIgnoreReviewLimit,'data-study-toggle="newCardsIgnoreReviewLimit"')}
+        </div>
+<div class="settings-group">
+<div class="settings-group-title">FSRS 模型与短期步骤</div>
+          ${Ae("fsrsVersion","FSRS 模型",t.fsrsVersion||"FSRS-6",[["FSRS-6","FSRS-6（默认）"]])}
+          ${fe("desiredRetention","目标记忆率",t.desiredRetention??.9,.7,.99,.01)}
+          ${fe("maximumInterval","最长复习间隔",t.maximumInterval??36500,1,36500,1,"study","天")}
+          ${be("","启用短期学习步骤",t.enableShortTerm!==!1,'data-study-toggle="enableShortTerm"')}
+          ${nl("learningSteps","初学间隔",r(t.learningSteps),"空格分隔，单位 s/m/h/d")}
+          ${nl("relearningSteps","重学间隔",r(t.relearningSteps),"空格分隔，单位 s/m/h/d")}
+          <label class="settings-row settings-input-row"><span>忽略此前的复习记录</span><input type="date" class="settings-date" data-set-scope="study" data-set-key="ignoreRevlogsBefore" value="${m(t.ignoreRevlogsBefore||"")}" /></label>
+<div class="settings-area-wrap">
+<label class="field-label" for="setting-fsrs-weights">FSRS 参数（留空使用模型默认值）</label>
+            <textarea class="md-textarea settings-css-area" id="setting-fsrs-weights" spellcheck="false"
+              placeholder="数字用逗号分隔">${m(s)}</textarea>
+</div>
+          ${de?Gn(null):""}
+        </div>
+<div class="settings-group">
+<div class="settings-group-title">展示顺序与负载均衡</div>
+          ${Ae("newOrder","新卡片插入位置",t.newOrder||"position",[["position","顺序插入（旧卡在前）"],["random","随机排列"]])}
+          ${Ae("newCardGatherOrder","新卡收集顺序",t.newCardGatherOrder||"position",[["position","按位置（默认）"],["deck","按目录"],["deckThenRandom","按目录，组内随机"],["lowest","位置最前优先"],["highest","位置最后优先"],["random","随机（当天稳定）"]])}
+          ${Ae("newReviewOrder","新学/复习先后顺序",t.newReviewOrder||"mixed",[["mixed","学新与复习混合"],["newFirst","新卡先出"],["reviewFirst","复习先出"]])}
+          ${Ae("reviewOrder","复习卡片排列顺序",t.reviewOrder||"forgetting",[["forgetting","最容易忘的先（默认）"],["relative","相对超期"],["intervals","按间隔（短的先）"],["intervalsDesc","按间隔（长的先）"],["ease","按难度（难的先）"],["easeDesc","按难度（易的先）"],["retrievability","按可提取度（低的先）"],["retrievabilityDesc","按可提取度（高的先）"],["due","按到期日期"],["dueThenDeck","按到期日期再按目录"],["deckThenDue","按目录再按到期日期"],["added","按添加顺序（旧的先）"],["addedDesc","按添加顺序（新的先）"],["random","随机排列"]])}
+          ${Ae("interdayLearningMix","跨日学习与复习混合",t.interdayLearningMix||"mixed",[["mixed","与复习混合（默认）"],["after","复习之后"],["before","复习之前"]])}
+          ${be("","按目录分散出卡",t.directoryDispersion!==!1,'data-study-toggle="directoryDispersion"')}
+          ${be("","启用负载均衡",t.loadBalance!==!1,'data-study-toggle="loadBalance"')}
+          ${be("","复习间隔抖动",t.reviewFuzz!==!1,'data-study-toggle="reviewFuzz"')}
+          ${be("","学习步抖动",t.learningStepFuzz!==!1,'data-study-toggle="learningStepFuzz"')}
+          ${be("","更改参数后重新计算到期日",!!t.rescheduleOnChange,'data-study-toggle="rescheduleOnChange"')}
+        </div>
+<div class="settings-group">
+<div class="settings-group-title">leech 与先修解锁</div>
+          ${fe("leechThreshold","leech 阈值",t.leechThreshold??8,0,1e6,1)}
+          ${Ae("leechAction","leech 处理方式",t.leechAction||"suspend",[["suspend","暂停卡片并加 leech 标签"],["tag","只加 leech 标签"]])}
+          ${fe("prerequisiteReviewDays","记忆先修间隔",t.prerequisiteReviewDays??4,1,36500,1,"study","天")}
+        </div>
+<div class="settings-group">
+<div class="settings-group-title">复习轻松日</div>
+          ${Yr("easyDays",t.easyDays)}
+        </div>`}return`
+      <div class="settings-group">
+<div class="settings-group-title">默认待办排程</div>
+        ${Zi("readingPerDay","每天最多待办",t.readingPerDay)}
+        ${fe("readingInitialDays","读完初始间隔",t.readingInitialDays??1,0,3650,.5,"study","天")}
+        ${fe("readingLaterDays","稍后初始间隔",t.readingLaterDays??1,1,36500,1,"study","天")}
+        ${fe("newCardWaitDays","新卡片首次推送等待",t.newCardWaitDays??0,0,3650,1,"study","天")}
+        ${fe("newCardSortBaseDays","新卡片排序基准间隔",t.newCardSortBaseDays??1,1,36500,1,"study","天")}
+        ${fe("defaultPriority","归零后默认优先度 (1–10)",t.defaultPriority??5,1,10,1)}
+      </div>
+<div class="settings-group">
+<div class="settings-group-title">稍后累计提醒</div>
+        ${fe("laterThreshold","稍后累计阈值（0 关闭）",t.laterThreshold??8,0,1e6,1)}
+        ${Ae("laterAction","达到稍后阈值时",t.laterAction||"hold",[["hold","标注并进入留存判断"],["tag","只标注"]])}
+      </div>
+<div class="settings-group">
+<div class="settings-group-title">待办轻松日与抖动</div>
+        ${be("","待办间隔抖动",!!t.readingFuzz,'data-study-toggle="readingFuzz"')}
+        ${be("","待办与复习轻松日一致",t.shareEasyDays!==!1,'data-study-toggle="shareEasyDays"')}
+        ${Yr("readingEasyDays",t.shareEasyDays===!1?t.readingEasyDays:t.easyDays,t.shareEasyDays!==!1)}
+        ${t.shareEasyDays!==!1?'<div class="settings-hint">当前共用「默认复习」的轻松日配置（已锁定），关闭上方开关后可单独调整待办轻松日。</div>':""}
+      </div>`}return e==="data"?Qo():""}function bs(){let t=["appearance","general","review","reading","data","other"].includes(n.settingsTab)?n.settingsTab:"appearance",r=[["appearance","外观"],["general","常规"],["review","默认复习"],["reading","默认待办"],["data","数据"],["other","其他"]];return`
+    <div class="appbar">
+<button type="button" class="ab-btn" id="btn-settings-back" title="返回">${O("corner-up-left",20)}</button>
+<div class="ab-title">设置</div>
+</div>
+<div class="settings-tabs" role="tablist" aria-label="设置分组">
+      ${r.map(([s,i])=>`
+        <button type="button" role="tab" class="settings-tab ${t===s?"is-active":""}"
+          aria-selected="${t===s?"true":"false"}" data-settings-tab="${s}">${i}</button>
+      `).join("")}
+    </div>
+<div class="scroll-area">
+      ${uu()}
+    </div>
+  `}function ms(){de&&n.screen==="settings"&&Wr(null),n.screen==="settings"&&(Da(k,C.localPrefs.menuLayouts,ge,x),Xo(),el(),k.querySelector("#local-retention")?.addEventListener("click",()=>{try{let e=n.libraries?.activeId||JSON.parse(window.KasaneriNative.listLibraries()).activeId;Dr(e)}catch(e){w(String(e?.message||e))}}),io(k,e=>{ge({darkGradeStyle:e}),x(),w("已保存")}),k.querySelector("#btn-settings-back")?.addEventListener("click",()=>{let e=n.settingsReturnScreen||"todo";e==="decks"?(n.screen="decks",Q()):e==="system"?(n.screen="system",oe()):(n.screen="todo",ae())}),k.querySelectorAll("[data-settings-tab]").forEach(e=>{e.addEventListener("click",()=>{n.settingsTab=e.getAttribute("data-settings-tab")||"appearance",(n.settingsTab==="general"||n.settingsTab==="review"||n.settingsTab==="reading")&&!n.studySettings&&bt(),x()})}),k.querySelectorAll("[data-local-toggle]").forEach(e=>{e.addEventListener("click",()=>{let t=e.getAttribute("data-local-toggle");t&&(ge({[t]:!C.localPrefs[t]}),x(),w("已保存"))})}),k.querySelectorAll("[data-study-toggle]").forEach(e=>{e.addEventListener("click",()=>{let t=e.getAttribute("data-study-toggle");if(!t||!n.studySettings)return;let r=!!n.studySettings[t];_e({[t]:!r})})}),k.querySelectorAll("[data-set-scope][data-set-key]").forEach(e=>{e.addEventListener("change",()=>{let t=e.getAttribute("data-set-scope"),r=e.getAttribute("data-set-key");if(r){if(t==="local"){if(e.type==="number"){let s=Number(e.value);if(!Number.isFinite(s))return w("请输入有效数字");ge({[r]:s})}else ge({[r]:e.value});x(),w("已保存");return}if(r==="learningSteps"||r==="relearningSteps"){let s=e.value.trim()?e.value.trim().split(/\s+/):[];_e({[r]:s});return}if(e.type==="number"||r==="dayStartHour"||r==="actualDayStartHour"){let s=Number(e.value);if(!Number.isFinite(s))return w("请输入有效数字");_e({[r]:s});return}_e({[r]:e.value})}})}),k.querySelector("#setting-custom-css")?.addEventListener("change",e=>{ge({customCss:e.target.value||""}),w("自定义样式已保存")}),k.querySelector("#setting-fsrs-weights")?.addEventListener("change",e=>{let t=(e.target.value||"").trim();if(!t){_e({fsrsWeights:[]});return}let r=t.split(/[,，\s]+/).filter(Boolean).map(Number);if(r.some(s=>!Number.isFinite(s)))return w("FSRS 参数格式无效");_e({fsrsWeights:r})}),k.querySelectorAll("[data-limit-mode]").forEach(e=>{e.addEventListener("change",()=>{let t=e.getAttribute("data-limit-mode"),r=k.querySelector(`[data-limit-count="${t}"]`);if(e.value==="unlimited")r&&(r.hidden=!0),_e({[t]:null});else{r&&(r.hidden=!1);let s=Math.max(0,Math.round(Number(r?.value||20)));_e({[t]:s})}})}),k.querySelectorAll("[data-limit-count]").forEach(e=>{e.addEventListener("change",()=>{let t=e.getAttribute("data-limit-count"),r=Number(e.value);if(!Number.isFinite(r)||r<0||r>1e4)return w("每日上限需在 0–10000 之间");_e({[t]:Math.round(r)})})}),k.querySelectorAll("[data-easy-key][data-easy-idx]").forEach(e=>{e.addEventListener("change",()=>{let t=e.getAttribute("data-easy-key"),r=Number(e.getAttribute("data-easy-idx")),s=Array.isArray(n.studySettings?.[t])&&n.studySettings[t].length===7?[...n.studySettings[t]]:[1,1,1,1,1,1,1];s[r]=bi(e.value),_e({[t]:s})})}))}var Ji=[["paused","待办暂停","is:suspended"],["hold","留存判断","is:hold"],["blocked","先修锁定","is:blocked"],["leech","leech","is:leech"],["due","今日到期","is:due"],["buried","已搁置","is:buried"],["new","新卡","is:new"],["learning","学习中","is:learning"],["review","复习中","is:review"]],Wi=[["topic","主题卡","is:topic"],["material","提取卡","is:material"],["cloze","检测卡","is:cloze"]],pu=new Map(Ji.map(([e,t])=>[e,t])),Gi=new Map(Ji.map(([e,,t])=>[e,t])),fu=new Map(Wi.map(([e,t])=>[e,t])),il=new Map(Wi.map(([e,,t])=>[e,t]));function bu(){return{statuses:[],kinds:[],tags:[],tagMode:"and"}}function Me(){let e=n.browseFilterState,t=Array.isArray(e?.statuses)?e.statuses.filter(o=>Gi.has(o)):[],r=Array.isArray(e?.kinds)?e.kinds.filter(o=>il.has(o)):[],s=Array.isArray(e?.tags)?e.tags.filter(o=>typeof o=="string"&&o.trim().length>0):[],i=e?.tagMode==="or"?"or":"and",a=n.browseFilter;return a&&a!=="all"&&Gi.has(a)&&!t.includes(a)&&t.push(a),{statuses:t,kinds:r,tags:s,tagMode:i}}function al(e=Me()){return e.statuses.length+e.kinds.length+e.tags.length}function mu(e){let t=e.trim();return t?/[\s()"]/u.test(t)?`tag:"${t.replaceAll('"',"")}"`:`tag:${t}`:""}function pr(e,t=Me()){let r=[],s=String(e||"").trim();if(s&&r.push(/\s+or\s+/iu.test(s)?`(${s})`:s),t.statuses.length){let i=t.statuses.map(a=>Gi.get(a)||"").filter(Boolean);i.length===1?r.push(i[0]):i.length>1&&r.push(`(${i.join(" OR ")})`)}if(t.kinds.length){let i=t.kinds.map(a=>il.get(a)||"").filter(Boolean);i.length===1?r.push(i[0]):i.length>1&&r.push(`(${i.join(" OR ")})`)}if(t.tags.length){let i=t.tags.map(mu).filter(Boolean);i.length===1?r.push(i[0]):i.length>1&&r.push(t.tagMode==="or"?`(${i.join(" OR ")})`:i.join(" "))}return r.join(" ")}function ol(e,t){if(t.statuses.length&&!t.statuses.some(s=>s==="paused"?e.status==="paused":s==="hold"?e.status==="hold":s==="blocked"?!!e.blocked:s==="leech"?(e.tags||[]).some(i=>i.raw==="leech"):s==="buried"?e.status==="buried":s==="new"?e.status==="new":s==="learning"?e.status==="learning":s==="review"?e.status==="review":s==="due"?!!(e.dueAt&&e.dueAt<=Date.now()):!1)||t.kinds.length&&!t.kinds.includes(e.kind||"cloze"))return!1;if(t.tags.length){let r=(e.tags||[]).map(a=>String(a.label||a.raw||"").toLowerCase()),s=a=>{let o=a.toLowerCase();return r.some(l=>l===o||l.startsWith(o+"/"))};if(!(t.tagMode==="or"?t.tags.some(s):t.tags.every(s)))return!1}return!0}function ll(e){let t=Me(),r=e.indexOf(":");if(r<=0)return;let s=e.slice(0,r),i=e.slice(r+1);s==="status"?(t.statuses=t.statuses.filter(a=>a!==i),n.browseFilter===i&&(n.browseFilter="all")):s==="kind"?t.kinds=t.kinds.filter(a=>a!==i):s==="tag"&&(t.tags=t.tags.filter(a=>a!==i)),n.browseFilterState=t}function cl(){n.browseFilter="all",n.browseFilterState=bu()}function dl(e=Me()){let t=[];for(let s of e.statuses){let i=pu.get(s)||s;t.push(`<button type="button" class="cb-filter-chip" data-cb-rm-filter="status:${m(s)}"><span>${m(i)}</span><span class="cb-chip-x" aria-hidden="true">×</span></button>`)}for(let s of e.kinds){let i=fu.get(s)||s;t.push(`<button type="button" class="cb-filter-chip" data-cb-rm-filter="kind:${m(s)}"><span>${m(i)}</span><span class="cb-chip-x" aria-hidden="true">×</span></button>`)}for(let s of e.tags)t.push(`<button type="button" class="cb-filter-chip is-tag" data-cb-rm-filter="tag:${m(s)}"><span>#${m(s)}</span><span class="cb-chip-x" aria-hidden="true">×</span></button>`);if(!t.length)return"";let r=e.tags.length>1?`<span class="cb-filter-mode-badge">标签:${e.tagMode==="or"?"任一":"全部"}</span>`:"";return`
+    <div class="cb-filter-strip" id="cb-filter-strip">
+<div class="cb-filter-chips">${t.join("")}${r}</div>
+<button type="button" class="cb-filter-clear" id="btn-cb-clear-filter">清除</button>
+</div>
+  `}async function yu(){if(typeof v.allTags=="function")try{let t=await v.allTags();if(Array.isArray(t?.tags))return t.tags.filter(r=>typeof r?.name=="string"&&r.name.trim()).map(r=>({name:r.name.trim(),count:Number(r.count||0)}))}catch{}let e=new Map;for(let t of n.browseCards||[])for(let r of t.tags||[]){let s=String(r?.raw||"");if(!s||s==="hold"||s==="buried")continue;let i=s==="leech"?"leech":String(r?.label||s);e.set(i,(e.get(i)||0)+1)}return[...e.entries()].map(([t,r])=>({name:t,count:r})).sort((t,r)=>r.count-t.count||t.name.localeCompare(r.name,"zh-Hans-CN"))}async function Ui(e,t="all"){let r=Me(),s=new Set(r.statuses),i=new Set(r.kinds),a=new Set(r.tags),o=r.tagMode,l="",c=await yu(),d=Y(`
+    <form class="batch-form cb-filter-form">
+<div class="anki-move-head">
+<div class="anki-move-title-wrap">
+          <strong>${t==="tags"?"按标签筛选":"筛选卡片"}</strong>
+</div>
+<button type="button" class="ab-btn" data-dialog-cancel title="关闭">${O("x",18)}</button>
+</div>
+<div class="cb-filter-scroll">
+        <section class="cb-filter-sec">
+<div class="cb-filter-sec-title">状态</div>
+<div class="cb-filter-grid" id="cb-filter-statuses">
+            ${Ji.map(([h,S])=>`
+              <button type="button" class="cb-filter-pill${s.has(h)?" is-checked":""}" data-f-status="${m(h)}" aria-pressed="${s.has(h)}">
+<span class="cb-pill-box">${s.has(h)?"✓":""}</span>
+<span>${m(S)}</span>
+</button>
+            `).join("")}
+          </div>
+        </section>
+        <section class="cb-filter-sec">
+<div class="cb-filter-sec-title">卡片类型</div>
+<div class="cb-filter-grid is-compact" id="cb-filter-kinds">
+            ${Wi.map(([h,S])=>`
+              <button type="button" class="cb-filter-pill${i.has(h)?" is-checked":""}" data-f-kind="${m(h)}" aria-pressed="${i.has(h)}">
+<span class="cb-pill-box">${i.has(h)?"✓":""}</span>
+<span>${m(S)}</span>
+</button>
+            `).join("")}
+          </div>
+        </section>
+        <section class="cb-filter-sec" id="cb-filter-tags-sec">
+<div class="cb-filter-sec-head">
+<span class="cb-filter-sec-title">标签</span>
+<div class="cb-tag-mode-group" role="group" aria-label="多标签匹配方式">
+<button type="button" class="cb-mini-toggle${o==="and"?" is-active":""}" data-tag-mode="and">全部满足</button>
+<button type="button" class="cb-mini-toggle${o==="or"?" is-active":""}" data-tag-mode="or">任一满足</button>
+</div>
+</div>
+<div class="anki-move-search-wrap">
+<span class="anki-move-search-icon" aria-hidden="true">${O("search",15)}</span>
+            <input type="search" id="cb-tag-filter-input" class="text-input anki-move-filter" placeholder="过滤标签…" autocomplete="off" />
+</div>
+<div class="cb-tag-list" id="cb-filter-tag-list"></div>
+        </section>
+</div>
+      <footer>
+<button type="button" class="btn-flat" id="btn-cb-filter-reset">清空全部</button>
+<div class="anki-move-foot-right">
+<button type="button" class="btn-flat" data-dialog-cancel>取消</button>
+<button type="submit" class="btn-flat is-primary" id="btn-cb-filter-confirm">确认筛选</button>
+</div>
+      </footer>
+    </form>
+  `);if(!d)return;d.id="browse-filter-dialog",d.classList.add("anki-move-dialog","cb-filter-dialog");let u=d.querySelector("form"),b=d.querySelector("#cb-tag-filter-input"),f=d.querySelector("#cb-filter-tag-list"),g=d.querySelector("#btn-cb-filter-confirm"),$=()=>{let h=s.size+i.size+a.size;g&&(g.textContent=h>0?`确认筛选 (${h})`:"确认筛选")},I=()=>{if(!f)return;let h=l.trim().toLowerCase(),S=[...c].sort((L,M)=>L.name.localeCompare(M.name,"zh-Hans-CN")),E=h?S.filter(L=>L.name.toLowerCase().includes(h)):S;if(!E.length){f.innerHTML=`<div class="anki-move-empty">${c.length?"没有匹配的标签":"当前资料库暂无标签"}</div>`;return}f.innerHTML=E.map(L=>{let M=a.has(L.name),P=L.name.split("/"),H=h?0:Math.min(P.length-1,4),N=h?L.name:H>0?P[P.length-1]:L.name,F=12+H*18;return`<button type="button" class="cb-tag-row${M?" is-checked":""}" style="padding-left:${F}px" data-f-tag="${m(L.name)}" aria-pressed="${M}">
+<span class="cb-tag-name">${H>0?'<span class="anki-move-branch">└</span>':""}${m(N)}</span>
+<span class="cb-tag-right">
+            ${L.count>0?`<span class="cb-tag-count">${L.count}</span>`:""}
+            <span class="cb-pill-box">${M?"✓":""}</span>
+</span>
+</button>`}).join(""),f.querySelectorAll("[data-f-tag]").forEach(L=>{L.onclick=()=>{let M=L.dataset.fTag||"";M&&(a.has(M)?a.delete(M):a.add(M),I(),$())}})},T=h=>[...d.querySelectorAll(h)],p=()=>{T("[data-f-status]").forEach(h=>{let S=h.dataset.fStatus||"",E=s.has(S);h.classList.toggle("is-checked",E),h.setAttribute("aria-pressed",String(E));let L=h.querySelector(".cb-pill-box");L&&(L.textContent=E?"✓":"")}),T("[data-f-kind]").forEach(h=>{let S=h.dataset.fKind||"",E=i.has(S);h.classList.toggle("is-checked",E),h.setAttribute("aria-pressed",String(E));let L=h.querySelector(".cb-pill-box");L&&(L.textContent=E?"✓":"")}),T("[data-tag-mode]").forEach(h=>{h.classList.toggle("is-active",h.dataset.tagMode===o)})};T("[data-f-status]").forEach(h=>{h.onclick=()=>{let S=h.dataset.fStatus||"";S&&(s.has(S)?s.delete(S):s.add(S),p(),$())}}),T("[data-f-kind]").forEach(h=>{h.onclick=()=>{let S=h.dataset.fKind||"";S&&(i.has(S)?i.delete(S):i.add(S),p(),$())}}),T("[data-tag-mode]").forEach(h=>{h.onclick=()=>{o=h.dataset.tagMode==="or"?"or":"and",p()}}),b&&(b.oninput=()=>{l=b.value,I()});let y=d.querySelector("#btn-cb-filter-reset");y&&(y.onclick=()=>{s.clear(),i.clear(),a.clear(),o="and",p(),I(),$()}),T("[data-dialog-cancel]").forEach(h=>{h.onclick=()=>d.close()}),u&&(u.onsubmit=h=>{h.preventDefault(),n.browseFilter="all",n.browseFilterState={statuses:[...s],kinds:[...i],tags:[...a],tagMode:o},d.close(),e()}),I(),$(),t==="tags"&&(d.querySelector("#cb-filter-tags-sec")?.scrollIntoView?.({block:"start"}),b?.focus())}var Wt=[],Yi="kn.browse.history.v1",ul="kn.browse.saved.v1",pl=12;function Xi(){if(typeof localStorage>"u")return[];try{let e=JSON.parse(localStorage.getItem(Yi)||"[]");return Array.isArray(e)?e.filter(t=>typeof t=="string"&&t.trim().length>0).slice(0,pl):[]}catch{return[]}}function fr(e){let t=e.trim();if(!t||typeof localStorage>"u")return;let r=[t,...Xi().filter(s=>s!==t)].slice(0,pl);try{localStorage.setItem(Yi,JSON.stringify(r))}catch{}}function gu(){if(!(typeof localStorage>"u"))try{localStorage.removeItem(Yi)}catch{}}function Ut(){if(typeof localStorage>"u")return[];try{let e=JSON.parse(localStorage.getItem(ul)||"[]");return Array.isArray(e)?e.filter(t=>!!(t&&typeof t.query=="string"&&t.query.trim())).map(t=>({name:String(t.name||t.query).trim(),query:t.query.trim()})).slice(0,30):[]}catch{return[]}}function br(e){if(!(typeof localStorage>"u"))try{localStorage.setItem(ul,JSON.stringify(e.slice(0,30)))}catch{}}function ys(e){let t=e.trim();return t?Ut().some(r=>r.query===t):!1}function hu(e){let t=e.trim();if(!t)return!1;let r=Ut();return r.some(s=>s.query===t)?(br(r.filter(s=>s.query!==t)),w("已从「我的搜索」移除"),!1):(br([{name:t,query:t},...r]),w("已保存到「我的搜索」"),!0)}function fl(){let e=Ut().slice(0,5),t=new Set(e.map(s=>s.query)),r=Xi().filter(s=>!t.has(s)).slice(0,5);return!e.length&&!r.length?"":`
+    <div class="cb-search-suggest" id="cb-search-suggest">
+      ${e.map(s=>`<button type="button" class="cb-suggest-chip is-saved" data-cb-pick-query="${m(s.query)}" title="${m(s.query)}">★ ${m(s.name)}</button>`).join("")}
+      ${r.map(s=>`<button type="button" class="cb-suggest-chip" data-cb-pick-query="${m(s)}">${m(s)}</button>`).join("")}
+      <button type="button" class="cb-suggest-manage" id="btn-cb-manage-saved">我的搜索</button>
+</div>
+  `}function bl(e){let t=Y(`
+    <form class="batch-form cb-saved-form">
+<div class="anki-move-head">
+<div class="anki-move-title-wrap">
+          <strong>我的搜索与历史</strong>
+          <small>点击任一项直接应用到当前搜索框</small>
+</div>
+<button type="button" class="ab-btn" data-dialog-cancel title="关闭">${O("x",18)}</button>
+</div>
+<div class="cb-saved-add-row">
+        <input type="text" id="cb-saved-name" class="text-input" placeholder="名称（可选）" autocomplete="off" />
+        <input type="text" id="cb-saved-query" class="text-input" placeholder="搜索表达式" value="${m(n.browseQuery||"")}" autocomplete="off" />
+<button type="button" class="btn-flat is-primary" id="btn-cb-saved-add">保存</button>
+</div>
+<div class="cb-saved-body" id="cb-saved-body"></div>
+      <footer>
+<button type="button" class="btn-flat" id="btn-cb-clear-history">清空历史</button>
+<button type="button" class="btn-flat" data-dialog-cancel>关闭</button>
+      </footer>
+    </form>
+  `);if(!t)return;t.id="browse-saved-dialog",t.classList.add("anki-move-dialog");let r=t.querySelector("#cb-saved-body"),s=t.querySelector("#cb-saved-name"),i=t.querySelector("#cb-saved-query"),a=()=>{if(!r)return;let c=Ut(),d=Xi();r.innerHTML=`
+      <div class="cb-filter-sec-title">已保存搜索</div>
+      ${c.length?c.map(u=>`
+        <div class="cb-saved-row">
+<button type="button" class="cb-saved-pick" data-pick-saved="${m(u.query)}">
+<span>★ ${m(u.name)}</span>
+            ${u.name!==u.query?`<small>${m(u.query)}</small>`:""}
+          </button>
+<button type="button" class="ab-btn" data-del-saved="${m(u.query)}" title="删除">${O("x",15)}</button>
+</div>
+      `).join(""):'<div class="anki-move-empty">暂无已保存搜索</div>'}
+      <div class="cb-filter-sec-title">最近搜索</div>
+      ${d.length?d.map(u=>`
+        <div class="cb-saved-row">
+<button type="button" class="cb-saved-pick" data-pick-saved="${m(u)}"><span>${m(u)}</span></button>
+<button type="button" class="ab-btn" data-pin-history="${m(u)}" title="保存为我的搜索">${O("star",15)}</button>
+</div>
+      `).join(""):'<div class="anki-move-empty">暂无搜索历史</div>'}
+    `,r.querySelectorAll("[data-pick-saved]").forEach(u=>{u.onclick=()=>{let b=u.dataset.pickSaved||"";t.close(),e(b)}}),r.querySelectorAll("[data-del-saved]").forEach(u=>{u.onclick=()=>{let b=u.dataset.delSaved||"";br(Ut().filter(f=>f.query!==b)),a()}}),r.querySelectorAll("[data-pin-history]").forEach(u=>{u.onclick=()=>{let b=u.dataset.pinHistory||"";b&&!ys(b)&&(br([{name:b,query:b},...Ut()]),a())}})};t.querySelectorAll("[data-dialog-cancel]").forEach(c=>{c.onclick=()=>t.close()});let o=t.querySelector("#btn-cb-saved-add");o&&(o.onclick=()=>{let c=(i?.value||"").trim();if(!c)return w("请输入搜索表达式");let d=(s?.value||"").trim()||c;br([{name:d,query:c},...Ut().filter(u=>u.query!==c)]),s&&(s.value=""),a()});let l=t.querySelector("#btn-cb-clear-history");l&&(l.onclick=()=>{gu(),a()}),a()}function ml(e,t,r){let s=async()=>{try{await ee(),x()}catch(l){w(String(l?.message||l))}};k.querySelector("#btn-cb-container")?.addEventListener("click",()=>{let l=n.browseScope||"todo";if(l==="all"){n.browsePopup=n.browsePopup==="scope"?null:"scope",x();return}let c=n.browseContainerId||"__all__",d=Wt.some(b=>b.scope===l)||c!=="__all__",u=async(b,f)=>{r();let g=b||"__all__";f&&g!==c&&(Wt.push({scope:l,containerId:c}),Wt.length>20&&Wt.shift()),n.browseContainerId=g,n.browseScope==="review"&&(n.browseDeckId=g),n.browseSelected&&n.browseSelected.clear(),x(),await s()};Za(b=>{u(b,!0)},()=>{let b="__all__";for(let f=Wt.length-1;f>=0;f-=1)if(Wt[f].scope===l){b=Wt.splice(f,1)[0].containerId;break}u(b,!1)},d)}),k.querySelector("#btn-cb-more-search")?.addEventListener("click",()=>{n.browsePopup="more",q()}),k.querySelector("#btn-cb-search")?.addEventListener("click",()=>{if(n.browseSearchOpen||n.browseQuery){if(!n.browseQuery){n.browseSearchOpen=!1,x();return}k.querySelector("#browse-search")?.focus();return}n.browseSearchOpen=!0,x(),k.querySelector("#browse-search")?.focus()}),k.querySelector("#btn-cb-search-close")?.addEventListener("click",async()=>{r();let l=!!n.browseQuery;n.browseSearchOpen=!1,n.browseQuery="",x(),l&&await s()});let i=k.querySelector("#browse-search"),a=k.querySelector("#btn-browse-search-clear"),o=k.querySelector("#btn-browse-search-save");i?.addEventListener("input",l=>{n.browseQuery=l.target.value,a&&(a.hidden=!n.browseQuery),o&&(o.hidden=!n.browseQuery.trim(),o.classList.toggle("is-saved",ys(n.browseQuery))),e()}),i?.addEventListener("keydown",l=>{l.key==="Enter"&&(l.preventDefault(),fr(n.browseQuery),t())}),i?.addEventListener("blur",()=>{n.browseQuery.trim()&&!n.browseError&&fr(n.browseQuery)}),o?.addEventListener("click",()=>{let l=hu(n.browseQuery);o.classList.toggle("is-saved",l),x(),k.querySelector("#browse-search")?.focus()}),a?.addEventListener("click",()=>{n.browseQuery="",i&&(i.value="",i.focus()),a.hidden=!0,o&&(o.hidden=!0),t()}),k.querySelectorAll("[data-cb-pick-query]").forEach(l=>{l.addEventListener("click",async()=>{let c=l.dataset.cbPickQuery||"";n.browseSearchOpen=!0,n.browseQuery=c,fr(c),x(),await t()})}),k.querySelector("#btn-cb-manage-saved")?.addEventListener("click",()=>{bl(async l=>{n.browseSearchOpen=!0,n.browseQuery=l,fr(l),x(),await t()})}),k.querySelector("#btn-cb-filter")?.addEventListener("click",()=>{n.browsePopup=null,Ui(s,"all")}),k.querySelectorAll("[data-cb-rm-filter]").forEach(l=>{l.addEventListener("click",async()=>{ll(l.dataset.cbRmFilter||""),await s()})}),k.querySelector("#btn-cb-clear-filter")?.addEventListener("click",async()=>{cl(),await s()})}function yl(){A.querySelector("#cb-more-tags")?.addEventListener("click",()=>{n.browsePopup=null,q(),Ui(async()=>{await ee(),x()},"tags")}),A.querySelector("#cb-more-saved")?.addEventListener("click",()=>{n.browsePopup=null,q(),bl(async e=>{n.browseSearchOpen=!0,n.browseQuery=e,fr(e),await ee(),x()})}),A.querySelector("#cb-more-select-all")?.addEventListener("click",()=>{n.browsePopup=null,n.browseSelectMode=!0,n.browseSelectAll=!0,n.browseExcluded=new Set,n.browseSelected&&n.browseSelected.clear(),x()}),A.querySelector("#cb-more-clear-sel")?.addEventListener("click",()=>{n.browsePopup=null,n.browseSelectAll=!1,n.browseExcluded=new Set,n.browseCollectProgress="",n.browseSelected&&n.browseSelected.clear(),x()}),A.querySelector("#cb-more-exit-select")?.addEventListener("click",()=>{n.browsePopup=null,n.browseSelectMode=!1,n.browseSelectAll=!1,n.browseExcluded=new Set,n.browsePendingIds=null,n.browseSelected&&n.browseSelected.clear(),x()})}function Ye(e,t,r){r("preserve")}async function Qi(){if(n.screen==="browse"){await ee(),x();return}n.screen==="todo"?await ae():n.screen==="system"?await oe():(n.screen==="decks"||n.screen==="overview")&&await Q()}async function ea(e,t=""){if(!e||typeof v.todoCardPreview!="function"||typeof v.gradeTreeTodo!="function"){w("当前环境不支持推送外待办评价");return}let r;try{r=await v.todoCardPreview(e)}catch(c){w(String(c instanceof Error?c.message:c));return}if(!r?.eligible){w("该卡片当前不可待办评价");return}let s=r.title||t||"待办评价",i=r.kind==="cloze",a=typeof r.readDays=="number"?` · ${r.readDays}天`:"",o=typeof r.laterDays=="number"?` · ${r.laterDays}天`:"",l=Y(`
+    <div class="dialog-title">待办评价 · ${m(s)}</div>
+<div class="dialog-list">
+<button type="button" class="menu-item" data-todo-eval="read">读完${m(a)}</button>
+<button type="button" class="menu-item" data-todo-eval="later">稍后${m(o)}</button>
+<button type="button" class="menu-item" data-todo-eval="soon">置于末尾</button>
+      ${i?'<button type="button" class="menu-item" data-todo-eval="enroll">加入复习</button>':'<button type="button" class="menu-item" data-todo-eval="dismiss">完成（移出待办）</button>'}
+      <div class="menu-sep"></div>
+<button type="button" class="menu-item" data-dialog-cancel>取消</button>
+</div>
+  `);l&&(l.classList.add("menu-dialog"),l.querySelector("[data-dialog-cancel]")?.addEventListener("click",()=>l.close()),l.querySelectorAll("[data-todo-eval]").forEach(c=>{let d=c;d.addEventListener("click",()=>{let u=d.dataset.todoEval||"";if(l.close(),!!u){if(u==="soon"){v.gradeTreeTodo({id:e,action:"soon"}).catch(()=>{}),w("单卡主动评价下无需置尾");return}if(u==="enroll"){Ye({title:s,kind:"cloze",state:{needsMemoryChoice:!!r.hasPriorMemory}},!0,async b=>{try{await v.setCardPaused(e,{enabled:!0,memoryMode:b}),await Qi(),w(b==="new"?"已重置并加入复习":"已加入复习")}catch(f){w(String(f instanceof Error?f.message:f))}});return}(async()=>{try{let b=await v.gradeTreeTodo({id:e,action:u});await Qi();let f=b?.held?"已加入留存判断":u==="read"?"已评价：读完":u==="later"?"已评价：稍后":"已完成待办",g=b?.eventId?String(b.eventId):"";w(f,g&&typeof v.undoTreeTodo=="function"?{actionLabel:"撤销",onAction:()=>{(async()=>{try{await v.undoTreeTodo(g),wl(e),await Qi(),w("已撤销")}catch($){w(String($ instanceof Error?$.message:$))}})()}}:{})}catch(b){w(String(b instanceof Error?b.message:b))}})()}})}))}async function vu(){let e=n.todoSnapshot?.item,t=e?.card||e;if(t?.id)try{let r=await v.cardDetail(t.id);Ye(r?.card||t,!0,async s=>{try{await v.setCardPaused(t.id,{enabled:!0,memoryMode:s}),w(s==="new"?"已重置并加入复习":"已加入复习"),Pe(n.todoFolderId||"__all__")}catch(i){w(String(i instanceof Error?i.message:i))}})}catch(r){w(String(r instanceof Error?r.message:r))}}function gl(e,t){e.querySelector("#todo-menu-dismiss")?.addEventListener("click",()=>{n.todoOverflowOpen=!1,t()}),e.querySelector("#todo-menu-enroll")?.addEventListener("click",()=>{n.todoOverflowOpen=!1,vu()}),e.querySelector("#todo-menu-hold")?.addEventListener("click",async()=>{n.todoOverflowOpen=!1;let r=n.todoSnapshot?.item,s=r?.card||r;if(s?.id)try{await v.setHold({id:s.id,hold:!0}),vl(s.id),await ae().catch(()=>{}),w("已标记留存判断"),Pe(n.todoFolderId||"__all__")}catch(i){w(String(i instanceof Error?i.message:i))}})}function hl(e,t=""){let r=[...new Set(e.filter(Boolean))];if(r.length){if(r.length===1){ea(r[0],t);return}Pe("__all__",r)}}var ta;function Sl(e){if(ta?.disconnect(),!e.length||CSS.supports("field-sizing","content"))return;let t=new WeakMap;function r(s){let i=s.closest(".scroll-area"),a=i.scrollTop;s.style.height="auto",s.style.height=s.scrollHeight+s.offsetHeight-s.clientHeight+"px",i.scrollTop=a}ta=new ResizeObserver(s=>{for(let{target:i,contentRect:a}of s)t.get(i)!==a.width&&(t.set(i,a.width),r(i))});for(let s of e)r(s),s.addEventListener("input",()=>r(s)),ta.observe(s)}function wu(e,t=!1){let r=document.createElement("dialog");return r.className=t?"library-dialog lib-popup":"library-dialog",r.innerHTML=e,r.onclose=()=>r.remove(),r.onclick=s=>{if(s.target!==r)return;let i=r.getBoundingClientRect();(s.clientX<i.left||s.clientX>i.right||s.clientY<i.top||s.clientY>i.bottom)&&r.close()},document.body.append(r),r.showModal(),r}function kl(e,t){if(!e?.id)return;n.viewOverflowOpen=!1,q();let r=t!==void 0?t:n.screen==="review"?n.snapshot?.sessionId:void 0,s=[{value:"topic",label:"主题卡"},{value:"material",label:"提取卡"},{value:"cloze",label:"检测卡"}],i=s.find(u=>u.value!==e.kind)?.value||"topic",a=e.kind==="cloze"&&!!e.answer,o=Y(`
+    <form class="kind-change-form">
+      <strong>转换卡片类型</strong>
+      ${a?"<small>转为主题卡或提取卡时，答案将合并到正文末尾。</small>":""}
+      <div class="kind-choice-list">
+        ${s.map(u=>{let b=u.value===e.kind,f=!b&&u.value===i;return`
+            <label class="kind-choice-item${b?" is-disabled":""}">
+              <input type="radio" name="kind" value="${u.value}"${b?" disabled":""}${f?" checked":""} />
+<span>${u.label}${b?" (当前)":""}</span>
+</label>
+          `}).join("")}
+      </div>
+<div role="alert"></div>
+      <footer>
+<button type="button" class="btn-flat" data-dialog-cancel>取消</button>
+<button type="submit" class="btn-flat is-primary">确认转换</button>
+      </footer>
+    </form>
+  `),l=o.querySelector("form"),c=o.querySelector('[role="alert"]'),d=o.querySelector('button[type="submit"]');o.querySelector("[data-dialog-cancel]").onclick=()=>o.close(),l.onsubmit=async u=>{u.preventDefault();let b=o.querySelector('input[name="kind"]:checked')?.value;if(!b||b===e.kind){c.textContent="请选择目标类型";return}if(!d.disabled){d.disabled=!0,c.textContent="";try{let f=await v.changeCardKind(e.id,b,r?{sessionId:r}:{});f?.card&&(n.cardView?.id===e.id&&(n.cardView=f.card),n.splitCard?.id===e.id&&(n.splitCard=f.card),n.memorySheet?.cardId===e.id&&(n.memorySheet.cardKind=f.card.kind)),f?.snapshot&&(n.snapshot=f.snapshot);let[g,$,I]=await Promise.allSettled([v.todoTree?v.todoTree():Promise.resolve(null),v.decks?v.decks():Promise.resolve(null),v.systemTree?v.systemTree():Promise.resolve(null)]);g.status==="fulfilled"&&g.value&&(n.todoData=g.value),$.status==="fulfilled"&&$.value&&(n.deckData=$.value),I.status==="fulfilled"&&I.value&&(n.systemData=I.value),n.screen==="browse"&&await ee().catch(()=>{}),o.close(),w("已转换卡片类型"),x()}catch(f){let g=String(f?.message||f);c.textContent=g,w(g),d.disabled=!1}}}}async function mr(e,t,r){let s=n.memorySheet?.cardId===e?n.memorySheet.collapsed:null;await Le(e,t,r),s&&n.memorySheet?.cardId===e&&(n.memorySheet.collapsed=s,q())}function Su(e,t,r=""){if(!window.KasaneriNative?.manageLibrary)throw Error("请更新资料库管理组件。");let s=JSON.parse(window.KasaneriNative.manageLibrary(e,t,r));if(s.error)throw Error(s.error);return s}function ku(){let e=1,t=[...n.libraries.items,...n.libraries.removed||[]].map(r=>r.path);for(;t.includes("应用存储/资料库/Study-"+e);)e++;return e}var yr,gs=null;async function ks(){n.snapshot=null,n.todoSnapshot=null,n.studySettings=null,n.cardView=null,n.cardEdit=null,n.splitCard=null,n.splitCardId=null,n.browseSelected&&n.browseSelected.clear(),n.screen==="review"?n.screen="decks":n.screen==="todo-study"&&(n.screen="todo");let[e,t,r]=await Promise.allSettled([v.todoTree?v.todoTree():Promise.resolve(null),v.decks?v.decks():Promise.resolve(null),v.systemTree?v.systemTree():Promise.resolve(null)]);e.status==="fulfilled"&&e.value&&(n.todoData=e.value),t.status==="fulfilled"&&t.value&&(n.deckData=t.value),r.status==="fulfilled"&&r.value&&(n.systemData=r.value),n.screen==="browse"&&await ee().catch(()=>{}),x()}function Jt(e){let t=typeof window<"u"?window.KasaneriTransfer:void 0;return typeof t?.start=="function"&&(e==="export"||typeof t.confirm=="function")}function ur(e){if(yr||!Jt(e?"export":"import"))return;gs="backup";let t=yr=Y('<div role="status"></div>');t.querySelector("[role=status]").textContent=e?"正在导出资料库…":"正在读取资料库…",t.setAttribute("aria-busy","true"),t.oncancel=s=>{t.hasAttribute("aria-busy")&&s.preventDefault()};let r=t.onclick;t.onclick=s=>{t.hasAttribute("aria-busy")||r(s)},t.addEventListener("close",()=>{yr===t&&(yr=null,gs==="backup"&&(gs=null,window.KasaneriTransfer?.discard?.()))});try{if(window.KasaneriTransfer.start(e)===!1)throw Error("备份请求未受理，请稍后重试。")}catch(s){gs=null,t.removeAttribute("aria-busy"),t.close(),w(s instanceof Error?s.message:"无法启动备份，请重试。")}}window.__knTransferResult=async e=>{if(!e||typeof e!="object")return;let t=yr;if(!t?.open){e.error&&w(e.error);return}if(e.createdId){if(t.close(),e.restored){await le(),q(),w("已恢复为独立新库，当前资料库保持不变");return}try{let r=await v.switchLibrary(e.createdId);await Et(e.createdId,r.name,r.tree,r.libraries),w("已导入为独立新库")}catch(r){w("新库已创建，请从列表重新打开。"+r.message),await le(),q()}return}if(t.removeAttribute("aria-busy"),e.error&&t.querySelector("form")){t.querySelectorAll("input,button").forEach(i=>i.disabled=!1);let r=t.querySelector("[data-reset]"),s=r&&!r.hidden;s&&r.click(),t.querySelector("[role=alert]").textContent=e.error+(s?" 请重新选择目标文件夹。":""),t.querySelector("[type=submit]").textContent="导入";return}if(e.cancel||e.error||e.exported){t.close(),e.cancel||w(e.error||"已导出并校验 .kn 文件");return}vs("import",e,t)};window.__knFolderChosen=e=>{let t=C.chosenFolder;C.chosenFolder=null,t&&t(e)};function vs(e,t,r){let s=e==="import",i=e==="create"||s,a=e==="attach",o=typeof window.KasaneriNative?.storageSession=="function",l=!!window.KasaneriFolders&&(i||a),c=n.libraries.removed||[],d={import:"导入为独立新库",create:"新建资料库",rename:"重命名资料库",move:"移动资料库",attach:"打开已有资料库"}[e],u=ku(),b=`<form>
+    <strong>${d}</strong>
+    ${s?`<small>${t.count} 张卡片 · ${t.assets} 个附件${t.hiddenCount?" · 回收站 "+t.hiddenCount+" 项":""}。原库保持不变，新库不继承同步设置。</small>`:""}
+    ${s&&t.desktop?`<small>桌面资料库 · ${t.readings} 条阅读记录 · ${t.reviews} 条复习记录。仅导入当前内容和学习记录。历史存档、快照和冲突副本仍在原文件中，请保留原文件。</small>`:""}
+    ${s&&t.referencesOnly?"<small>目录文件仅保存附件引用，本机需要已有对应附件。</small>":""}
+    ${i||e==="rename"?`<label>资料库名称<input name="label" class="text-input" maxlength="80" required value="${m(t?.name||"")}"></label>`:""}
+    ${i&&!o||e==="move"?`<label>资料库路径<small>应用存储/资料库/</small>
+      <input name="folder" required class="text-input" list="library-folders" value="Study-${u}">
+      <datalist id="library-folders">${(n.libraries.folders||[]).map(T=>`<option value="${m(T)}"></option>`).join("")}</datalist></label>`:""}
+    ${a&&c.length?`<label>已移除的资料库<select class="text-input" name="target">${n.libraries.removed.map(T=>`<option value="${m(T.id)}">${m(T.name)} · ${m(T.path)}</option>`).join("")}</select></label>`:""}
+    ${l?`<div class="lib-location">
+<button type="button" class="btn-flat" data-pick>选择文件夹</button>
+<button type="button" class="btn-flat" data-reset hidden>${i?"使用应用存储":"返回列表"}</button>
+      <small data-info>${i?"可选设备上的空文件夹。卡片和学习记录存到所选位置，附件由 KN 私有保存。换机或卸载前请导出含附件的备份。":"选择已有的 KN 资料库文件夹。换设备时，请用含附件的安卓备份。"}</small>
+</div>`:""}
+    <div role="alert"></div>
+    <footer><button type="button" class="btn-flat">取消</button><button type="submit" class="lib-create-btn">${s?"导入":i?"创建":a?"打开":"保存"}</button></footer>
+  </form>`,f=r||Y(b);r&&(f.innerHTML=b);let g="",$=!1;if(l){let M=function(P){f.open&&(T.disabled=!1,L.textContent=P.error||"",P.ticket&&(g=P.ticket,$=!1,y&&(y.disabled=!0,y.closest("label").hidden=!0),p.hidden=!y,E.disabled=!1,h.textContent=P.path+(i?" · 卡片和学习记录保存在这里，附件留在 KN 内。":"")))};var I=M;let T=f.querySelector("[data-pick]"),p=f.querySelector("[data-reset]"),y=f.querySelector("[name=folder],[name=target]"),h=f.querySelector("[data-info]"),S=h.textContent,E=f.querySelector("[type=submit]"),L=f.querySelector("[role=alert]");p.onclick=()=>{g="",$=!1,p.hidden=!0,y&&(y.disabled=!1,y.closest("label").hidden=!1),h.textContent=S,L.textContent="",E.disabled=a&&!y},p.onclick(),T.onclick=()=>{T.disabled=!0,C.chosenFolder=M,window.KasaneriFolders.choose()},f.addEventListener("close",()=>{C.chosenFolder===M&&(C.chosenFolder=null)})}f.querySelector("footer button").onclick=()=>f.close(),f.querySelector("form").onsubmit=async T=>{T.preventDefault();let p=f.querySelector("[type=submit]");if(p.disabled)return;p.disabled=!0;let y=new FormData(T.currentTarget),h=String(y.get("label")||"").trim(),S=h&&(i||e==="rename")?qr(h,n.libraries.items.filter(L=>e!=="rename"||L.id!==t.id).map(L=>L.name)):h,E=String(y.get("folder")||"").trim();try{if(y.has("label")&&!S)throw Error("资料库名称不能为空");if(!g&&y.has("folder")&&!E)throw Error("请选择资料库路径");if(s){f.setAttribute("aria-busy","true"),f.querySelector("[role=alert]").textContent="",p.textContent="导入中…",f.querySelectorAll("input,button").forEach(L=>L.disabled=!0),window.KasaneriTransfer.confirm(S,E,g);return}if(i||a){let L;if(g){if(L=JSON.parse(window.KasaneriFolders.applySelection(g,i?"create":"open",S)),L.error)throw g="",$=!0,Error(L.error)}else i?L=te("create",o?"":E,S):L=te("attach",String(y.get("target")||""));let M=L.createdId||String(y.get("target")||""),P=await v.switchLibrary(M);await Et(M,P.name,P.tree,P.libraries)}else e==="rename"?await v.renameLibrary(t.id,S):te("move",t.id,E),await le(),q();f.close()}catch(L){if(s)return window.__knTransferResult({error:L.message});f.querySelector("[role=alert]").textContent=L.message,p.disabled=$||a&&!g&&!c.length}}}window.__knLocalRecoveryReady=()=>!!(n.librarySheetOpen&&!n.busy&&!C.pendingAttachment&&!n.cardEdit&&!n.createSheet&&!document.querySelector("dialog[open]")&&n.screen!=="review"&&n.screen!=="todo-study"&&!document.getElementById("discard-edit"));function $u(e){let{items:t}=te("fileList",e.id),r=Y(`<strong>单文件快照 · ${m(e.name)}</strong>
+    <small>正文、答案和附件引用仅在本机保留。</small>
+<div class="kn-history"></div><div role="alert"></div>
+    <footer><button class="btn-flat">关闭</button></footer>`);r.querySelector("footer button").onclick=()=>r.close();let s=r.querySelector(".kn-history");t.length||(s.textContent="保留期内没有可恢复的快照。");let i=new Map;for(let a of t)i.has(a.nodeId)||i.set(a.nodeId,[]),i.get(a.nodeId).push(a);for(let a of i.values()){let o=document.createElement("details");o.innerHTML=`<summary>${m(a[0].title||"未命名")}（${a.length}）</summary>`,s.append(o);for(let l of a){let c=new Date(l.createdAt).toLocaleString(),d=document.createElement("div");d.innerHTML=`<div><time>${m(c)}</time><small>${m(l.preview||"（空白）")}</small></div>
+<button class="btn-flat">比较并恢复</button>`,o.append(d),d.querySelector("button").onclick=()=>{try{let u=JSON.stringify({id:l.id,nodeId:l.nodeId,revision:l.revision}),b=te("fileCompare",e.id,u),f=($,I)=>`<strong>${m($)}</strong><small>正文</small><pre>${m(I.content||"（空白）")}</pre>
+            <small>答案</small><pre>${m(I.answer||"（空白）")}</pre>`,g=Y(`<strong>${m(l.title||"未命名")}</strong>
+<div class="kn-history">${f("当前版本",b.current)}${f(c,b.selected)}</div>
+            <small>${b.same?"内容相同，无需恢复。":"恢复此版本的正文和答案？标题、标签和学习进度保持不变。"}</small>
+<div role="alert"></div><footer><button class="btn-flat">取消</button>
+            ${b.same?"":'<button class="lib-create-btn" data-restore>确认恢复</button>'}</footer>`);g.querySelector("footer .btn-flat").onclick=()=>g.close(),g.querySelector("[data-restore]")?.addEventListener("click",async()=>{try{if(n.busy||C.pendingAttachment||n.cardEdit||n.createSheet||n.screen==="review"||n.screen==="todo-study"||document.getElementById("discard-edit"))throw Error("请先保存草稿并结束学习或其他操作。");te("fileRestore",e.id,u)}catch($){g.querySelector("[role=alert]").textContent=$.message;return}g.close(),r.close(),n.librarySheetOpen=!1;try{await v.reloadSnapshot(),await ks(),w("已恢复正文和答案")}catch{w("已保存，请重新打开资料库。")}})}catch(u){r.querySelector("[role=alert]").textContent=u.message}}}}}function $l(e){let t=Number(e||0);return t<1024?t+" B":t<1048576?(t/1024).toFixed(1)+" KiB":(t/1048576).toFixed(1)+" MiB"}function $s(e,t=!1){let r=te(t?"assetRetry":"assetUsage",e.id),s=$l(r.bytes),i=Array.isArray(r.items)?r.items:[],a="size",o=Y(`<strong>附件管理 · ${m(e.name)}</strong>
+<div>本机可读 ${r.originals+r.cached} 个 · ${s}</div>
+    <small>原件 ${r.originals} 个，下载缓存 ${r.cached} 个。按当前库引用去重，共用文件只计一次。</small>
+<div>卡片引用 ${r.live} 个 · 仅回收站引用 ${r.trashOnly} 个 · 缺失 ${r.missing.length} 个</div>
+    ${i.length?`<div class="lib-asset-tabs" role="tablist">
+<button type="button" class="lib-asset-tab active" data-asset-sort="size">按体积 (${i.length})</button>
+<button type="button" class="lib-asset-tab" data-asset-sort="refs">按引用</button>
+<button type="button" class="lib-asset-tab" data-asset-sort="images">仅图片 (${i.filter(u=>u.kind==="image").length})</button>
+</div>
+<div class="lib-asset-list"></div>`:""}
+    ${r.missing.length?'<details><summary>查看缺失附件 ID</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:20vh;overflow:auto"></pre></details>':""}
+    <small>${r.independent?"待核对的原件清理任务 "+r.pending+" 项。仅重试已登记的任务，仍有引用或无法核实时保留文件。":"同步库的下载缓存由同步时自动核对。"}</small>
+    <footer><button type="button" class="btn-flat" data-close>关闭</button>
+<button type="button" class="btn-flat" data-refresh>刷新</button>
+    ${r.independent&&r.pending?'<button type="button" class="lib-create-btn" data-retry>重试清理</button>':""}</footer>`);r.missing.length&&(o.querySelector("pre").textContent=r.missing.join(`
+`));let l=o.querySelector(".lib-asset-list");function c(){if(!l)return;let u=i.slice();if(a==="images"&&(u=u.filter(b=>b.kind==="image")),a==="refs"?u.sort((b,f)=>(f.cards?.length||0)-(b.cards?.length||0)||(f.bytes||0)-(b.bytes||0)):u.sort((b,f)=>(f.bytes||0)-(b.bytes||0)),l.innerHTML="",!u.length){l.innerHTML='<div class="lib-asset-empty">暂无匹配的附件</div>';return}for(let b of u){let f=document.createElement("div");f.className="lib-asset-row";let g=b.kind==="image"&&b.source!=="missing"?`<img class="lib-asset-thumb" src="https://card-images.invalid/${m(b.id)}" alt="${m(b.name)}" loading="lazy">`:`<div class="lib-asset-thumb is-file">${m(b.kind==="video"?"视频":b.kind==="audio"?"音频":b.source==="missing"?"缺失":"文件")}</div>`,$=Array.isArray(b.cards)?b.cards.length:0,I=b.source==="missing"?'<span class="lib-asset-badge is-warn">缺失</span>':b.trashOnly?'<span class="lib-asset-badge is-muted">仅回收站</span>':`<span class="lib-asset-badge">引用 ${$} 张卡</span>`;f.innerHTML=`${g}<div class="lib-asset-meta">
+<div class="lib-asset-name">${m(b.name||b.id.slice(0,12))}</div>
+<div class="lib-asset-sub">${$l(b.bytes)} · ${I}</div>
+        ${$?`<div class="lib-asset-refs">${b.cards.slice(0,4).map(p=>`<button type="button" class="lib-asset-ref-chip" data-jump-card="${m(p.id)}">${m(p.title||"无标题")}</button>`).join("")}${$>4?`<span class="lib-asset-more">+${$-4}</span>`:""}</div>`:""}
+      </div>`;let T=f.querySelector("img.lib-asset-thumb");T&&(T.onclick=()=>As(T,b.name)),f.querySelectorAll("[data-jump-card]").forEach(p=>{p.onclick=()=>{let y=p.getAttribute("data-jump-card");o.close(),n.librarySheetOpen=!1,y&&ye(y)}}),l.append(f)}}c(),o.querySelectorAll("[data-asset-sort]").forEach(u=>{u.onclick=()=>{a=u.getAttribute("data-asset-sort")||"size",o.querySelectorAll("[data-asset-sort]").forEach(b=>b.classList.toggle("active",b===u)),c()}}),o.querySelector("[data-close]").onclick=()=>o.close();function d(u){try{$s(e,u),o.close()}catch(b){w(b.message)}}o.querySelector("[data-refresh]").onclick=()=>d(!1),o.querySelector("[data-retry]")?.addEventListener("click",()=>{let u=Y('<strong>重试清理原件？</strong><small>仅删除已登记、身份与内容未变且没有引用的原件。删除后无法撤销。</small><footer><button class="btn-flat">取消</button><button class="lib-create-btn">确认清理</button></footer>');u.querySelector(".btn-flat").onclick=()=>u.close(),u.querySelector(".lib-create-btn").onclick=()=>{u.close(),d(!0)}})}function xu(e,t){let r=Y('<strong>同步库回收站</strong><small>仅显示上次桌面回溯后本机已核对的删除记录。还原需要连接桌面。整枝请从删除根还原。缺少原版本的项目请在桌面处理。</small><div class="lib-trash-list"></div><div role="alert"></div><footer><button type="button" class="btn-flat">关闭</button></footer>');r.querySelector("footer button").onclick=()=>r.close();let s=r.querySelector(".lib-trash-list");t.length||(s.textContent="本机没有已核对的删除记录，请在桌面查看回收站。");for(let i of t){let a=document.createElement("div");a.innerHTML='<div><span></span><small></small></div><button class="btn-flat">还原</button>';let o=i.title||"无标题";a.querySelector("span").textContent=o,a.querySelector("small").textContent=new Date(i.deletedAt).toLocaleString(),s.append(a);let l=a.querySelector("button");if(!i.canRestore){l.disabled=!0,l.textContent="桌面处理";continue}let c=i.batch?"整枝（共 "+i.count+" 项）":"这张卡片";i.batch&&(l.textContent="还原"+c),l.onclick=()=>Se("还原「"+o+"」？","桌面将还原"+c+"，随后同步到本机。若连接中断，请先同步以核对结果。","还原并同步",!1,async()=>{let d=r.querySelector("[role=alert]");if(n.busy||n.cardEdit||n.createSheet||C.pendingAttachment||n.screen==="review"||n.screen==="todo-study"){d.textContent="请先结束学习或编辑，再还原卡片。";return}l.disabled=!0;try{te("boundRestore",e.id,JSON.stringify({id:i.id,version:i.version,deletedAt:i.deletedAt,batch:i.batch}))}catch(u){l.disabled=!1,d.textContent=u.message+" 若连接中断，请同步核对结果。";return}r.close(),n.librarySheetOpen=!1;try{await v.reloadSnapshot(),await ks(),w("已还原「"+o+"」")}catch{location.reload()}})}}function Il(e){let{items:t,days:r,bound:s}=te("trashList",e.id);if(s)return xu(e,t);let i=Y('<strong>回收站</strong><small></small><div class="lib-retention"><label>保留天数<input class="text-input" type="number" min="7" max="3650" step="1" required></label><button class="btn-flat" data-trash-save>保存</button><button class="btn-flat" data-trash-clean>立即清理</button></div><small>保留 7 至 3650 天。启动时及每 6 小时检查，过期内容将永久删除。</small><div class="lib-trash-list"></div><footer><button type="button" class="btn-flat">关闭</button></footer>');i.querySelector("footer button").onclick=()=>i.close(),i.querySelector("small").textContent=t.length?"共 "+t.length+" 项，按删除时间排列":"回收站是空的";let a=i.querySelector("input");a.value=String(r);let o=r,l=!1,c=async(f,g)=>{if(!l){l=!0;try{let $=await window.KasaneriOfflineApi.trashMaintenance(f,g,e.id);f==="trashDays"?(o=$.days,w("保留天数已保存")):(i.close(),Il(e),w("已永久删除 "+$.purged+" 项"))}catch($){w($.message)}finally{l=!1}}};i.querySelector("[data-trash-save]").onclick=()=>a.checkValidity()?c("trashDays",String(a.valueAsNumber)):w("请输入 7 到 3650 之间的整数"),i.querySelector("[data-trash-clean]").onclick=()=>a.valueAsNumber!==o?w("请先保存保留天数"):Se("立即清理回收站？","永久删除已满 "+o+" 天的项目及下级，无法撤销。","立即清理",!0,()=>c("trashCleanup",""));let d=i.querySelector(".lib-trash-list"),u={folder:"文件夹",topic:"主题卡",cloze:"检测卡",material:"提取卡"},b=async f=>{i.close();try{let g=await v.switchLibrary(e.id);await Et(e.id,g.name,g.tree,g.libraries),w(f)}catch{location.reload()}};for(let f of t){let g=document.createElement("div");g.innerHTML='<div><span></span><small></small></div><button type="button" class="btn-flat">还原</button>';let $=f.title||"无标题";g.querySelector("span").textContent=$,g.querySelector("small").textContent=(u[f.kind]||"卡片")+" · "+new Date(f.deletedAt).toLocaleString("zh-CN",{hour12:!1});let I=g.querySelector("button");if(I.setAttribute("aria-label","还原"+$),I.onclick=()=>Se("还原「"+$+"」？","同批删除的下级项目也会还原。上级仍在回收站时，此项将回到默认目录。","还原",!1,async()=>{try{te("trashRestore",e.id,f.id)}catch(T){w(T.message);return}await b("已还原「"+$+"」")}),typeof f.batchRootId=="string"&&f.batchRootId&&Number.isSafeInteger(f.batchStamp)&&f.batchStamp>=0){let T=document.createElement("button");T.type="button",T.className="btn-flat",T.textContent="按批次恢复",T.setAttribute("aria-label","按批次恢复"+$),T.onclick=()=>Se("按批次恢复「"+$+"」？","同一次清空移入回收站的项目会一并恢复原有层级。","按批次恢复",!1,async()=>{try{te("trashRestore",e.id,JSON.stringify({id:f.batchRootId,batchStamp:f.batchStamp}))}catch(p){w(p.message);return}await b("已按批次恢复")}),g.append(T)}if(f.id!=="folder:unfiled"){let T=document.createElement("button");T.type="button",T.className="btn-flat danger",T.textContent="彻底删除",T.setAttribute("aria-label","彻底删除"+$),T.onclick=()=>Se("彻底删除「"+$+"」？","此项、仍在回收站的下级以及相关学习记录将被永久删除，无法撤销。","彻底删除",!0,()=>c("trashPurge",JSON.stringify({id:f.id,deletedAt:f.deletedAt}))),g.append(T)}d.append(g)}}function Eu(e,t){if(!t)return;let r=t.id===n.libraries.activeId,s=(o,l,c,d=!1)=>`<button type="button" data-command="${o}" class="${d?"danger":""}">${O(l)}${c}</button>`,i=Y((r?"":s("open","folder","打开此资料库")+"<hr>")+s("copy","copy","复制资料库 ID")+"<hr>"+s("rename","pencil","重命名资料库")+(t.external&&window.KasaneriFolders?s("show","folder","在文件管理器中显示"):"")+(r&&Jt("export")?s("export","download","导出安卓备份（含附件）…"):"")+(r&&window.KasaneriRecovery?.canRecoverLocal?.(t.id)?s("localRecovery","sync","本机回退…"):"")+(r&&window.KasaneriNative?.manageLibrary?s("retention","folder","历史保留范围"):"")+(r&&window.KasaneriNative?.manageLibrary?s("fileList","copy","单文件快照"):"")+(r&&window.KasaneriNative?.manageLibrary?s("assetUsage","folder","附件管理"):"")+(r&&window.KasaneriNative?.manageLibrary?s("trashList","trash","回收站"):"")+(t.pending?s("retry","sync","重试写入文件夹"):"")+(!r&&!t.external?s("move","move","移动资料库"):"")+"<hr>"+s("sync","sync",r?"同步管理":"切换并管理同步")+(r?"":"<hr>"+s("detach","x","从列表移除",!0)+(t.external?"":s("delete","trash","彻底删除资料库",!0))),!0);function a(){let o=e.getBoundingClientRect(),l=o.right+i.offsetWidth+8<=innerWidth?o.right:o.right-i.offsetWidth;i.style.left=Math.max(8,Math.min(l,innerWidth-i.offsetWidth-8))+"px";let d=innerHeight-o.bottom<i.offsetHeight+8&&o.top>=i.offsetHeight+8?o.top-i.offsetHeight:o.bottom;i.style.top=Math.max(8,Math.min(d,innerHeight-i.offsetHeight-8))+"px"}a(),window.addEventListener("resize",a),i.addEventListener("close",()=>window.removeEventListener("resize",a),{once:!0}),i.querySelectorAll("button").forEach(o=>o.onclick=async()=>{let l=o.dataset.command;i.close();try{if(l==="open"){let c=await v.switchLibrary(t.id);await Et(t.id,c.name,c.tree,c.libraries);return}if(l==="copy"){let c=te("identity",t.id).id;if(!c)throw Error("未取得资料库 ID");if(navigator.clipboard?.writeText)await navigator.clipboard.writeText(c);else{let d=document.createElement("textarea");d.value=c,document.body.append(d);try{if(d.select(),!document.execCommand("copy"))throw Error("复制失败")}finally{d.remove()}}w("已复制资料库 ID")}else if(l==="export"){let c=Y(`<strong>导出安卓备份</strong>
+          <small>备份包含卡片、学习记录和附件原件。能访问备份文件的人也能读取这些内容，请妥善选择保存位置。</small>
+          <small>不含设备配对、同步口令和待发送记录。</small>
+          <footer><button type="button" class="btn-flat">取消</button>
+<button type="button" class="lib-create-btn" data-export>选择保存位置</button></footer>`);c.querySelector(".btn-flat").onclick=()=>c.close(),c.querySelector("[data-export]").onclick=()=>{c.close(),ur(t.id)}}else if(l==="localRecovery")window.KasaneriRecovery.recoverLocal(t.id);else if(l==="retention")Dr(t.id);else if(l==="fileList")$u(t);else if(l==="assetUsage")$s(t);else if(l==="trashList")Il(t);else if(l==="show")window.KasaneriFolders.show(t.id);else if(l==="retry")te("retry",t.id),await le(),q(),w("文件夹已更新");else if(l==="sync"){if(!r){let c=await v.switchLibrary(t.id);await Et(t.id,c.name,c.tree,c.libraries)}n.librarySheetOpen=!1,await cr()}else if(l==="rename"||l==="move")vs(l,t);else if(l==="detach"||l==="delete"){let c=l==="detach";Se((c?"从列表移除":"彻底删除资料库")+"「"+t.name+"」",c?"本地文件保留，可通过「打开已有资料库」重新登记。":"将永久删除该资料库的卡片、历史和本地数据库文件。此操作不可撤销。",c?"从列表移除":"确认删除",!0,async()=>{try{c?te("detach",t.id):await v.deleteLibrary(t.id),await le(),q(),w(c?"已从列表移除":"已删除资料库")}catch(d){w(d.message)}})}}catch(c){w(c.message)}})}function Ll(){if(A.querySelectorAll("[data-close-overlay]").forEach(p=>{p.addEventListener("click",()=>{let y=p.getAttribute("data-close-overlay");if(y==="createPlan"&&(n.createPlan=null),y==="movePlan"&&(n.movePlan=null),y==="memAddPlan"&&(n.memAddPlan=null),y==="drawer"&&(n.drawerOpen=!1,n.libraryMenuOpen=!1),y==="browsePopup"&&(n.browsePopup=null),y==="overflow"&&(n.overflowOpen=!1),y==="todoOverflow"&&(n.todoOverflowOpen=!1),y==="viewOverflow"&&(n.viewOverflowOpen=!1),y==="editOverflow"&&(n.editOverflowOpen=!1),y==="again"&&(n.againSheet=null),y==="memory"&&(n.memorySheet=null),y==="outlineSheet"&&(n.outlineSheet=null),y==="library"&&(n.librarySheetOpen=!1),y==="createSheet"||y==="cardEdit")return Qn(y);if(y==="zoneNodeMenu"&&(n.zoneNodeMenu=null),y==="cardNodeMenu"&&(n.cardNodeMenu=null),y==="treeBlankMenu"&&(n.treeBlankMenu=null),y==="renameSheet"&&(n.renameSheet=null),y==="childSheet"&&(n.childSheet=null),y==="removeSheet"&&(n.removeSheet=null),y==="cardView")return mn();y==="splitOverflow"&&(n.splitOverflowOpen=!1),y==="hlFilter"&&(n.hlFilterOpen=!1),y==="hlDisambigSheet"&&(n.hlDisambigSheet=null),y==="linkHighlightPlan"&&(n.linkHighlightPlan=null),y==="summaryView"&&(n.summaryView=null),y==="cardInfoSheet"&&(n.cardInfoSheet=null),y==="dueSheet"&&(n.dueSheet=null),y==="prioritySheet"&&(n.prioritySheet=null),y==="tagPicker"&&(n.tagPicker=null),q()})}),A.querySelector("#btn-library-switch")?.addEventListener("click",async()=>{if(n.libraryMenuOpen){n.libraryMenuOpen=!1,q();return}await le(),n.libraryMenuOpen=!0,q()}),A.querySelector("#btn-open-library-manager")?.addEventListener("click",async()=>{n.libraryMenuOpen=!1,n.drawerOpen=!1,n.libraryTab="list",n.librarySheetOpen=!0,await le(),n.selectedLibraryId=n.libraries.activeId||"",q()}),A.querySelectorAll("[data-manage-library-id]").forEach(p=>{p.addEventListener("click",()=>{let y=p.getAttribute("data-manage-library-id")||"";!y||n.selectedLibraryId===y||(n.selectedLibraryId=y,q())}),p.addEventListener("dblclick",async()=>{let y=p.getAttribute("data-manage-library-id");if(!(!y||y===n.libraries.activeId&&!n.libraries.unavailable))try{let h=await v.switchLibrary(y);await Et(y,h.name,h.tree,h.libraries)}catch(h){await le(),q(),w(h.message)}})}),A.querySelectorAll("[data-lib-tab]").forEach(p=>{p.addEventListener("click",()=>{let y=p.getAttribute("data-lib-tab")==="actions"?"actions":"list";n.libraryTab!==y&&(n.libraryTab=y,q())})}),A.querySelector("#btn-create-library")?.addEventListener("click",()=>vs("create")),A.querySelector("#btn-import-library")?.addEventListener("click",()=>ur("")),A.querySelector("#btn-attach-library")?.addEventListener("click",()=>vs("attach")),A.querySelectorAll("[data-lib-index]").forEach(p=>{p.onclick=()=>Eu(p,n.libraries.items[Number(p.dataset.libIndex)])}),A.querySelectorAll("[data-library-id]").forEach(p=>{p.addEventListener("click",async()=>{let y=p.getAttribute("data-library-id");if(!y||y===n.libraries.activeId&&!n.libraries.unavailable){n.libraryMenuOpen=!1,n.drawerOpen=!1,n.librarySheetOpen=!1,q();return}try{n.libraryMenuOpen=!1,n.drawerOpen=!1;let h=await v.switchLibrary(y);await Et(y,h.name,h.tree,h.libraries)}catch(h){await le(),q(),w(String(h.message||h))}})}),A.querySelector("#drawer-diary")?.addEventListener("click",()=>{Bl()}),A.querySelector("#drawer-browse")?.addEventListener("click",()=>{let p=n.screen,y=p==="todo"||p==="todoStudy",h=p==="decks"||p==="overview"||p==="review",S=p==="system";Rt("__all__",y?"todo":S?"system":"decks",{scope:y?"todo":h?"review":S?"system":"all"})}),A.querySelector("#drawer-sync")?.addEventListener("click",()=>{cr()}),A.querySelector("#drawer-settings")?.addEventListener("click",()=>{n.drawerOpen=!1,(n.screen==="todo"||n.screen==="decks"||n.screen==="system")&&(n.settingsReturnScreen=n.screen),n.screen="settings",bt(),x()}),A.querySelector("#drawer-stats")?.addEventListener("click",()=>{n.drawerOpen=!1,Nt(null,"全部牌组")}),A.querySelectorAll("[data-set-col1]").forEach(p=>{p.addEventListener("click",()=>{n.browseCol1=p.getAttribute("data-set-col1"),n.browsePopup=null,x()})}),A.querySelectorAll("[data-set-col2]").forEach(p=>{p.addEventListener("click",()=>{n.browseCol2=p.getAttribute("data-set-col2"),n.browsePopup=null,x()})}),A.querySelectorAll("[data-set-sort]").forEach(p=>{p.addEventListener("click",()=>{n.browseSort=p.getAttribute("data-set-sort"),n.browsePopup=null,x()})}),yl(),A.querySelector("#menu-info-active")?.addEventListener("click",()=>{n.snapshot?.item?.card&&$t(n.snapshot.item.card)}),A.querySelector("#menu-pause-active")?.addEventListener("click",()=>hs("pause")),A.querySelector("#menu-hold-active")?.addEventListener("click",()=>hs("hold")),A.querySelector("#menu-bury-active")?.addEventListener("click",()=>hs("bury")),A.querySelector("#todo-menu-info")?.addEventListener("click",async()=>{n.todoOverflowOpen=!1;let p=n.todoSnapshot?.item,y=p?.card||p;if(y?.id)try{let{card:h}=await v.cardDetail(y.id);$t(h)}catch(h){w(String(h.message||h))}}),A.querySelector("#todo-menu-priority")?.addEventListener("click",()=>{let p=n.todoSnapshot?.item,y=p?.card||p;y?.id&&Xt({id:y.id,title:y.title,priority:p?.priority??y.priority??5})}),gl(A,()=>{wr("dismiss")}),A.querySelectorAll("[data-again-check]").forEach(p=>{p.addEventListener("change",()=>{let y=p.getAttribute("data-again-check");p.checked?n.againSheet.selected.add(y):n.againSheet.selected.delete(y),q()})}),A.querySelector("#btn-confirm-again")?.addEventListener("click",()=>{let p=n.againSheet.choices.filter(y=>n.againSheet.selected.has(y.id)).map(({id:y,revision:h})=>({id:y,revision:h}));Es(1,p)}),A.querySelectorAll("[data-mem-branch]").forEach(p=>{p.addEventListener("click",()=>{let y=p.getAttribute("data-mem-branch");!n.memorySheet||!y||(n.memorySheet.branch=y,q())})}),A.querySelectorAll("[data-mem-toggle]").forEach(p=>{p.addEventListener("click",y=>{y.stopPropagation();let h=p.getAttribute("data-mem-toggle");if(!h||!n.memorySheet)return;let S=n.memorySheet.collapsed||(n.memorySheet.collapsed=new Set);S.has(h)?S.delete(h):S.add(h),q()})}),A.querySelector("#btn-mem-collapse-all")?.addEventListener("click",()=>{let p=n.memorySheet;if(!p)return;let y=p.collapsed||(p.collapsed=new Set),h=p.branch||"prerequisite",S=[`branch:${h}`,`group:${h}:parent`,`group:${h}:sibling`,`group:${h}:child`,`group:${h}:related`];S.some(L=>!y.has(L))?S.forEach(L=>y.add(L)):S.forEach(L=>y.delete(L)),q()}),n.memorySheet){let p=A.querySelector(".mem-scroll"),y=p?.querySelector(".mem-container");Cn(p,y,()=>n.memZoom,h=>{n.memZoom=h})}A.querySelector("#mem-current-pill")?.addEventListener("click",()=>{let p=n.memorySheet;p&&(p.selectedId=p.cardId,p.selectedTitle=p.cardTitle,p.selectedKind=p.cardKind,q())}),A.querySelector("#btn-mem-view")?.addEventListener("click",()=>{let p=n.memorySheet;if(!p)return;let y=p.selectedId||p.cardId;n.memorySheet=null,ye(y)}),A.querySelector("#btn-mem-adjust")?.addEventListener("click",async()=>{let p=n.memorySheet;if(!p)return;let y=n.screen==="decks"||n.screen==="overview"||n.screen==="review"?"review":n.screen==="system"?"system":"todo";y==="todo"&&!n.todoData&&(n.todoData=await v.todoTree()),y==="system"&&!n.systemData&&(n.systemData=await v.systemTree()),y==="review"&&!n.deckData&&(n.deckData=await v.decks()),ia(y,{id:p.selectedId||p.cardId,title:p.selectedTitle||p.cardTitle,kind:p.selectedKind||p.cardKind,folder:!1})}),A.querySelector("#btn-mem-add")?.addEventListener("click",()=>{let p=n.memorySheet;if(!p)return;let y=p.branch==="related"||p.branch==="memory"?p.branch:"prerequisite";if(y==="prerequisite"&&p.cardKind!=="cloze"){w("仅检测卡支持设置先修关系");return}let h=(p.branches?.memory||[]).some(E=>E.role==="parent"),S=y==="related"?["parent","child","sibling"]:y==="memory"?h?["parent","child","sibling"]:["parent","child"]:["parent","child"];n.memAddPlan={cardId:p.cardId,cardTitle:p.cardTitle,branch:y,allowedModes:S,mode:S[0]||"child",targetId:null,targetTitle:"",targetKind:null,busy:!1,treeZoom:null,memZoom:1},q()}),A.querySelector('[data-mem-add-pick="target"]')?.addEventListener("click",()=>{Al()});let e=[...A.querySelectorAll("[data-mem-add-mode]")];e.forEach(p=>p.addEventListener("click",()=>{if(!n.memAddPlan||p.disabled)return;let y=p.dataset.memAddMode;n.memAddPlan.mode!==y&&(n.memAddPlan.mode=y,e.forEach(h=>h.setAttribute("aria-pressed",String(!h.disabled&&h.dataset.memAddMode===y))))})),A.querySelector("[data-mem-add-ok]")?.addEventListener("click",async()=>{let p=n.memAddPlan,y=n.memorySheet;if(!(!p||!y||p.busy||!p.targetId)){p.busy=!0;try{let h=p.ownerId||y.cardId;if(p.branch==="prerequisite"){let S=p.mode==="parent"?p.targetId:h,E=p.mode==="parent"?h:p.targetId;await v.setPrerequisite({dependentId:S,prerequisiteId:E,enabled:!0})}else p.branch==="related"?await v.setRelatedEdge({cardId:h,targetId:p.targetId,role:p.mode}):p.branch==="memory"&&(p.mode==="parent"?await v.moveNode({zone:"todo",id:h,folder:!1,target:p.targetId,mode:"child"}):p.mode==="child"?await v.moveNode({zone:"todo",id:p.targetId,folder:!1,target:h,mode:"child"}):await v.moveNode({zone:"todo",id:p.targetId,folder:!1,target:h,mode:"sibling"}),n.todoData&&(n.todoData=await v.todoTree()));if(n.memAddPlan=null,await mr(y.cardId,y.cardTitle,p.branch),n.cardView?.id===y.cardId){let S=await v.cardDetail?.(y.cardId).catch(()=>null);S?.card&&(n.cardView=S.card)}if(n.splitCard?.id===y.cardId){let S=await v.cardDetail?.(y.cardId).catch(()=>null);S?.card&&(n.splitCard=S.card)}w(p.branch==="prerequisite"?"已添加先修关系":p.branch==="related"?"已添加关联关系":"已添加直属关系"),x()}catch(h){p.busy=!1,w(String(h?.message||h))}}}),A.querySelectorAll("[data-remove-rel]").forEach(p=>{p.addEventListener("click",async y=>{y.stopPropagation();let h=n.memorySheet;if(!h||n.busy)return;let S=p.getAttribute("data-remove-rel"),E=p.getAttribute("data-remove-branch"),L=p.getAttribute("data-remove-role");if(!(!S||!E)){n.busy=!0;try{if(E==="related")await v.removeRelatedEdge({cardId:h.cardId,targetId:S});else if(E==="prerequisite"){let M=L==="parent"?S:h.cardId,P=L==="parent"?h.cardId:S;await v.setPrerequisite({dependentId:M,prerequisiteId:P,enabled:!1})}else return;if(await mr(h.cardId,h.cardTitle,E),n.cardView?.id===h.cardId){let M=await v.cardDetail?.(h.cardId).catch(()=>null);M?.card&&(n.cardView=M.card)}if(n.splitCard?.id===h.cardId){let M=await v.cardDetail?.(h.cardId).catch(()=>null);M?.card&&(n.splitCard=M.card)}w("已移除关系"),x()}catch(M){w(String(M?.message||M))}finally{n.busy=!1}}})}),A.querySelectorAll("[data-inspect-card]").forEach(p=>{p.addEventListener("click",y=>{y.stopPropagation(),ye(p.getAttribute("data-inspect-card"))})}),A.querySelectorAll("[data-pick-priority]").forEach(p=>{p.addEventListener("click",()=>{let y=n.prioritySheet;if(!y)return;let h=Number(p.getAttribute("data-pick-priority"));Nl(y.cardId,h)})});let t=A.querySelector("#create-title");t?.addEventListener("input",()=>{n.createSheet&&(n.createSheet.title=t.value),it(n,"title")});let r=A.querySelector("#create-content");r?.addEventListener("input",()=>{n.createSheet&&(n.createSheet.content=r.value),it(n,"content")}),r?.addEventListener("focus",()=>{n.createSheet&&(n.createSheet.activeField="content")});let s=A.querySelector("#create-answer");s?.addEventListener("input",()=>{n.createSheet&&(n.createSheet.answer=s.value),it(n,"answer")}),s?.addEventListener("focus",()=>{n.createSheet&&(n.createSheet.activeField="answer")});let i=A.querySelector("#create-tags");i?.addEventListener("input",()=>{n.createSheet&&(n.createSheet.tagsText=i.value),it(n,"tagsText")}),A.querySelector("#btn-create-preview")?.addEventListener("click",async()=>{let p=n.createSheet;if(p){if(p.previewMode)p.previewMode=!1;else try{p.previewHtml=await v.renderMd(p.content||"",p.answer||""),p.previewMode=!0}catch(y){w(y.message);return}q()}}),n.createSheet&&!n.createSheet.previewMode&&(Sl([r,s].filter(Boolean)),vr(r,s,n.createSheet)),A.querySelectorAll("[data-pin-field]").forEach(p=>{p.addEventListener("click",()=>{let y=p.getAttribute("data-pin-field");!y||!n.pinnedCreate||(it(n,y,!0),q())})}),A.querySelectorAll("[data-create-continue]").forEach(p=>{p.addEventListener("click",()=>{gr(p.getAttribute("data-create-continue"),!0)})}),A.querySelector("#btn-create-pick-tags")?.addEventListener("click",()=>{hr("createSheet")}),A.querySelector("#btn-edit-pick-tags")?.addEventListener("click",()=>{hr("cardEdit")}),A.querySelectorAll("[data-remove-tag]").forEach(p=>{p.addEventListener("click",()=>{let y=p.getAttribute("data-remove-tag"),h=p.getAttribute("data-tag-name"),S=y?n[y]:null;if(!S||!h)return;let E=Qe(S.tagsText).filter(L=>L!==h);S.tagsText=E.join(" "),S===n.createSheet&&it(n,"tagsText"),q()})});for(let p of["mode","kind"]){let y="data-plan-"+p,h=[...A.querySelectorAll("["+y+"]")];h.forEach(S=>{S.onclick=()=>{if(!n.createPlan)return;let E=S.getAttribute(y);n.createPlan[p]!==E&&(n.createPlan[p]=E,h.forEach(L=>L.setAttribute("aria-pressed",String(L.getAttribute(y)===E))))}})}A.querySelectorAll("[data-pick]").forEach(p=>{p.onclick=()=>Tl(p.dataset.pick==="deck")}),A.querySelector("[data-plan-ok]")?.addEventListener("click",()=>{let p=n.createPlan;n.createPlan=null,In(p)}),A.querySelectorAll("[data-focus-relation]").forEach(p=>{let h=Ke(p,()=>!1,()=>{let S=n.memorySheet,E=p.dataset.focusRelation,L=p.dataset.focusTitle||"",M=p.dataset.focusKind||"topic",P=p.dataset.focusBranch||"",H=p.dataset.focusRole||"";if(!S||!E)return;let N=P==="related"||P==="prerequisite"&&(H==="parent"||H==="child"),F=[{action:"convertTopic",label:"转换为主题",kind:"topic"},{action:"convertMaterial",label:"转换为提取",kind:"material"},{action:"convertCloze",label:"转换为检测卡",kind:"cloze"}].filter(B=>B.kind!==M),j=Te(C.localPrefs.menuLayouts,"relation",[{action:"open",label:"打开"},{action:"focusTodo",label:"在待办树聚焦"},{action:"cardInfo",label:"卡片信息"},...M==="cloze"?[{action:"addPrereq",label:"添加先修卡片"}]:[],{action:"direct",label:"定向直属卡片"},{action:"addRelated",label:"添加关联卡片"},...F.map(({action:B,label:K})=>({action:B,label:K})),...N?[{action:"remove",label:"仅移除当前关联"}]:[]]),z=Y(`<div class="dialog-title">${m(L||"未命名")}</div><div class="dialog-list">${j.map(({action:B,label:K})=>`<button type="button" class="menu-item${B==="remove"?" is-danger":""}" data-relation-menu="${B}">${K}</button>`).join("")||'<div class="empty-hint">暂无可显示的操作</div>'}</div>`);z?.classList?.add("menu-dialog"),z?.querySelectorAll?.("[data-relation-menu]")?.forEach(B=>{B.addEventListener("click",()=>{let K=B.getAttribute("data-relation-menu");if(z.close(),K==="open")ye(E);else if(K==="focusTodo")jn(E);else if(K==="cardInfo")$t({id:E,title:L,kind:M});else if(K==="addPrereq"||K==="direct"||K==="addRelated"){let J=K==="addPrereq"?"prerequisite":K==="direct"?"memory":"related";if(J==="prerequisite"&&M!=="cloze"){w("仅检测卡支持设置先修关系");return}let W=(S.branches?.memory||[]).some(At=>At.role==="parent"),me=J==="related"?["parent","child","sibling"]:J==="memory"?W?["parent","child","sibling"]:["parent","child"]:["parent","child"];n.memAddPlan={cardId:S.cardId,cardTitle:S.cardTitle,ownerId:E,ownerTitle:L,ownerKind:M,branch:J,allowedModes:me,mode:me[0]||"child",targetId:null,targetTitle:"",targetKind:null,busy:!1},q()}else if(K?.startsWith("convert")){let J=F.find(W=>W.action===K)?.kind;if(!J)return;(async()=>{try{if(await v.changeCardKind(E,J),await mr(S.cardId,S.cardTitle,P),n.cardView?.id===E){let W=await v.cardDetail?.(E).catch(()=>null);W?.card&&(n.cardView=W.card)}if(n.splitCard?.id===E){let W=await v.cardDetail?.(E).catch(()=>null);W?.card&&(n.splitCard=W.card)}x(),w("已转换卡片类型")}catch(W){w(String(W?.message||W))}})()}else K==="remove"&&N&&(async()=>{if(!n.busy){n.busy=!0;try{if(P==="related")await v.removeRelatedEdge({cardId:S.cardId,targetId:E});else{let J=H==="parent"?E:S.cardId,W=H==="parent"?S.cardId:E;await v.setPrerequisite({dependentId:J,prerequisiteId:W,enabled:!1})}if(await mr(S.cardId,S.cardTitle,P),n.cardView?.id===S.cardId){let J=await v.cardDetail?.(S.cardId).catch(()=>null);J?.card&&(n.cardView=J.card)}if(n.splitCard?.id===S.cardId){let J=await v.cardDetail?.(S.cardId).catch(()=>null);J?.card&&(n.splitCard=J.card)}w("已移除关系"),x()}catch(J){w(String(J?.message||J))}finally{n.busy=!1}}})()})})});p.onclick=S=>{if(h.consumeLongPress()){S.preventDefault(),S.stopPropagation();return}if(S.target?.closest("[data-inspect-card], [data-remove-rel]"))return;let E=n.memorySheet,L=p.dataset.focusRelation,M=p.dataset.focusTitle||"",P=p.dataset.focusKind||"topic";!E||!L||((E.selectedId||E.cardId)===L&&L!==E.cardId?Le(L,M,E.branch):(E.selectedId=L,E.selectedTitle=M,E.selectedKind=P,q()))}}),A.querySelectorAll("[data-create-kind]").forEach(p=>{p.addEventListener("click",()=>{gr(p.getAttribute("data-create-kind"))})}),A.querySelectorAll("[data-zone-node]").forEach(p=>{p.addEventListener("click",()=>{let y=n.zoneNodeMenu;if(!y)return;let h=p.getAttribute("data-zone-node");if(n.zoneNodeMenu=null,h==="create")return we(y.zone,{...y,folder:!0});if(h==="newChild"){n.childSheet={zone:y.zone,parentId:y.id,parentTitle:y.title,draft:"",saving:!1},q(),requestAnimationFrame(()=>document.getElementById("child-title")?.focus());return}if(h==="browse"){let S=y.zone==="review"?"review":y.zone==="system"?"system":"todo",E=y.zone==="review"?"decks":y.zone;return void Rt(y.id,E,{scope:S})}if(h==="triage")return void Ts(y.zone,y.id,y.title);if(h==="study")return y.zone==="review"?void ot(y.id):void Pe(y.id);if(h==="graph")return void Pt(null,y.id);if(h==="rename"){n.renameSheet={zone:y.zone,id:y.id,title:y.title,draft:y.title,saving:!1},q(),requestAnimationFrame(()=>document.getElementById("rename-title")?.focus());return}if(h==="remove"||h==="removeSingle"){if(y.zone==="todo"&&Sr(y,h==="removeSingle")){q();return}if(n.removeSheet={zone:y.zone,id:y.id,title:y.title,single:h==="removeSingle",busy:!1},y.zone==="todo"?!C.localPrefs.confirmDelete:C.localPrefs.confirmZoneDelete===!1){ci();return}q();return}if(h==="stats")return void Nt(y.id,y.title);Kr(y.zone,y.id,y.title)})}),A.querySelector("#rename-title")?.addEventListener("input",p=>{n.renameSheet&&(n.renameSheet.draft=p.target.value)}),A.querySelector("#rename-title")?.addEventListener("keydown",p=>{p.key==="Enter"&&li()}),A.querySelector("#btn-rename-save")?.addEventListener("click",()=>{li()}),A.querySelector("#child-title")?.addEventListener("input",p=>{n.childSheet&&(n.childSheet.draft=p.target.value)}),A.querySelector("#child-title")?.addEventListener("keydown",p=>{p.key==="Enter"&&oi()}),A.querySelector("#btn-tree-blank-create")?.addEventListener("click",()=>{let p=n.treeBlankMenu;p&&(n.treeBlankMenu=null,n.childSheet={zone:p.zone,parentId:null,parentTitle:"",draft:"",saving:!1},q(),requestAnimationFrame(()=>document.getElementById("child-title")?.focus()))}),A.querySelector("#btn-child-create")?.addEventListener("click",()=>{oi()}),A.querySelector("#btn-remove-confirm")?.addEventListener("click",()=>{ci()}),A.querySelectorAll("[data-card-node]").forEach(p=>{p.addEventListener("click",()=>{let y=n.cardNodeMenu;if(!y)return;let h=p.getAttribute("data-card-node"),S=y.card||{};if(h!=="pause"&&h!=="hold"&&h!=="relate"&&(n.cardNodeMenu=null),h==="view")return void ye(y.id);if(h==="edit")return Re(S);if(h==="todoEval")return q(),void ea(y.id,y.title||"");if(h==="memory")return void Le(y.id,y.title);if(h==="relate"){n.cardNodeMenu=null;let E=y.zone==="system",L=E?n.systemData:n.todoData,M=E?L.containers:L.folders,P=(E?S.systemFolderId:S.folderId)||L.cards.find(N=>N.id===y.id)?.folderId,H=M.find(N=>N.id===P)?.title;return In({related:!0,zone:y.zone,refId:y.id,refTitle:y.title,containerTitle:H})}if(h==="pause")return void ql(y,!S.state?.reviewEnabled);if(h==="hold")return void Dl(y,!S.state?.hold);if(h==="attachSystem")return void Ml(y);if(h==="move")return n[re().selection]=y.id,Je();if(h==="remove"||h==="removeSingle")return void Ol(y,h==="removeSingle")})}),A.querySelector("#btn-view-edit")?.addEventListener("click",()=>{n.cardView&&Re(n.cardView)});let a=A.querySelector("#btn-view-add"),o=()=>{if(!n.cardView)return;let p=je();p&&(C.pendingViewSelection={cardId:n.cardView.id,...p})};a?.addEventListener("pointerdown",o),a?.addEventListener("touchstart",o,{passive:!0}),a?.addEventListener("click",async()=>{if(!n.cardView)return;let p=n.cardView,y=ws(p.id),h=n.screen==="decks"||n.screen==="overview"||n.screen==="review"?"review":n.screen==="system"?"system":"todo";if(n.deckData?.decks?.length||(n.deckData=await v.decks().catch(()=>n.deckData)),h==="todo")n.todoData?.folders?.length||(n.todoData=await v.todoTree().catch(()=>n.todoData)),n.selectedTodoId=p.id,we("todo",{id:p.id,title:p.title,folder:!1,kind:p.kind});else if(h==="system")n.systemData?.containers?.length||(n.systemData=await v.systemTree().catch(()=>n.systemData)),n.selectedSystemId=p.id,we("system",{id:p.id,title:p.title,folder:!1,kind:p.kind});else{let S=p.deckId||n.selectedDeckId||"review-deck:default";n.selectedDeckId=S,we("review",{id:S,title:p.deckTitle||Ze(S),folder:!0,kind:"folder"})}y&&n.createPlan&&(n.createPlan.highlightSelection=y,q())}),n.summaryView&&xs(A,p=>{n.summaryView=null,p!=="create"&&(C.treePicker=null),q()}),A.querySelector('[data-move-pick="target"]')?.addEventListener("click",()=>Cl());let l=[...A.querySelectorAll("[data-move-mode]")];l.forEach(p=>p.addEventListener("click",()=>{if(!n.movePlan)return;let y=p.dataset.moveMode;n.movePlan.mode!==y&&(n.movePlan.mode=y,l.forEach(h=>h.setAttribute("aria-pressed",String(h.dataset.moveMode===y))))}));let c=[...A.querySelectorAll("[data-move-kind]")];c.forEach(p=>p.addEventListener("click",()=>{if(!n.movePlan)return;let y=p.dataset.moveKind;n.movePlan.kind!==y&&(n.movePlan.kind=y,c.forEach(h=>h.setAttribute("aria-pressed",String(h.dataset.moveKind===y))))})),A.querySelector("[data-move-ok]")?.addEventListener("click",async()=>{let p=n.movePlan;if(!(!p||p.busy)){p.busy=!0;try{let y=p.targetId!==p.initialTargetId||!p.targetIsFolder&&p.mode!==p.initialMode,h=!p.node.folder&&p.zone==="todo"&&p.kind!==p.initialKind,S=y?{target:p.targetId??null,mode:p.targetIsFolder?void 0:p.mode}:void 0;if(h){if(S&&!window.KasaneriOfflineApi)throw Error("当前预览环境请分开调整位置和类型。");await v.changeCardKind(p.node.id,p.kind,{move:S})}else S&&await v.moveNode({zone:p.zone,id:p.node.id,folder:p.node.folder,...S});S?.target&&re().collapsed.delete(S.target),n.movePlan=null,p.zone==="review"?n.deckData=await v.decks():p.zone==="todo"?n.todoData=await v.todoTree():n.systemData=await v.systemTree(),h&&n.systemData&&(n.systemData=await v.systemTree()),h&&n.deckData&&(n.deckData=await v.decks()),n.memorySheet&&await mr(n.memorySheet.cardId,n.memorySheet.cardTitle,n.memorySheet.branch),x(),w(y||h?"已调整":"未改动")}catch(y){p.busy=!1,w(y.message)}}}),A.querySelector("#btn-view-hl-filter")?.addEventListener("click",p=>{p.stopPropagation(),n.hlFilterOpen=!n.hlFilterOpen,q()}),A.querySelectorAll("[data-hl-filter]").forEach(p=>{p.addEventListener("click",y=>{y.stopPropagation(),Is(p.getAttribute("data-hl-filter"))})});let d=A.querySelector("#btn-view-link");d?.addEventListener("pointerdown",o),d?.addEventListener("touchstart",o,{passive:!0}),Ls(d,()=>n.cardView),d?.addEventListener("click",()=>Xe()),A.querySelector("#btn-view-hl-jump")?.addEventListener("click",()=>{n.highlightJumpMode=!n.highlightJumpMode,n.viewOverflowOpen=!1,q()}),A.querySelector("#btn-hl-select-cancel")?.addEventListener("click",()=>{n.linkHighlightSelect=null;try{window.getSelection?.()?.removeAllRanges?.()}catch{}q()}),A.querySelector("#btn-hl-select-ok")?.addEventListener("click",()=>{xt()}),A.querySelectorAll(".card-view-page .kn-hl").forEach(p=>{let h=Ke(p,()=>!1,()=>{let S=n.cardView;if(!S)return;let E=p.getAttribute("data-rp-id"),L=p.getAttribute("data-hl-indices")||"",M=S.highlights||[],P=L.split(",").map(Number).map(N=>M[N]).find(N=>N?.targetId&&N.kind!=="readingPoint");if(!E&&!P)return;let H=Y(`<div class="dialog-title">${m(p.textContent||"高亮")}</div><div class="dialog-list">
+        ${E?'<button type="button" class="menu-item is-danger" data-hl-menu="removePoint">删除阅读点</button>':""}
+        ${P?'<button type="button" class="menu-item" data-hl-menu="openTarget">打开关联卡片</button><button type="button" class="menu-item" data-hl-menu="focusTarget">在关联树聚焦</button>':""}
+      </div>`);H?.classList?.add("menu-dialog"),H?.querySelectorAll?.("[data-hl-menu]")?.forEach(N=>{N.addEventListener("click",()=>{let F=N.getAttribute("data-hl-menu");H.close(),F==="removePoint"&&E?(async()=>{try{let j=await v.removeReadingPoint({cardId:S.id,pointId:E});j?.card&&(n.cardView?.id===S.id&&(n.cardView=j.card),n.splitCard?.id===S.id&&(n.splitCard=j.card)),q(),w("已删除阅读点")}catch(j){w(String(j?.message||j))}})():F==="openTarget"&&P?.targetId?ye(P.targetId,{pushFrom:S.id}):F==="focusTarget"&&P?.targetId&&(async()=>{let j=await v.cardDetail?.(P.targetId).catch(()=>null);await Le(P.targetId,j?.card?.title||P.title||"")})()})})});p.addEventListener("click",S=>{if(h.consumeLongPress()){S.preventDefault(),S.stopPropagation();return}!n.highlightJumpMode||n.linkHighlightSelect||(S.stopPropagation(),An(p))})}),A.querySelectorAll(".card-view-page .md-body[data-outline-section]").forEach(p=>{p.addEventListener("contextmenu",y=>{let h=je(),S=n.cardView;if(!h?.quote?.trim()||!S)return;y.preventDefault();let E=Y(`<div class="dialog-title">已选文字</div><div class="dialog-list">
+<button type="button" class="menu-item" data-view-selection="readingPoint">添加阅读点</button>
+<button type="button" class="menu-item" data-view-selection="link">关联对应卡片</button>
+<button type="button" class="menu-item" data-view-selection="copy">复制</button>
+</div>`);E?.classList?.add("menu-dialog"),E?.querySelectorAll?.("[data-view-selection]")?.forEach(L=>{L.addEventListener("click",()=>{let M=L.getAttribute("data-view-selection");if(E.close(),M==="link"){Xe(h);return}if(M==="copy"){navigator.clipboard?.writeText(h.quote).then(()=>w("已复制")).catch(()=>w("复制失败"));return}M==="readingPoint"&&(async()=>{try{let P=await v.addReadingPoint({cardId:S.id,section:h.section||"question",quote:h.quote,occurrence:h.occurrence||0});P?.card&&(n.cardView?.id===S.id&&(n.cardView=P.card),n.splitCard?.id===S.id&&(n.splitCard=P.card));try{window.getSelection?.()?.removeAllRanges?.()}catch{}q(),w("已添加阅读点")}catch(P){w(String(P?.message||P))}})()})})})}),A.querySelectorAll("[data-hl-jump-target]").forEach(p=>{p.addEventListener("click",()=>{let y=p.getAttribute("data-hl-jump-target"),h=n.hlDisambigSheet?.mode||"view",S=h==="split"?n.splitCard?.id:n.cardView?.id;n.hlDisambigSheet=null,y&&(h==="split"?(S&&n.splitCardStack.push(S),Mn(y,{keepStack:!0})):ye(y,{pushFrom:S}))})}),A.querySelectorAll("[data-link-hl-action]").forEach(p=>{p.addEventListener("click",()=>{if(!n.linkHighlightPlan)return;let y=p.getAttribute("data-link-hl-action");n.linkHighlightPlan.action!==y&&(n.linkHighlightPlan.action=y,q())})}),A.querySelectorAll("[data-link-hl-relation]").forEach(p=>{p.addEventListener("click",()=>{if(!n.linkHighlightPlan||p.disabled)return;let y=p.getAttribute("data-link-hl-relation");n.linkHighlightPlan.relation!==y&&(n.linkHighlightPlan.relation=y,y==="prerequisite"&&(n.linkHighlightPlan.kind="cloze",n.linkHighlightPlan.mode==="sibling"&&(n.linkHighlightPlan.mode="child")),q())})});let u=[...A.querySelectorAll("[data-link-hl-kind]")];u.forEach(p=>{p.addEventListener("click",()=>{if(!n.linkHighlightPlan)return;let y=p.getAttribute("data-link-hl-kind");n.linkHighlightPlan.kind!==y&&(n.linkHighlightPlan.kind=y,u.forEach(h=>h.setAttribute("aria-pressed",String(h.getAttribute("data-link-hl-kind")===y))))})});let b=[...A.querySelectorAll("[data-link-hl-mode]")];if(b.forEach(p=>{p.addEventListener("click",()=>{if(!n.linkHighlightPlan)return;let y=p.getAttribute("data-link-hl-mode");n.linkHighlightPlan.mode!==y&&(n.linkHighlightPlan.mode=y,b.forEach(h=>h.setAttribute("aria-pressed",String(h.getAttribute("data-link-hl-mode")===y))))})}),A.querySelector("[data-link-hl-clear-preset]")?.addEventListener("click",()=>{n.linkHighlightPlan&&(n.linkHighlightPlan.presetSelection=null,q())}),A.querySelector('[data-link-hl-pick="target"]')?.addEventListener("click",()=>{Hl()}),A.querySelector("[data-link-hl-ok]")?.addEventListener("click",()=>{let p=n.linkHighlightPlan;if(p){if(p.action==="existing"&&!p.targetId)return w("请先选择目标卡片");if(n.linkHighlightPlan=null,p.presetSelection?.quote?.trim()){n.linkHighlightSelect={plan:p,quote:p.presetSelection.quote,section:p.presetSelection.section||"question",occurrence:p.presetSelection.occurrence||0,busy:!1},xt();return}n.linkHighlightSelect={plan:p,quote:"",section:"question",occurrence:0,busy:!1},p.sourceMode==="split"?x():q()}}),n.splitOverflowOpen&&n.splitCard){let p=n.splitCard;A.querySelector("#btn-split-hl-jump")?.addEventListener("click",()=>{n.highlightJumpMode=!n.highlightJumpMode,n.splitOverflowOpen=!1,x()}),A.querySelector("#btn-split-menu-info")?.addEventListener("click",()=>{n.splitOverflowOpen=!1,$t(p)}),A.querySelector("#btn-split-menu-priority")?.addEventListener("click",()=>{n.splitOverflowOpen=!1,Xt(p)}),A.querySelector("#btn-split-menu-change-kind")?.addEventListener("click",()=>{n.splitOverflowOpen=!1,kl(p)}),A.querySelector("#btn-split-menu-pause")?.addEventListener("click",()=>{if(n.splitOverflowOpen=!1,!p?.id)return;let y=!p.state?.reviewEnabled;Ye(p,y,async h=>{try{let S=await v.setCardPaused(p.id,{enabled:y,...y?{memoryMode:h}:{}});S?.card&&(n.splitCard=S.card),w(y?h==="new"?"已重置并恢复复习":"已恢复复习":"已待办暂停"),x()}catch(S){w(S?.message||String(S))}})}),A.querySelector("#btn-split-menu-hold")?.addEventListener("click",async()=>{if(n.splitOverflowOpen=!1,!p?.id)return;let y=!p.state?.hold;try{let h=await v.setHold({id:p.id,hold:y});h?.card&&(n.splitCard=h.card),w(y?"已标记留存判断":"已取消留存判断"),x()}catch(h){w(h?.message||String(h))}}),A.querySelector("#btn-split-menu-bury")?.addEventListener("click",()=>{n.splitOverflowOpen=!1,ra(p)}),A.querySelector("#btn-split-menu-due")?.addEventListener("click",()=>{n.splitOverflowOpen=!1,sa(p)}),A.querySelector("#btn-split-menu-reset-todo")?.addEventListener("click",()=>{n.splitOverflowOpen=!1,Yt(p,"todo")}),A.querySelector("#btn-split-menu-reset-review")?.addEventListener("click",()=>{n.splitOverflowOpen=!1,Yt(p,"review")}),A.querySelector("#btn-split-menu-clear-algo")?.addEventListener("click",()=>{n.splitOverflowOpen=!1,Yt(p,"clear")})}if(n.triageSession){let p=n.triageSession,y=A.querySelector("#triage-content"),h=A.querySelector("#triage-answer");y&&y.addEventListener("input",()=>{p.editContent=y.value,p.dirty=!0}),h&&h.addEventListener("input",()=>{p.editAnswer=h.value,p.dirty=!0}),A.querySelector("#btn-triage-exit")?.addEventListener("click",()=>{ts()}),A.querySelectorAll("[data-triage-recent]").forEach(M=>{M.addEventListener("click",()=>{Ss(M.getAttribute("data-triage-recent"))})});let S=A.querySelector("#triage-filter"),E=A.querySelector("#triage-target");S&&E&&(S.addEventListener("input",()=>{p.filter=S.value;let M=kr(p.zone,p.containerId),P=p.filter.trim().toLowerCase(),H=P?M.filter(F=>F.path.toLowerCase().includes(P)):M;H.some(F=>F.id===p.selectedTargetId)||(p.selectedTargetId=H[0]?.id||null),E.innerHTML=H.length?H.map(F=>`<option value="${m(F.id)}"${F.id===p.selectedTargetId?" selected":""}>${m(F.path)}</option>`).join(""):`<option value="">${P?"无匹配目标":"暂无其他目标"}</option>`,E.disabled=!H.length;let N=A.querySelector("#btn-triage-move");N&&(N.disabled=!p.selectedTargetId||p.busy)}),E.addEventListener("change",()=>{p.selectedTargetId=E.value||null;let M=A.querySelector("#btn-triage-move");M&&(M.disabled=!p.selectedTargetId||p.busy)})),A.querySelector("#btn-triage-prev")?.addEventListener("click",async()=>{p.index<=0||p.busy||await Tn()&&await Ln(p.index-1)}),A.querySelector("#btn-triage-keep")?.addEventListener("click",async()=>{p.busy||await Tn()&&await Ln(p.index+1)}),A.querySelector("#btn-triage-move")?.addEventListener("click",()=>{p.selectedTargetId&&Ss(p.selectedTargetId)}),A.querySelector("#btn-triage-new")?.addEventListener("click",()=>{p.createOpen=!p.createOpen,q(),p.createOpen&&requestAnimationFrame(()=>document.getElementById("triage-create-input")?.focus())});let L=A.querySelector("#triage-create-input");L&&(L.addEventListener("input",()=>{p.createDraft=L.value}),L.addEventListener("keydown",M=>{M.key==="Enter"&&(M.preventDefault(),na(p.createDraft))})),A.querySelector("#btn-triage-create-cancel")?.addEventListener("click",()=>{p.createOpen=!1,q()}),A.querySelector("#btn-triage-create-ok")?.addEventListener("click",()=>{na(p.createDraft)})}A.querySelector("#btn-view-outline")?.addEventListener("click",()=>{n.cardView&&En("view")}),A.querySelector("#btn-view-memory")?.addEventListener("click",()=>{if(!n.cardView)return;let{id:p,title:y}=n.cardView;Le(p,y)}),A.querySelector("#btn-view-overflow")?.addEventListener("click",()=>{n.viewOverflowOpen=!0,q()}),A.querySelector("#btn-view-info")?.addEventListener("click",()=>{n.cardView&&$t(n.cardView)}),A.querySelector("#btn-view-priority")?.addEventListener("click",()=>{n.cardView&&Xt(n.cardView)}),A.querySelector("#btn-view-change-kind")?.addEventListener("click",()=>{n.cardView&&kl(n.cardView,n.screen==="review"?n.snapshot?.sessionId:void 0)}),A.querySelector("#btn-view-bury")?.addEventListener("click",()=>{n.cardView&&ra(n.cardView,n.screen==="review"?n.snapshot?.sessionId:void 0)}),A.querySelector("#btn-view-due")?.addEventListener("click",()=>{n.cardView&&sa(n.cardView,n.screen==="review"?n.snapshot?.sessionId:void 0)}),A.querySelector("#btn-view-reset-todo")?.addEventListener("click",()=>{n.cardView&&Yt(n.cardView,"todo",n.screen==="review"?n.snapshot?.sessionId:void 0)}),A.querySelector("#btn-view-reset-review")?.addEventListener("click",()=>{n.cardView&&Yt(n.cardView,"review",n.screen==="review"?n.snapshot?.sessionId:void 0)}),A.querySelector("#btn-view-clear-algo")?.addEventListener("click",()=>{n.cardView&&Yt(n.cardView,"clear",n.screen==="review"?n.snapshot?.sessionId:void 0)}),A.querySelectorAll("[data-due-target]").forEach(p=>{p.addEventListener("click",()=>{n.dueSheet&&(n.dueSheet.target=p.getAttribute("data-due-target")==="review"?"review":"todo",q())})}),A.querySelectorAll("[data-due-preset]").forEach(p=>{p.addEventListener("click",()=>{n.dueSheet&&(n.dueSheet.mode="days",n.dueSheet.days=p.getAttribute("data-due-preset")||"0",n.dueSheet.date="",q())})}),A.querySelector("#due-days-input")?.addEventListener("input",p=>{n.dueSheet&&(n.dueSheet.mode="days",n.dueSheet.days=p.target.value,n.dueSheet.date="")}),A.querySelector("#due-date-input")?.addEventListener("input",p=>{n.dueSheet&&(n.dueSheet.mode="date",n.dueSheet.date=p.target.value)}),A.querySelector("#btn-due-confirm")?.addEventListener("click",()=>{Rl()});let f=A.querySelector("#tag-picker-search");f?.addEventListener("input",()=>{if(!n.tagPicker)return;let p=f.selectionStart;n.tagPicker.query=f.value,q();let y=A.querySelector("#tag-picker-search");y&&(y.focus(),typeof p=="number"&&y.setSelectionRange(p,p))}),A.querySelector("#btn-tag-create")?.addEventListener("click",()=>{let p=n.tagPicker;if(!p)return;let y=(p.query||"").trim();!y||/\s/.test(y)||y==="hold"||y==="buried"||(p.all.includes(y)||(p.all=[y,...p.all]),p.selected.add(y),p.query="",q())}),A.querySelectorAll("[data-tag-option]").forEach(p=>{p.addEventListener("change",()=>{let y=n.tagPicker;if(!y)return;let h=p.getAttribute("data-tag-option");if(!h)return;p.checked?y.selected.add(h):y.selected.delete(h);let S=A.querySelector('[aria-label="选择标签"] .sheet-title');S&&(S.textContent=`选择标签（已选 ${y.selected.size}）`)})}),A.querySelector("#btn-tag-picker-apply")?.addEventListener("click",()=>{let p=n.tagPicker;if(!p)return;let y=n[p.targetKey];if(y){let h=Qe(y.tagsText).filter(S=>S==="hold"||S==="buried");y.tagsText=[...new Set([...h,...p.selected])].join(" "),y===n.createSheet&&it(n,"tagsText")}n.tagPicker=null,q()}),A.querySelector("#btn-view-pause")?.addEventListener("click",()=>{let p=n.cardView;if(!p)return;n.viewOverflowOpen=!1;let y=!p.state?.reviewEnabled;Ye(p,y,async h=>{try{let S=await v.setCardPaused(p.id,{enabled:y,...y?{memoryMode:h}:{},sessionId:n.screen==="review"?n.snapshot?.sessionId:void 0});n.cardView=S.card,S.snapshot&&(n.snapshot=S.snapshot),n.screen==="browse"&&await ee(),w(y?h==="new"?"已重置并恢复复习":"已恢复复习":"已待办暂停"),x()}catch(S){w(S.message)}})}),A.querySelector("#btn-view-hold")?.addEventListener("click",async()=>{if(!n.cardView)return;n.viewOverflowOpen=!1;let p=!n.cardView.state?.hold;try{let y=await v.setHold({id:n.cardView.id,hold:p,sessionId:n.screen==="review"?n.snapshot?.sessionId:void 0});n.cardView=y.card,y.snapshot&&(n.snapshot=y.snapshot),n.screen==="browse"&&await ee(),w(p?"已标记留存判断":"已取消留存判断"),x()}catch(y){w(y.message)}});let g=A.querySelector("#edit-title"),$=A.querySelector("#edit-content"),I=A.querySelector("#edit-answer"),T=A.querySelector("#edit-tags");Sl([$,I].filter(Boolean)),g?.addEventListener("input",()=>{n.cardEdit.title=g.value}),$?.addEventListener("input",()=>{n.cardEdit.content=$.value}),$?.addEventListener("focus",()=>{n.cardEdit.activeField="content"}),I?.addEventListener("input",()=>{n.cardEdit.answer=I.value}),I?.addEventListener("focus",()=>{n.cardEdit.activeField="answer"}),T?.addEventListener("input",()=>{n.cardEdit.tagsText=T.value}),vr($,I),A.querySelector("#btn-toggle-preview")?.addEventListener("click",async()=>{let p=n.cardEdit;if(p){if(p.previewMode)p.previewMode=!1;else try{p.previewHtml=await v.renderMd(p.content,p.answer),p.previewMode=!0}catch(y){w(y.message);return}q()}}),A.querySelector("#btn-save-edit")?.addEventListener("click",Cs),A.querySelector("#btn-edit-owner")?.addEventListener("click",()=>{n.cardEdit&&Pl()}),A.querySelector("#btn-edit-overflow")?.addEventListener("click",()=>{n.editOverflowOpen=!0,q()}),A.querySelector("#edit-menu-priority")?.addEventListener("click",()=>{n.cardEdit&&(n.editOverflowOpen=!1,Xt(n.cardEdit.card))}),A.querySelector("#edit-menu-pause")?.addEventListener("click",()=>{let p=n.cardEdit;if(!p)return;n.editOverflowOpen=!1;let y=!p.card.state?.reviewEnabled;Ye(p.card,y,async h=>{try{let S=await v.setCardPaused(p.card.id,{enabled:y,...y?{memoryMode:h}:{},sessionId:n.screen==="review"?n.snapshot?.sessionId:void 0});p.card=S.card,n.cardView?.id===p.card.id&&(n.cardView=S.card),S.snapshot&&(n.snapshot=S.snapshot),n.screen==="browse"&&await ee(),w(y?h==="new"?"已重置并恢复复习":"已恢复复习":"已待办暂停"),x()}catch(S){w(S.message)}})}),A.querySelector("#edit-menu-hold")?.addEventListener("click",async()=>{let p=n.cardEdit;if(!p)return;if(n.editOverflowOpen=!1,Yn(p)!==es.get(p))return q(),w("请先保存修改再切换留存判断");let y=!p.card.state?.hold;try{let h=await v.setHold({id:p.card.id,hold:y,sessionId:n.screen==="review"?n.snapshot?.sessionId:void 0});p.card=h.card,p.tagsText=(h.card.tags||[]).map(S=>S.raw==="leech"?S.raw:S.label).join(" "),y&&n.cardEdit===p&&(n.cardEdit=null),n.cardView?.id===p.card.id&&(n.cardView=h.card),h.snapshot&&(n.snapshot=h.snapshot),n.screen==="browse"&&await ee(),w(y?"已标记留存判断":"已取消留存判断"),x()}catch(h){w(h.message)}}),A.querySelector("#btn-edit-outline")?.addEventListener("click",()=>{n.cardEdit&&En("edit")}),A.querySelectorAll("[data-outline-tab]").forEach(p=>{p.addEventListener("click",()=>{n.outlineSheet&&(n.outlineSheet.tab=p.getAttribute("data-outline-tab")==="points"?"points":"outline",q())})}),A.querySelectorAll("[data-outline-index]").forEach(p=>{p.addEventListener("click",()=>{let y=Number(p.getAttribute("data-outline-index")),h=n.outlineSheet;!h||!Number.isInteger(y)||y<0||y>=h.items.length||Lu(h.items[y],h.source)})}),A.querySelectorAll("[data-rp-jump]").forEach(p=>{p.addEventListener("click",()=>{let y=Number(p.getAttribute("data-rp-jump")),h=n.outlineSheet,S=h?.readingPoints?.[y];!h||!S||Iu(S,h.source)})}),A.querySelectorAll("[data-rp-del]").forEach(p=>{p.addEventListener("click",async y=>{y.stopPropagation();let h=n.outlineSheet,S=p.getAttribute("data-rp-del");if(!(!h?.cardId||!S))try{let E=await v.removeReadingPoint({cardId:h.cardId,pointId:S});E?.card&&(n.cardView?.id===h.cardId&&(n.cardView=E.card),n.splitCard?.id===h.cardId&&(n.splitCard=E.card),h.readingPoints=E.card.readingPoints||[]),h.source==="split"?x():q(),w("已删除阅读点")}catch(E){w(E.message||String(E))}})}),A.querySelector("#btn-outline-add-rp")?.addEventListener("click",()=>{let p=n.outlineSheet;if(!p?.cardId)return;let y=ws(p.cardId);if(n.outlineSheet=null,y?.quote?.trim()){n.linkHighlightSelect={isReadingPoint:!0,plan:{sourceMode:p.source==="split"?"split":"view"},quote:y.quote,section:y.section||"question",occurrence:y.occurrence||0,busy:!1},xt();return}n.linkHighlightSelect={isReadingPoint:!0,plan:{sourceMode:p.source==="split"?"split":"view"},quote:"",section:"question",occurrence:0,busy:!1},p.source==="split"?x():q()}),A.querySelector("#btn-edit-memory")?.addEventListener("click",()=>{let p=n.cardEdit;if(!p)return;n.editOverflowOpen=!1;let{id:y}=p.card,h=p.title;Le(y,h)})}function xl(e){return String(e||"").replace(/!\[([^\]]*)\]\([^)]*\)/g,"$1").replace(/\[([^\]]+)\]\([^)]*\)/g,"$1").replace(/(`+)([^`]*?)\1/g,"$2").replace(/(\*\*|__|~~|==)([^\n]*?)\1/g,"$2").replace(/([*_])([^\n]*?)\1/g,"$2").replace(/\\([\\`*_{}[\]()#+\-.!])/g,"$1").trim()}function kt(e,t){let r=String(e||"");if(!r)return[];let s=Math.min(r.length,3e5),i=1e3,a=[],o=0,l=0,c="",d=0,u=!1,b=0;for(;o<s&&a.length<i;){let f=r.indexOf(`
+`,o),g=f===-1||f>s?s:f,$=g>o&&r.charCodeAt(g-1)===13?g-1:g,I=r.slice(o,$),T=o;if(o=f===-1?s:f+1,c){new RegExp(`^\\s{0,3}${c}{${d},}\\s*$`).test(I)&&(c="",d=0),l+=1;continue}let p=/^\s{0,3}(`{3,}|~{3,})/.exec(I);if(p&&!u){c=p[1][0],d=p[1].length,l+=1;continue}if(/^\s{0,3}\$\$\s*$/.test(I)){u=!u,l+=1;continue}if(u){l+=1;continue}let y=/^\s{0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*#*[ \t]*$/.exec(I);if(y){a.push({section:t,index:b,level:y[1].length,label:xl(y[2]||"")||"未命名标题",offset:T,line:l}),b+=1,l+=1;continue}if(o<s&&I.trim()&&!/^\s{0,3}(?:>|[-*+]|\d+\.)\s/.test(I)){let h=r.indexOf(`
+`,o),S=h===-1||h>s?s:h,E=S>o&&r.charCodeAt(S-1)===13?S-1:S,L=r.slice(o,E),M=/^\s{0,3}(=+|-+)[ \t]*$/.exec(L);if(M){a.push({section:t,index:b,level:M[1][0]==="="?1:2,label:xl(I)||"未命名标题",offset:T,line:l}),b+=1,o=h===-1?s:h+1,l+=2;continue}}l+=1}return a}function El(e){let t=A.querySelector(e);if(!t)return[];let r=[];for(let s of["content","answer"]){let i=t.querySelector(`[data-outline-section="${s}"]`);if(!i)continue;i.querySelectorAll("h1, h2, h3, h4, h5, h6").forEach((o,l)=>{let c=Number(o.tagName.slice(1))||1;r.push({section:s,index:l,level:c,label:(o.textContent||"").trim()||"未命名标题"})})}return r}function En(e){let t=[],r=null;if(e==="view"&&n.cardView)r=n.cardView,t=El(".card-view-page"),t.length||(t=[...kt(r.content,"content"),...r.kind==="cloze"?kt(r.answer,"answer"):[]]);else if(e==="split"&&n.splitCard){r=n.splitCard;let a=k?.querySelector?.(".split-card-pane");if(a)for(let o of["content","answer"]){let l=a.querySelector(`.md-body[data-outline-section="${o}"]`);l&&l.querySelectorAll("h1, h2, h3, h4, h5, h6").forEach((c,d)=>{let u=(c.textContent||"").trim();u&&t.push({level:Number(c.tagName.slice(1))||1,label:u,section:o,index:d,offset:0})})}t.length||(t=[...kt(r.content,"content"),...r.kind==="cloze"?kt(r.answer,"answer"):[]])}else if(e==="edit"&&n.cardEdit){let a=n.cardEdit;r=a.card;let o=a.card.kind==="cloze";if(a.previewMode)t=El(".card-edit-page");else{let l=A.querySelector("#edit-content")?.value??a.content,c=o?A.querySelector("#edit-answer")?.value??a.answer:"";a.content=l,o&&(a.answer=c),t=[...kt(l,"content"),...o?kt(c,"answer"):[]]}}let s=Array.isArray(r?.readingPoints)?r.readingPoints:[],i=!t.length&&s.length?"points":"outline";n.outlineSheet={source:e,tab:i,items:t,readingPoints:s,cardId:r?.id||null},q()}function Iu(e,t){n.outlineSheet=null,q();let s=(t==="split"?k:A).querySelector?.(t==="split"?".split-card-pane":".card-view-page");if(!s)return;let i=s.querySelector(`mark[data-rp-id="${e.id}"]`);if(i){i.scrollIntoView({behavior:"smooth",block:"center"}),i.classList.add("is-flash"),setTimeout(()=>i.classList.remove("is-flash"),1200);return}s.querySelector(`.md-body[data-outline-section="${e.section==="answer"?"answer":"content"}"]`)?.scrollIntoView({behavior:"smooth",block:"start"})}function Lu(e,t){n.outlineSheet=null,q();let r=t==="view"||t==="split"||!!n.cardEdit?.previewMode,s=t==="split"?k:A,i=t==="edit"?".card-edit-page":t==="split"?".split-card-pane":".card-view-page",a=s.querySelector?.(i);if(!a)return;let o=a.querySelector(".scroll-area");if(r){let b=a.querySelector(`[data-outline-section="${e.section}"]`)?.querySelectorAll("h1, h2, h3, h4, h5, h6")?.[e.index];if(!b)return;if(o&&typeof b.getBoundingClientRect=="function"&&typeof o.getBoundingClientRect=="function"){let f=b.getBoundingClientRect().top-o.getBoundingClientRect().top+o.scrollTop-12;o.scrollTop=Math.max(0,f)}else typeof b.scrollIntoView=="function"&&b.scrollIntoView({behavior:"smooth",block:"start"});b.classList.add("outline-jump-target"),setTimeout(()=>b.classList.remove("outline-jump-target"),1200);return}let l=e.section==="answer"?"edit-answer":"edit-content",c=a.querySelector(`#${l}`);if(!c)return;if(c.hidden){c.hidden=!1;let u=a.querySelector(`.fold-field[aria-controls="${l}"]`);u&&u.setAttribute("aria-expanded","true")}let d=Math.max(0,Math.min(Number(e.offset||0),c.value.length));if(n.cardEdit&&(n.cardEdit.activeField=e.section==="answer"?"answer":"content"),c.focus(),typeof c.setSelectionRange=="function"&&c.setSelectionRange(d,d),o){let u=Math.max(1,c.value.split(`
+`).length),b=Math.min(1,Math.max(0,Number(e.line||0)/u)),f=(c.offsetTop||0)+b*(c.scrollHeight||c.offsetHeight||0)-24;o.scrollTop=Math.max(0,f)}}pe.libraryDialog=wu;pe.libraryAdmin=Su;var Ne={data:null,mode:"",dir:"",children:null};function Qt(){let e=ve("system"),t=String(n.treeSort?.system?.dir||"");if(Ne.data===n.systemData&&Ne.mode===e&&Ne.dir===t&&Ne.children)return Ne.children;let r=qt("system",n.systemData),{containers:s,cards:i}=n.systemData,a=new Map;for(let c of s){let d=Number(c.count||0);a.set(c.id,{id:c.id,kind:"folder",createdAt:c.createdAt,title:c.title,parentId:c.parentId||null,position:Number(c.position??0),total:d,hasRemoteKids:r&&d>0})}for(let c of i)a.set(c.id,{id:c.id,kind:c.kind,createdAt:c.createdAt,title:c.title,parentId:c.containerId||null,ownerContainerId:c.systemFolderId||c.containerId||null,hasRemoteKids:r&&!!c.hasChildren,position:Number(c.position??0),total:0});for(let c of a.values())c.parentId&&!a.has(c.parentId)&&(c.parentId=null);let o=new Map;for(let c of a.values()){let d=o.get(c.parentId)||[];d.push(c),o.set(c.parentId,d)}let l=ct("system","system-folder:default");for(let c of o.values())c.sort(l);return Ne.data=n.systemData,Ne.mode=e,Ne.dir=t,Ne.children=o,o}function Ms(){let e=Qt(),t=Dt(e,n.collapsedSystemFolders),r=ie()&&!C.treePicker,s=`
+    <div class="tree-header">
+<span class="tree-header-title">体系树</span>
+      ${dt("system")}
+      <button type="button" class="tree-header-btn" id="btn-system-collapse" title="全部折叠">${O("chevrons-in",17)}</button>
+</div>
+<div class="scroll-area tree-scroll-area has-toolbar">
+<div class="zone-tree-list mobile-tree">
+        ${t}
+      </div>
+</div>
+    <nav class="todo-toolbar" aria-label="体系操作">
+<button type="button" data-system-bar="view">查看</button>
+<button type="button" data-system-bar="move">调整</button>
+<button type="button" data-system-bar="graph">图谱</button>
+    </nav>
+  `;return`<div class="zone-shell" data-zone-shell="system">
+<div class="appbar">
+<button type="button" class="ab-btn" id="btn-drawer" title="菜单">${O("menu",20)}</button>
+<div class="abbar-right">
+<button type="button" class="ab-btn" id="btn-system-add" title="新建体系卡片">${O("plus",20)}</button>
+<button type="button" class="ab-btn" id="btn-relation-tree" title="关联树" aria-label="关联树">${O("relation-tree",20)}</button>
+<button type="button" class="ab-btn ab-btn-zone" id="btn-zone-switch" title="切换区域" aria-label="切换区域" aria-expanded="${n.zoneMenuOpen}">
+          <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/></svg>
+</button>
+        ${pt()}
+      </div>
+</div>
+    ${r?`
+      <div class="split-layout" style="--split-left:${n.splitLeftPercent}%">
+<div class="split-left">${s}</div>
+<div class="split-divider" id="split-divider" role="separator" aria-orientation="vertical" aria-label="拖动调节分栏比例"></div>
+<div class="split-right">${dn("system")}</div>
+</div>
+    `:s}
+  </div>`}function Fl(){k.querySelector("#btn-system-collapse")?.addEventListener("click",()=>{let e=(n.systemData.containers||[]).map(r=>r.id),t=e.some(r=>!n.collapsedSystemFolders.has(r));n.collapsedSystemFolders=new Set(t?e:[]),ut()||x()}),k.querySelectorAll("[data-system-bar]").forEach(e=>{e.addEventListener("click",()=>{let t=e.getAttribute("data-system-bar"),r=n.selectedSystemId;if(t==="graph")return void Pt(r||null);if(t==="view")return Ot("system");if(!r)return w("先选中一张卡片");if(t==="move")return Je()})}),k.querySelector("#btn-system-add")?.addEventListener("click",()=>{we("system")})}var zl={col1:{title:"标题",question:"问题",answer:"答案",tags:"标签"},col2:{due:"到期",status:"状态",deck:"位置",answer:"答案",tags:"标签"}};function aa(e){return`共 ${Math.max(e,n.browseTotal||0).toLocaleString()} 张卡片`}function _l(e){return e==="col1"?n.browseCol1:n.browseCol2}function jl(){return`<div class="cb-col-header">${["col1","col2"].map(t=>{let r=zl[t],s=r[_l(t)]||Object.values(r)[0];return`<button type="button" class="cb-col-btn" id="btn-cb-${t}" aria-haspopup="true">
+<span>${s}</span><span class="dd-caret">▾</span></button>`}).join("")}</div>`}function Vl(e){let t=e==="col1"?"align-left":"align-right-col",r=Object.entries(zl[e]).map(([s,i])=>`<button type="button" class="popup-item ${_l(e)===s?"is-selected":""}" data-set-${e}="${s}">${i}</button>`);return`<div class="popup-backdrop" data-close-overlay="browsePopup">
+<div class="popup-menu ${t}" onclick="event.stopPropagation()">${r.join("")}</div></div>`}var Zl=80,la=new Set,Gl=null,ca=null;function Jl(e){e.loadMore&&(Gl=e.loadMore),e.bindRows&&(ca=e.bindRows)}function ua(e){la.delete(e)||la.add(e)}function It(e){let t=r=>!!(r&&r!=="—");return n.browseScope==="system"&&t(e.systemTitle)?e.systemTitle:e.kind==="cloze"&&t(e.deckTitle)?e.deckTitle:t(e.folderTitle)?e.folderTitle:t(e.systemTitle)?e.systemTitle:"—"}function oa(e){let t=It(e);return t&&t!=="—"?!0:!!e.tagsText}function Kl(e,t){return t==="title"?e.title:t==="question"?e.questionSnippet||e.title:t==="answer"?e.answerSnippet||"—":t==="due"?e.dueText||e.statusLabel:t==="status"?e.statusLabel:t==="deck"?It(e):t==="tags"?e.tagsText||"—":""}function Tu(e,t,r,s=0){let i=e.status==="paused"?"is-paused":e.status==="hold"?"is-hold":e.blocked?"is-blocked":"",a=r&&(n.browseSelectAll?!n.browseExcluded.has(e.id):t.has(e.id)),o=[i,r?"is-select-mode":"",a?"is-selected":""].filter(Boolean).join(" "),l=e.kind||"cloze",c=[],d=It(e);d&&d!=="—"&&c.push(d),e.tagsText&&c.push(e.tagsText);let u=n.browseScope==="review",b=u?Kl(e,n.browseCol1):e.title,f=u?n.browseCol2:"due",g=e.status==="paused"||e.status==="hold",$=Kl(e,f);if(u&&g&&f==="due"&&($=""),f==="due"&&g&&e.dueAt&&e.dueAt>0){let T=new Date(e.dueAt);$=`${T.getFullYear()}-${String(T.getMonth()+1).padStart(2,"0")}-${String(T.getDate()).padStart(2,"0")}`}let I=u&&!g&&f!=="status"&&e.statusLabel&&$!==e.statusLabel?`<span class="cb-status-pill is-${m(e.status||"todo")}">${m(e.statusLabel)}</span>`:"";return`<div class="cb-row ${u?"":"cb-tree-card "}${o}" data-browse-card-id="${m(e.id)}" style="--depth:${s}"${r?` aria-selected="${a}"`:` data-open-card="${m(e.id)}"`}>
+<div class="cb-cell cb-cell-main">
+          ${r?`<span class="cb-check${a?" is-checked":""}">${a?"✓":""}</span>`:""}
+          <div class="cb-main-stack"><div class="cb-main-line"><span class="cb-kind-pill kind-${m(l)}">${m(et(l))}</span><span class="cb-title-text">${m(b||"")}</span></div>${c.length?`<div class="cb-sub-line">${m(c.join(" · "))}</div>`:""}</div>
+</div>
+<div class="cb-cell cb-cell-right"><span class="cb-right-val">${m($)}</span>${I}</div>
+</div>`}function da(e,t,r){if(e.type==="card")return Tu(e.card,t,r,e.depth);if(e.type==="row"){let s=Ps(e.node,e.depth,e.kids,e.collapsed,!1,e.last,e.rails),i=String(e.node.id),a=e.cls?s.replace('class="tree-row',`class="tree-row${e.cls}`):s;if(e.node.kind==="folder")return a;let o=n.browseSelectAll?!n.browseExcluded?.has(i):!!n.browseSelected?.has(i),l=n.browseSelectMode?`<span class="browse-tree-check${o?" is-checked":""}" data-browse-tree-check="${m(i)}" role="checkbox" aria-checked="${o}">${o?"✓":""}</span>`:"";return a.replace('<button type="button" class="tree-label"',`${l}<button type="button" class="tree-label"`).replace(`data-tree-node="${m(i)}"`,`data-tree-node="${m(i)}" data-browse-card-id="${m(i)}"`)}return""}function Cu(e){let t=n.browseScope||"todo",r=[];if(!e.length)return r;if(t==="review")return e.map(i=>({type:"card",card:i,depth:0}));if(t==="todo"||t==="system"){let i=t==="todo"?Ee().children:Qt(),a=t==="todo"?n.collapsedTodoFolders:n.collapsedSystemFolders,o=n.browseFilterState||{statuses:[],kinds:[],tags:[]},l=!!(n.browseQuery||"").trim()||n.browseFilter!=="all"||o.statuses.length>0||o.kinds.length>0||o.tags.length>0,c=new Set(e.map(T=>T.id)),d=new Map(e.map(T=>[T.id,T])),u=T=>{let p=d.get(T);return p?.status==="paused"?" is-paused":p?.status==="hold"?" is-hold":p?.blocked?" is-blocked":""},b=T=>{let p=d.get(T)?.statusLabel||"";return p==="待办"||p==="待办中"||p==="新卡"?"":p},f=(T,p)=>({...T,trailing:`<span class="browse-row-status">${m(b(p))}</span>`}),g=n.browseContainerId&&n.browseContainerId!=="__all__"?n.browseContainerId:null,$=(T,p,y)=>{let h=i.get(T)||[],S=[],E=!1;return h.forEach((L,M)=>{let P=String(L.id),H=L.kind==="folder",N=M===h.length-1;if(H){let F=$(P,p+1,[...y,N]);if(l&&!F.has)return;let j=a.has(P),z=!!(F.html.length||(i.get(P)||[]).length);S.push({type:"row",node:L,depth:p,last:N,kids:z,collapsed:j,rails:y,cls:""}),j||S.push(...F.html),E=!0}else(!l||c.has(P))&&(S.push({type:"row",node:f(L,P),depth:p,last:N,kids:!1,collapsed:!1,rails:y,cls:u(P)}),E=!0)}),{html:S,has:E}};return $(g,0,[]).html}let s=new Map;for(let i of e){let a=i.kind==="cloze"?"review":i.kind==="material"&&i.systemFolderId?"system":"todo",o=It(i),l=`${a}:${o}`;s.has(l)||s.set(l,{title:o,cards:[]}),s.get(l).cards.push(i)}for(let[i,a]of s){let o=`zone:${i}`,l=la.has(o);if(r.push({type:"row",node:{id:o,kind:"folder",title:a.title,total:a.cards.length},depth:0,last:!1,kids:!0,collapsed:l,rails:[]}),!l)for(let c of a.cards)r.push({type:"card",card:c,depth:1})}return r}function Pn(e){if(C.browseWindow=null,n.browseError)return'<div class="empty-box"><p>搜索语法有误，请修正上方表达式</p></div>';if(!e.length)return'<div class="empty-box"><p>没有符合条件的卡片</p></div>';let t=n.browseSelected||new Set,r=!!n.browseSelectMode,s=Cu(e),i=n.browseScope==="todo"||n.browseScope==="system";if(s.length>Zl)return C.browseWindow={rows:e,items:s,selectMode:r},i?'<div class="browse-window mobile-tree"></div>':'<div class="browse-window"></div>';let a=s.map(o=>da(o,t,r)).join("");return i?`<div class="mobile-tree">${a}</div>`:a}function qn(e,t=!1){let r=e,s=r?.querySelector(".browse-window"),i=C.browseWindow,a=i?.items||[];if(!r)return;if(!s||!i||!a.length){ca?.(r);return}let o=!!i.selectMode,l=t&&r.scrollTop||0,c=E=>a.findIndex(E),d=(E,L)=>{if(E<0)return L;s.innerHTML=da(a[E],new Set,o);let M=s.firstElementChild;return M?.getBoundingClientRect?.().height||M?.offsetHeight||L},u=d(c(E=>E.type==="card"&&oa(E.card)),58),b=d(c(E=>E.type==="card"&&!oa(E.card)),Math.min(44,u)),f=d(c(E=>E.type==="folder"||E.type==="row"),38),g=new Float64Array(a.length+1);for(let E=0;E<a.length;E+=1){let L=a[E];g[E+1]=g[E]+(L.type==="row"||L.type==="folder"?f:oa(L.card)?u:b)}s.style.boxSizing="border-box",s.style.height=`${g[a.length]}px`,t&&(r.scrollTop=l);let $=E=>{let L=0,M=a.length;for(;L<M;){let P=L+M>>>1;g[P+1]<=E?L=P+1:M=P}return Math.min(a.length-1,L)},I=-1,T=-1,p=!1,y=(E=!1)=>{if(p=!1,!s.isConnected)return;let L=r.scrollTop||0,M=r.clientHeight||640,P=$(Math.max(0,L)),H=Math.min(a.length,$(L+M)+1);if(H>=a.length-30&&n.browseHasMore&&!n.browseLoadingMore&&Gl?.(),!E&&I>=0&&(I===0||P>=I+10)&&(T===a.length||H<=T-10))return;I=Math.max(0,P-30),T=Math.min(a.length,H+30);let N=n.browseSelected||new Set,F=[];for(let j=I;j<T;j+=1)F.push(da(a[j],N,o));s.style.paddingTop=`${g[I]}px`,s.innerHTML=F.join(""),ca?.(s)},h=()=>{p||(p=!0,requestAnimationFrame(()=>y(!1)))},S=r;S.__browseScrollHandler&&(S.removeEventListener("scroll",S.__browseScrollHandler),S.removeEventListener("touchend",S.__browseScrollHandler)),S.__browseScrollHandler=h,S.addEventListener("scroll",h,{passive:!0}),S.addEventListener("touchend",h,{passive:!0}),y(!0)}var Lt=null;var Wl=typeof Intl<"u"&&Intl.Collator?new Intl.Collator("zh-CN",{numeric:!0}):null,Ul=(e,t)=>Wl?Wl.compare(e,t):String(e||"").localeCompare(String(t||""),"zh-CN");function Ds(){let e=n.browseQuery.trim().toLowerCase(),t=Me(),r=(n.browseCards||[]).filter(s=>n.browseServerFiltered?!0:ol(s,t)?e?String(s.title||"").toLowerCase().includes(e)||String(s.questionSnippet||"").toLowerCase().includes(e)||String(s.answerSnippet||"").toLowerCase().includes(e)||String(s.tagsText||"").toLowerCase().includes(e)||String(s.deckTitle||"").toLowerCase().includes(e)||String(s.folderTitle||"").toLowerCase().includes(e):!0:!1);return n.browseSort==="title"?r=[...r].sort((s,i)=>Ul(String(s.title||""),String(i.title||""))):n.browseSort==="due"?r=[...r].sort((s,i)=>(s.dueAt||0)-(i.dueAt||0)):n.browseSort==="deck"&&(r=[...r].sort((s,i)=>Ul(It(s),It(i)))),r}function Os(){let e=n.browseScope||"todo",t=Ds(),r=Dn(),s=!!n.browseSelectMode,i=Me(),a=al(i),o=e==="review",l=[["btn-cb-search","搜索","search"],["btn-browse-select",s?"完成":"多选",s?"check":"list-checks"],["btn-cb-sort","排序",""],["btn-cb-filter","筛选","filter"]].map(([I,T,p])=>`<button type="button" id="${I}" aria-label="${T}">${p?O(p,18):'<span aria-hidden="true">⇅</span>'}${p==="filter"&&a>0?`<span class="ab-btn-badge">${a}</span>`:""}</button>`).join(""),c=!!(n.browseSearchOpen||n.browseQuery),d=ys(n.browseQuery||""),u=[["review","复习区"],["todo","待办区"],["system","体系区"]],b=ii(),f=jr(),g=o?aa(t.length):"",$=r===0||n.browseBatchBusy?" disabled":"";return`
+<div class="appbar cb-appbar">
+<div class="cb-appbar-normal"${c?" hidden":""}>
+${o&&n.browseReturnScreen!=="overview"?`<button type="button" class="ab-btn" id="btn-drawer" title="菜单">${O("menu",20)}</button>`:`<button type="button" class="ab-btn" id="btn-browse-back" title="返回" aria-label="返回">${O("corner-up-left",20)}</button>`}
+<button type="button" class="cb-title-btn" id="btn-cb-container" title="${m(f)}">
+<span class="cb-title-stack">
+<span class="cb-title-main">${m(b)}</span>
+${o?`<span class="cb-title-sub" id="browse-title-sub">${g}</span>`:""}
+</span>
+<span class="cb-title-caret" aria-hidden="true">▾</span>
+</button>
+<div class="abbar-right">
+<button type="button" class="ab-btn ab-btn-zone" id="btn-cb-scope" title="切换浏览区域" aria-label="切换浏览区域" aria-expanded="${n.browsePopup==="scope"}">${O("layers",19)}</button>
+<button type="button" class="ab-btn" id="btn-cb-more" title="更多" aria-label="更多">${O("more-vertical",18)}</button>
+${n.browsePopup==="scope"?`
+<div class="zone-dismiss" data-cb-scope-close="1"></div>
+<div class="zone-switch-sheet" role="group" aria-label="切换浏览区域">
+${u.map(([I,T])=>`<button type="button" data-browse-scope="${I}" aria-pressed="${e===I}">${T}</button>`).join("")}
+</div>
+`:""}
+</div>
+</div>
+<div class="cb-appbar-search" id="cb-search-panel"${c?"":" hidden"}>
+<button type="button" class="ab-btn" id="btn-cb-search-close" title="收起搜索" aria-label="收起搜索">${O("arrow-left",19)}</button>
+<input type="search" id="browse-search" class="cb-appbar-search-input" aria-label="搜索卡片" placeholder="搜索标题/正文或 deck: tag: is: prop: rated:" value="${m(n.browseQuery)}" />
+<button type="button" class="ab-btn cb-search-clear${d?" is-saved":""}" id="btn-browse-search-save" title="${d?"从我的搜索移除":"保存到我的搜索"}"${n.browseQuery.trim()?"":" hidden"}>${O("star",17)}</button>
+<button type="button" class="ab-btn cb-search-clear" id="btn-browse-search-clear" title="清空搜索"${n.browseQuery?"":" hidden"}>${O("x",18)}</button>
+<button type="button" class="ab-btn" id="btn-cb-more-search" title="更多" aria-label="更多">${O("more-vertical",18)}</button>
+</div>
+</div>
+${c?fl():""}
+<div id="browse-error" class="cb-error-banner" role="alert"${n.browseError?"":" hidden"}>${m(n.browseError)}</div>
+${dl(i)}
+${s?`
+<div class="cb-select-strip">
+<span id="browse-selected-count">${n.browseCollectProgress||`已选 ${r} 张`}</span><span class="cb-select-hint">更多操作在右上角 ⋮</span>
+
+</div>
+`:""}
+${o?jl():`<div class="tree-header"><span class="tree-header-title">${e==="system"?"体系树":"待办树"}</span>${dt(e)}<button type="button" class="tree-header-btn" id="btn-browse-collapse" title="全部折叠">${O("chevrons-in",17)}</button></div>`}
+<div class="scroll-area${o?"":" tree-scroll-area"}" id="browse-results">
+${Pn(t)}
+</div>
+${s?`<div class="cb-batch-bar" id="browse-batch-bar" role="toolbar" aria-label="批量操作">
+${Te(C.localPrefs.menuLayouts,"browse.batch",[{action:"todoEval",label:"待办评价"},{action:"tagAdd",label:"加标签"},{action:"tagRemove",label:"去标签"},{action:"hold",label:"留存判断"},{action:"unhold",label:"取消留存"},{action:"move",label:"移至"},{action:"delete",label:"删除"}]).map(({action:T,label:p})=>`<button type="button" class="cb-batch-btn${T==="delete"?" is-danger":""}" data-batch-action="${T}"${$}>${p}</button>`).join("")}
+</div>`:""}
+<nav class="format-bar" id="bb-bar" aria-label="浏览卡片操作"><div class="format-buttons">
+${s?"":`<button type="button" id="bb-view" aria-label="查看">${O("eye",20)}</button><button type="button" id="bb-adjust" aria-label="移至">${O("arrow-up",20)}</button><button type="button" id="bb-info" aria-label="信息">${O("info",20)}</button>`}
+${l}
+</div></nav>
+  `}function Tt(){if(n.screen!=="browse")return;let e=Ds();if(n.browseScope==="review"){let s=k.querySelector("#browse-title-sub");s&&(s.textContent=aa(e.length))}let t=k.querySelector("#browse-error");t&&(t.textContent=n.browseError||"",t.hidden=!n.browseError);let r=k.querySelector("#browse-results");r&&(r.innerHTML=Pn(e),qn(r)),en()}async function Yl(){clearTimeout(Lt),Lt=null;try{await ee()&&Tt()}catch(e){w(String(e?.message||e))}}async function qs(e,t,r,s){let i;try{i=s||await Hs()}catch(a){return w(String(a?.message||a)),!1}if(!i.length){let a="请先选择卡片";return r&&(r.textContent=a),w(a),!1}if(n.browseBatchBusy)return!1;if(typeof v.batchCards!="function"){let a="当前环境不支持批量操作";return r&&(r.textContent=a),w(a),!1}n.browseBatchBusy=!0,Tt();try{let a={cardIds:i,action:e};t!==void 0&&(a.value=t);let o=await v.batchCards(a),l=typeof o?.count=="number"?o.count:i.length;return n.browseSelected.clear(),n.browseSelectAll=!1,n.browseExcluded=new Set,n.browsePendingIds=null,await Promise.allSettled([ee(),v.decks?v.decks().then(c=>{c&&(n.deckData=c)}):Promise.resolve(),v.todoTree?v.todoTree().then(c=>{c&&(n.todoData=c)}):Promise.resolve(),v.systemTree?v.systemTree().then(c=>{c&&(n.systemData=c)}):Promise.resolve()]),w(`已处理 ${l} 张卡片`),x(),!0}catch(a){let o=String(a?.message||a);return r&&(r.textContent=o),w(o),(e==="hold"||e==="unhold"||e==="delete")&&await Promise.allSettled([ee(),v.decks?v.decks().then(l=>{l&&(n.deckData=l)}):Promise.resolve(),v.todoTree?v.todoTree().then(l=>{l&&(n.todoData=l)}):Promise.resolve(),v.systemTree?v.systemTree().then(l=>{l&&(n.systemData=l)}):Promise.resolve()]),!1}finally{n.browseBatchBusy=!1,n.screen==="browse"&&Tt()}}async function Au(e,t){let r=t||[...n.browseSelected||[]];if(!r.length)return w("请先选择卡片");let s=e==="tagAdd",i=[];if(s&&typeof v.allTags=="function")try{let u=await v.allTags();i=Array.isArray(u?.tags)?u.tags.map(b=>b.name).filter(Boolean).slice(0,24):[]}catch{i=[]}else if(!s){let u=new Set;for(let b of n.browseCards||[])if(n.browseSelected.has(b.id))for(let f of b.tags||[])f.raw==="hold"||f.raw==="buried"||u.add(f.raw==="leech"?"leech":f.label||f.raw);i=[...u].slice(0,24)}let a=Y(`
+    <form class="batch-form">
+      <strong>${s?"批量加标签":"批量去标签"}</strong>
+      <small>${s?`为已选 ${r.length} 张卡片添加标签（空格分隔）`:`从已选 ${r.length} 张卡片移除标签（空格分隔）`}</small>
+<label>标签
+        <input type="text" id="batch-tags-input" name="tags" class="text-input" placeholder="${s?"空格分隔多个标签":"空格分隔要移除的标签"}" autocomplete="off" required />
+</label>
+      ${i.length?`
+        <div class="batch-tag-chips">
+          ${i.map(u=>`<button type="button" class="batch-tag-chip" data-pick-batch-tag="${m(u)}">${m(u)}</button>`).join("")}
+        </div>
+      `:""}
+      <div role="alert"></div>
+      <footer>
+<button type="button" class="btn-flat" data-dialog-cancel>取消</button>
+<button type="submit" class="btn-flat is-primary" id="btn-batch-confirm">${s?"确认添加":"确认移除"}</button>
+      </footer>
+    </form>
+  `);a.id="browse-batch-dialog";let o=a.querySelector("form"),l=a.querySelector("#batch-tags-input"),c=a.querySelector('[role="alert"]'),d=a.querySelector("#btn-batch-confirm");a.querySelector("[data-dialog-cancel]").onclick=()=>a.close(),a.querySelectorAll("[data-pick-batch-tag]").forEach(u=>{u.onclick=()=>{let b=u.getAttribute("data-pick-batch-tag"),f=Qe(l.value),g=f.includes(b)?f.filter($=>$!==b):[...f,b];l.value=g.join(" "),u.classList.toggle("is-active",g.includes(b)),l.focus()}}),o.onsubmit=async u=>{u.preventDefault();let b=l.value.trim();if(!b){c.textContent="请输入至少一个标签";return}if(d.disabled)return;d.disabled=!0,c.textContent="",await qs(e,b,c)?a.close():d.disabled=!1},l?.focus()}function Xl(){let e=n.browsePendingIds||void 0;Ka((t,r,s)=>qs(t,r,s,e))}async function Mu(e){if(e)try{await v.setCardPaused(e,{enabled:!0,memoryMode:"preserve"}),w("已加入复习"),await ee(),x()}catch(t){w(String(t?.message||t))}}async function Ql(e){if(n.browseCollectProgress)return;let t;try{t=await Hs()}catch(r){w(String(r?.message||r));return}if(!t.length)return w("请先选择卡片");if(e==="enrollReview")return void Mu(t[0]);if(e==="todoEval")return hl(t);if(e==="tagAdd"||e==="tagRemove")return void Au(e,t);if(e==="hold"||e==="unhold")return void qs(e,void 0,null,t);if(e==="move")return n.browsePendingIds=t,Xl();if(e==="delete")return n.browseBatchBusy||Sr({ids:t},!1)?void 0:Se("批量删除卡片",`确定将已选 ${t.length} 张卡片移入回收站？`,"删除",!0,()=>qs("delete",void 0,null,t))}function Dn(){return n.browseSelectAll?Math.max(0,Number(n.browseTotal||0)-(n.browseExcluded?n.browseExcluded.size:0)):n.browseSelected?n.browseSelected.size:0}function en(){let e=Dn(),t=!!n.browseCollectProgress,r=k.querySelector("#browse-selected-count");r&&(r.textContent=n.browseCollectProgress||`已选 ${e} 张`),k.querySelectorAll("#browse-batch-bar [data-batch-action]").forEach(s=>{s.disabled=e===0||n.browseBatchBusy||t})}async function Hs(){if(!n.browseSelectAll)return[...n.browseSelected||[]];let e=n.browseSelectionKey,t=n.browseScope||"todo",r=t==="all"||n.browseContainerId==="__all__"?null:n.browseContainerId,s=pr(n.browseQuery||"",Me()),i=[],a=n.browseExcluded||new Set,o=Number(n.browseTotal||0),l=null,c=0;n.browseCollectProgress=`正在整理已选卡片 0/${o}`,en();try{for(;;){let d=await v.browseCards({scope:t,containerId:r,query:s,limit:200,...l?{afterUpdated:l.updatedAt,afterNid:l.nid}:{}});if(n.browseSelectionKey!==e||!n.browseSelectAll)throw Error("筛选已变化，已取消全选。");let u=Array.isArray(d?.cards)?d.cards:[];for(let b of u)a.has(b.id)||i.push(b.id);if(c+=u.length,n.browseCollectProgress=`正在整理已选卡片 ${Math.min(c,o)}/${o}`,en(),!d?.hasMore||!d?.nextCursor||!u.length)break;l=d.nextCursor}return i}finally{n.browseCollectProgress="",en()}}function Pu(){let e=n.browseSelected,r=(n.browseSelectMode&&!n.browseSelectAll&&e&&e.size===1?[...e][0]:null)||n.browseCurrentId;return(n.browseCards||[]).find(s=>s.id===r)||null}function qu(e){e.querySelectorAll('.tree-row[data-has-kids="1"]').forEach(t=>{t.addEventListener("dblclick",r=>{if(r.target.closest("[data-toggle-node],[data-browse-tree-check]"))return;let s=t.querySelector("[data-toggle-node]");s&&s.click()})}),e.querySelectorAll('.tree-row[data-kind="folder"]').forEach(t=>{t.addEventListener("click",r=>{r.target.closest("[data-toggle-node],[data-browse-tree-check]")||e.querySelectorAll(".tree-row").forEach(s=>s.classList.toggle("is-active",s===t))})}),e.querySelectorAll("[data-browse-tree-check]").forEach(t=>{t.addEventListener("click",r=>{r.stopPropagation();let s=t.getAttribute("data-browse-tree-check");if(!s)return;n.browseSelectAll?(n.browseExcluded||(n.browseExcluded=new Set),n.browseExcluded.has(s)?n.browseExcluded.delete(s):n.browseExcluded.add(s)):(n.browseSelected||(n.browseSelected=new Set),n.browseSelected.has(s)?n.browseSelected.delete(s):n.browseSelected.add(s));let i=n.browseSelectAll?!n.browseExcluded.has(s):n.browseSelected.has(s);t.classList.toggle("is-checked",i),t.setAttribute("aria-checked",String(i)),t.textContent=i?"✓":"",en()})}),e.querySelectorAll("[data-toggle-node]").forEach(t=>{t.addEventListener("click",r=>{r.stopPropagation();let s=t.getAttribute("data-toggle-node");if(!s)return;let i=n.browseScope;if(i==="all")ua(s);else{let a=i==="system"?n.collapsedSystemFolders:n.collapsedTodoFolders,o=a.has(s);if(o?a.delete(s):a.add(s),o){let l=i==="system"?n.systemData:n.todoData;if(l?.lazyTree){let c=(l.cards||[]).find(d=>d.id===s);c?tt(i,c.systemFolderId||c.folderId||c.containerId||"",!1,s):tt(i,s,!1,"")}}}Tt()})}),e.querySelectorAll("[data-browse-folder-id]").forEach(t=>{t.addEventListener("click",()=>{let r=t.getAttribute("data-browse-folder-id");r&&(ua(r),Tt())})}),e.querySelectorAll("[data-browse-card-id]").forEach(t=>{let r=t.getAttribute("data-browse-card-id"),s=Ke(t,()=>!!(n.browseSelectMode||!r),()=>Or(r,t.querySelector(".cb-title-text")?.textContent||"",Ql));t.addEventListener("click",()=>{if(!r||s.consumeLongPress())return;if(t.classList.contains("tree-row")){n.browseCurrentId=r,e.querySelectorAll(".tree-row").forEach(o=>o.classList.toggle("is-active",o===t));return}if(!n.browseSelectMode)return n.browseCurrentId=r,void ye(r);if(n.browseSelectAll){n.browseExcluded||(n.browseExcluded=new Set),n.browseExcluded.has(r)?n.browseExcluded.delete(r):n.browseExcluded.add(r);let o=!n.browseExcluded.has(r);t.classList.toggle("is-selected",o),t.setAttribute("aria-selected",String(o));let l=t.querySelector(".cb-check");l&&(l.classList.toggle("is-checked",o),l.textContent=o?"✓":""),en();return}n.browseSelected||(n.browseSelected=new Set);let i=!n.browseSelected.has(r);i?n.browseSelected.add(r):n.browseSelected.delete(r),t.classList.toggle("is-selected",i),t.setAttribute("aria-selected",String(i));let a=t.querySelector(".cb-check");a&&(a.classList.toggle("is-checked",i),a.textContent=i?"✓":""),en()})})}function ec(){if(n.screen!=="browse")return;k.querySelector("#btn-browse-back")?.addEventListener("click",()=>{er()});let e=()=>{let s=Pu();return s||w("请先选择卡片"),s};k.querySelector("#bb-view")?.addEventListener("click",()=>{if(n.browseSelectMode&&Dn()!==1){w("请选择一张卡片");return}let s=e();s&&ye(s.id)}),k.querySelector("#bb-adjust")?.addEventListener("click",()=>{let s=e();s&&(n.browseSelectAll=!1,n.browseExcluded=new Set,n.browseSelected=new Set([s.id]),n.browsePendingIds=[s.id],Xl())}),k.querySelector("#bb-info")?.addEventListener("click",()=>{if(n.browseSelectMode&&Dn()!==1){w("请选择一张卡片");return}let s=e();s&&$t(s)}),k.querySelector("#btn-browse-select")?.addEventListener("click",()=>{n.browseSelectMode=!n.browseSelectMode,n.browseSelectAll=!1,n.browseExcluded.clear(),n.browseSelected&&n.browseSelected.clear(),x()}),k.querySelector("#btn-cb-scope")?.addEventListener("click",()=>{n.browsePopup=n.browsePopup==="scope"?null:"scope",x()}),k.querySelector("[data-cb-scope-close]")?.addEventListener("click",()=>{n.browsePopup=null,x()}),k.querySelectorAll("[data-browse-scope]").forEach(s=>{s.addEventListener("click",async()=>{let i=s.getAttribute("data-browse-scope");if(n.browsePopup=null,!i||i===n.browseScope){x();return}clearTimeout(Lt),Lt=null,n.browseScope=i,n.browseContainerId="__all__",n.browseDeckId="__all__",n.browseSelected&&n.browseSelected.clear(),x();try{await ee(),x()}catch(a){w(String(a?.message||a))}})}),ml(()=>{clearTimeout(Lt),Lt=setTimeout(()=>{Yl()},150)},Yl,()=>{clearTimeout(Lt),Lt=null}),k.querySelector("#btn-browse-select-all")?.addEventListener("click",()=>{n.browseSelectAll=!0,n.browseExcluded=new Set,n.browseSelected&&n.browseSelected.clear(),Tt()}),k.querySelector("#btn-browse-clear-sel")?.addEventListener("click",()=>{n.browseSelected&&n.browseSelected.clear(),n.browseSelectAll=!1,n.browseExcluded=new Set,n.browseCollectProgress="",Tt()}),k.querySelectorAll("#browse-batch-bar [data-batch-action]").forEach(s=>{s.addEventListener("click",()=>{Ql(s.getAttribute("data-batch-action"))})});for(let s of["col1","col2"])k.querySelector("#btn-cb-"+s)?.addEventListener("click",()=>{n.browsePopup=s,q()});let t=n.browseScope||"todo";(t==="todo"||t==="system")&&(k.querySelector("#tree-sort")?.addEventListener("click",()=>{zt();let s=document.createElement("div");s.id="tree-sort-popup",s.innerHTML=`<div class="zone-dismiss"></div><div class="zone-switch-sheet tree-sort-list" role="group" aria-label="排序">${$r[t].map(o=>`<button type="button" data-tree-order="${o}" aria-pressed="${o===ve(t)}">${xr[o]}</button>`).join("")}</div>`,k.append(s);let i=s.querySelector(".tree-sort-list"),a=k.querySelector("#tree-sort").getBoundingClientRect();i.style.left=Math.max(6,a.right-i.offsetWidth)+"px",i.style.top=Math.max(6,Math.min(a.bottom+4,innerHeight-i.offsetHeight-6))+"px",s.querySelector(".zone-dismiss").onclick=zt,s.querySelectorAll("[data-tree-order]").forEach(o=>{o.onclick=()=>{C.localPrefs.treeOrders={...C.localPrefs.treeOrders,[t]:o.dataset.treeOrder},ge({treeOrders:C.localPrefs.treeOrders}),zt(),x()}})}),k.querySelector("#btn-browse-collapse")?.addEventListener("click",()=>{let i=[...(t==="system"?Qt():Ee().children).entries()].filter(([,l])=>l.length>0).map(([l])=>l),a=t==="system"?n.collapsedSystemFolders:n.collapsedTodoFolders,o=i.some(l=>!a.has(l));n.collapsedSystemFolders=t==="system"?new Set(o?i:[]):n.collapsedSystemFolders,n.collapsedTodoFolders=t==="todo"?new Set(o?i:[]):n.collapsedTodoFolders,Tt()})),k.querySelector("#btn-cb-sort")?.addEventListener("click",()=>{n.browsePopup="sort",q()}),k.querySelector("#btn-cb-more")?.addEventListener("click",()=>{n.browsePopup="more",q()});let r=k.querySelector("#browse-results");r&&qn(r)}Jl({loadMore:tc,bindRows:qu});function Rs(){let e=n.snapshot,t=e?.item,r=t?.card,s=e?.counts||{new:0,learning:0,review:0};if(!t||!r)return`
+      <div class="appbar">
+<button type="button" class="ab-btn" id="btn-back-overview">${O("corner-up-left",20)}</button>
+<div class="appbar-title">${m(e?.deckTitle||"复习")}</div>
+<button type="button" class="ab-btn" id="btn-undo" title="撤销" ${e?.canUndo?"":"disabled"}>${O("undo",18)}</button>
+</div>
+<div class="scroll-area">
+<div class="empty-box">
+          <h3>恭喜！当前牌组已完成</h3>
+          <p>本次已完成 ${e?.completed||0} 张卡片</p>
+<button type="button" class="so-start-btn" id="btn-done-back">返回牌组</button>
+</div>
+</div>
+    `;let i=t.previews||{},a=[{rating:1,label:"重来",cls:"again",time:i[1]||""},...C.localPrefs.showHardRating!==!1?[{rating:2,label:"困难",cls:"hard",time:i[2]||""}]:[],{rating:3,label:"良好",cls:"good",time:i[3]||""},...C.localPrefs.showEasyRating!==!1?[{rating:4,label:"简单",cls:"easy",time:i[4]||""}]:[]],o=t.state,l=r.prerequisites?.cards?.length||0,c=(r.tags||[]).filter(d=>d.raw!=="buried");return`
+    <div class="appbar">
+<button type="button" class="ab-btn" id="btn-back-overview">${O("corner-up-left",20)}</button>
+<div class="appbar-title">${m(e.deckTitle)}</div>
+<button type="button" class="ab-btn" id="btn-undo" title="撤销" ${e.canUndo?"":"disabled"}>${O("undo",18)}</button>
+<button type="button" class="ab-btn" id="btn-memory-tree" title="关联树" aria-label="关联树">${O("relation-tree",20)}</button>
+<button type="button" class="ab-btn" id="btn-review-edit" title="编辑卡片" aria-label="编辑卡片">${O("pencil",18)}</button>
+<button type="button" class="ab-btn" id="btn-overflow" title="更多">${O("more-vertical",18)}</button>
+</div>
+<div class="reviewer-bar">
+<div class="reviewer-counts">
+<span class="${s.new?"c-new":"c-zero"} ${o==="new"?"is-active":""}">${s.new}</span>
+<span class="${s.learning?"c-learn":"c-zero"} ${o==="learning"?"is-active":""}">${s.learning}</span>
+<span class="${s.review?"c-rev":"c-zero"} ${o==="review"?"is-active":""}">${s.review}</span>
+</div>
+<div class="reviewer-meta">
+        ${l>0?`<span>先修 ${l}</span>`:""}
+      </div>
+</div>
+<div class="scroll-area">
+<div class="card-canvas">
+<div class="card-subtle-head">
+<div class="card-title-line">${m(r.title)}</div>
+          ${c.length?`
+            <div class="card-tags-line">
+              ${c.map(d=>`<span class="tag-chip ${d.raw==="leech"?"leech":d.raw==="hold"?"hold":""}">${m(d.label)}</span>`).join("")}
+            </div>
+          `:""}
+        </div>
+<div class="md-body">${r.contentHtml}</div>
+        ${n.answerShown?`
+          <hr class="anki-answer-hr" />
+<div class="md-body">${r.answerHtml||'<p style="color:var(--text-muted)">（无答案内容）</p>'}</div>
+        `:""}
+      </div>
+</div>
+<div class="anki-bottom-bar">
+      ${n.answerShown?`
+        <div class="anki-grade-bar" aria-busy="${n.busy?"true":"false"}">
+          ${a.map(d=>`
+            <button type="button" class="anki-grade-btn ${d.cls}${n.busy?" is-pending":""}" data-grade="${d.rating}"${n.busy?" disabled":""}>
+<span class="g-time">${m(d.time)}</span>
+<span class="g-name">${n.busy?"评价中…":d.label}</span>
+</button>
+          `).join("")}
+        </div>
+      `:`
+        <button type="button" class="anki-show-btn" id="btn-show-answer">显示答案</button>
+      `}
+    </div>
+  `}function nc(){let e=async()=>{if(n.reviewReturnScreen==="overview"){Ht(n.selectedDeckId,n.selectedDeckTitle);return}n.screen="decks",await Q()};k.querySelector("#btn-back-overview")?.addEventListener("click",()=>{e()}),k.querySelector("#btn-done-back")?.addEventListener("click",()=>{e()}),k.querySelector("#btn-show-answer")?.addEventListener("click",()=>{n.answerShown=!0,x(),requestAnimationFrame(()=>{document.querySelector(".anki-answer-hr")?.scrollIntoView({behavior:"smooth",block:"start"})})}),k.querySelectorAll("[data-grade]").forEach(t=>{t.addEventListener("click",()=>{n.busy||t.disabled||Es(Number(t.getAttribute("data-grade")))})}),k.querySelector("#btn-undo")?.addEventListener("click",rc),k.querySelector("#btn-memory-tree")?.addEventListener("click",()=>{let t=n.snapshot?.item?.card;t&&Le(t.id,t.title,"prerequisite")}),k.querySelector("#btn-review-edit")?.addEventListener("click",()=>{let t=n.snapshot?.item?.card;t&&Re(t)}),k.querySelector("#btn-overflow")?.addEventListener("click",()=>{n.overflowOpen=!0,q()})}var Du={review:"复习",todo:"待办",operation:"操作"};function Ou(e){if(!e||!Number.isFinite(e))return"—";let t=new Date(e),r=s=>String(s).padStart(2,"0");return`${t.getFullYear()}-${r(t.getMonth()+1)}-${r(t.getDate())} ${r(t.getHours())}:${r(t.getMinutes())}`}function Hu(e){let t=[];return e.intervalDays!==null&&Number.isFinite(e.intervalDays)&&t.push(`${Number(e.intervalDays.toFixed(1))}天`),e.stability!==null&&Number.isFinite(e.stability)&&t.push(`S ${Number(e.stability.toFixed(2))}`),e.difficulty!==null&&Number.isFinite(e.difficulty)&&t.push(`D ${Number(e.difficulty.toFixed(2))}`),t.length?t.join(" · "):"—"}async function sc(e,t){if(typeof v.cardHistory!="function"){e.innerHTML="";return}e.innerHTML='<div class="info-section-title">历史记录</div><div class="empty-hint">正在加载历史…</div>';let r;try{r=await v.cardHistory(t,"all")}catch{e.innerHTML='<div class="info-section-title">历史记录</div><div class="empty-hint">历史记录暂不可用</div>';return}if(!e.isConnected)return;let s=Array.isArray(r?.rows)?r.rows:[],i=r?.counts||{all:s.length,review:0,todo:0,operation:0},a="all",o=()=>{let l=a==="all"?s:s.filter(d=>d.category===a),c=[["all",`总记录 (${i.all||0})`],["review",`复习记录 (${i.review||0})`],["todo",`待办记录 (${i.todo||0})`],["operation",`操作记录 (${i.operation||0})`]];e.innerHTML=`
+      <div class="info-section-title">历史记录</div>
+<div class="info-history-tabs" role="tablist" aria-label="历史记录分类">
+        ${c.map(([d,u])=>`<button type="button" class="info-history-tab${a===d?" is-active":""}" role="tab" aria-selected="${a===d}" data-hist-tab="${d}">${m(u)}</button>`).join("")}
+      </div>
+      ${l.length?`<div class="info-history-wrap">
+              <table class="info-history-table">
+                <thead>
+                  <tr><th>时间</th><th>类别</th><th>操作</th><th>详情</th></tr>
+                </thead>
+                <tbody>
+                  ${l.slice(0,200).map(d=>`<tr class="${d.undone?"is-undone":""}">
+                        <td>${m(Ou(d.at))}</td>
+                        <td><span class="info-hist-cat cat-${d.category}">${Du[d.category]}</span></td>
+                        <td>${m(d.label)}${d.groupId?'<span class="info-hist-group">关联</span>':""}${d.undone?'<span class="info-hist-undone">已撤销</span>':""}</td>
+                        <td>${m(Hu(d))}</td>
+                      </tr>`).join("")}
+                </tbody>
+              </table>
+</div>`:'<div class="empty-hint">暂无该类记录</div>'}
+    `,e.querySelectorAll("[data-hist-tab]").forEach(d=>{d.addEventListener("click",()=>{let u=d.dataset.histTab||"all";u!==a&&(a=u,o())})})};o()}function Be(e,t="卡"){return'<span class="kind-text" data-tone="'+m(e)+'">'+et(e)+t+"</span>"}function nt(e,t,r){let s=e==="system",i=s?n.systemData:n.todoData,a=e==="review"?n.deckData.decks:s?i.containers:i.folders,o=new Map(a.map(d=>[d.id,d]));if(e!=="review")for(let d of i.cards)o.set(d.id,d);let l=[],c=new Set;for(;t&&!c.has(t)&&o.has(t);){c.add(t);let d=o.get(t);l.push(d.title||"未命名"),t=s?d.containerId||d.parentId:d.parentId||d.folderId}return l.length?l.reverse():[r||"默认"]}function fa(e,t){let r=t?e.zone:n.screen==="system"?"system":["decks","overview","review","browse"].includes(n.screen)?"review":"todo",s=[],i=(a,o)=>{let l=o.map(c=>{let d=Array.from(c),u=d.length>30?d.slice(0,29).join("")+"…":c;return'<span class="crumb" data-full="'+m(c)+'">'+m(u)+"</span>"});s.push('<button type="button" class="editor-path" aria-expanded="false" aria-label="'+m(a+" "+o.join(" / "))+'"><span>'+a+'</span><span class="crumbs">'+l.join("")+"</span></button>")};if(r!=="review"||e.kind!=="cloze"){let a=nt(r==="review"?"todo":r,t?e.containerId:e.id,e.containerTitle||e.title);i("归属",a)}return e.kind==="cloze"&&i("牌组",nt("review",e.deckId,e.deckTitle||"默认牌组")),'<div class="editor-paths">'+s.join("")+"</div>"}var pa;function Ru(){if(pa?.disconnect(),typeof ResizeObserver>"u")return;let e=t=>{let r=t.querySelector(".crumbs"),s=t.getAttribute("aria-expanded")==="true";r.querySelector(".crumb-gap")?.remove();for(let a of r.children)a.hidden=!1;if(s)return;r.classList.add("measure-path");let i=r.children.length>4&&r.scrollWidth>r.clientWidth+1;if(r.classList.remove("measure-path"),i){let a=[...r.children];for(let c of a.slice(2,-2))c.hidden=!0;let o=document.createElement("span");o.className="crumb-gap",o.textContent=" / …",a.at(-2).before(o),[a[0],a[1],a.at(-2),a.at(-1)].filter(c=>c.scrollWidth>c.clientWidth+1).length>1&&(a[1].hidden=a.at(-2).hidden=!0)}};pa=new ResizeObserver(t=>t.forEach(r=>e(r.target))),A.querySelectorAll(".editor-path").forEach(t=>{let r=[...t.querySelectorAll(".crumb")],s=r.map(i=>i.textContent);t.onclick=()=>{let i=t.getAttribute("aria-expanded")!=="true";t.setAttribute("aria-expanded",String(i)),r.forEach((a,o)=>{a.textContent=i?a.dataset.full??"":s[o]}),e(t)},e(t),pa.observe(t)})}function ba(e){return n.screen==="system"?"system":["decks","overview","review"].includes(n.screen)&&e?.kind==="cloze"?"review":"todo"}function Nu(e){if(e.ownerPathText)return e.ownerPathText;let t=e.card,r=ba(t);if(r==="review")return nt("review",t.deckId,t.deckTitle||"默认牌组").join(" / ");let s=nt(r,t.id,"默认");return(s.length>1?s.slice(0,-1):s).join(" / ")}function Bu(){let e=[],t=l=>!!A.querySelector?.(`.create-plan[data-plan-sheet="${l}"]`),r=!t("movePlan"),s=!t("createPlan"),i=!t("memAddPlan"),a=!t("linkHighlightPlan");if(n.librarySheetOpen){let l=n.libraries.items||[],c=n.libraryTab==="actions"?"actions":"list",d=n.selectedLibraryId||n.libraries.activeId,u=`
+      <div class="lib-list">
+        ${l.map((f,g)=>{let $=f.id===n.libraries.activeId,I=f.id===d;return`<div class="lib-row ${$?"is-active":""} ${I?"is-selected":""}">
+<button type="button" class="lib-select-btn" data-manage-library-id="${m(f.id)}" aria-current="${$}" aria-selected="${I?"true":"false"}">
+<span class="lib-name">${m(f.name)}<small>${m(f.path||"应用存储")}</small>${f.pending?'<small class="lib-warning">仅本机已保存，点 ⋮ 重试写入</small>':""}</span>
+</button>
+<button type="button" class="ab-btn lib-more" aria-label="管理 ${m(f.name)}" data-lib-index="${g}">${O("more-vertical",20)}</button>
+</div>`}).join("")}
+      </div>
+    `,b=`
+      <div class="lib-actions-card">
+<div class="lib-action-row">
+<div class="lib-action-copy">
+<div class="lib-action-title">新建资料库</div>
+<div class="lib-action-desc">在指定文件夹中创建新资料库。</div>
+</div>
+<button type="button" class="lib-action-btn is-primary" id="btn-create-library">创建</button>
+</div>
+        ${n.libraries.removed?.length||window.KasaneriFolders?`
+          <div class="lib-action-row">
+<div class="lib-action-copy">
+<div class="lib-action-title">打开本地资料库</div>
+<div class="lib-action-desc">选择已有资料库所在的文件夹。</div>
+</div>
+<button type="button" class="lib-action-btn" id="btn-attach-library">打开</button>
+</div>
+        `:""}
+        ${Jt("import")?`
+          <div class="lib-action-row">
+<div class="lib-action-copy">
+<div class="lib-action-title">导入为独立新库</div>
+<div class="lib-action-desc">从 .kn 文件导入，不合并到当前库。</div>
+</div>
+<button type="button" class="lib-action-btn" id="btn-import-library">导入</button>
+</div>
+        `:""}
+      </div>
+    `;e.push(`
+      <div class="full-page library-page" role="region" aria-label="管理资料库">
+<div class="appbar">
+<button type="button" class="ab-btn" data-close-overlay="library" title="返回" aria-label="返回">${O("corner-up-left",20)}</button>
+<div class="appbar-title">管理资料库</div>
+</div>
+<div class="settings-tabs library-tabs" role="tablist" aria-label="资料库管理分类">
+<button type="button" class="settings-tab ${c==="list"?"is-active":""}" role="tab" aria-selected="${c==="list"?"true":"false"}" data-lib-tab="list">资料库</button>
+<button type="button" class="settings-tab ${c==="actions"?"is-active":""}" role="tab" aria-selected="${c==="actions"?"true":"false"}" data-lib-tab="actions">新建与导入</button>
+</div>
+<div class="scroll-area">
+<div class="lib-sheet-body library-page-body">
+            ${c==="actions"?b:u}
+          </div>
+</div>
+</div>
+    `)}if(n.drawerOpen){let l=n.libraries.items||[],c=new Map;for(let u of l)c.set(u.name,(c.get(u.name)||0)+1);let d=n.libraryMenuOpen?`
+          <div class="drawer-lib-list" id="drawer-library-menu" role="menu" aria-label="切换资料库">
+<div class="drawer-lib-scroll">
+              ${l.map(u=>{let b=u.id===n.libraries.activeId,f=c.get(u.name)>1&&u.path?`${u.name} · ${u.path}`:u.name;return`<button type="button" class="drawer-item${b?" active":""}" role="menuitem" data-library-id="${m(u.id)}" aria-current="${b?"true":"false"}"><span class="drawer-lib-item-name">${m(f)}</span>${b?'<span aria-hidden="true">✓</span>':""}</button>`}).join("")}
+            </div>
+<div class="drawer-lib-foot">
+<div class="drawer-sep"></div>
+<button type="button" class="drawer-item" role="menuitem" id="btn-open-library-manager"><span>管理资料库…</span></button>
+</div>
+</div>
+        `:`<div class="drawer-nav-scroll">${Ki()}</div>`;e.push(`
+      <div class="drawer-backdrop" data-close-overlay="drawer">
+<div class="nav-drawer" onclick="event.stopPropagation()">
+<div class="drawer-header">
+<button type="button" class="drawer-library" id="btn-library-switch" title="切换资料库" aria-haspopup="menu" aria-expanded="${n.libraryMenuOpen?"true":"false"}">
+<span class="drawer-library-caret">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m7 15 5 5 5-5"/><path d="m7 9 5-5 5 5"/></svg>
+</span>
+<span class="drawer-library-name">${m(l.find(u=>u.id===n.libraries.activeId)?.name||"默认资料库")}</span>
+</button>
+</div>
+          ${d}
+        </div>
+</div>
+    `)}if((n.browsePopup==="col1"||n.browsePopup==="col2")&&e.push(Vl(n.browsePopup)),n.browsePopup==="sort"){let l=[["default","默认顺序"],["title","按标题"],["due","按到期时间"],["deck","按牌组"]];e.push(`
+      <div class="popup-backdrop" data-close-overlay="browsePopup">
+<div class="popup-menu" onclick="event.stopPropagation()">
+          ${l.map(([c,d])=>`<button type="button" class="popup-item ${n.browseSort===c?"is-selected":""}" data-set-sort="${c}">${d}</button>`).join("")}
+        </div>
+</div>
+    `)}if(n.browsePopup==="more"&&e.push(`
+      <div class="popup-backdrop" data-close-overlay="browsePopup">
+<div class="popup-menu" onclick="event.stopPropagation()">
+<button type="button" class="popup-item" id="cb-more-tags">按标签筛选…</button>
+<button type="button" class="popup-item" id="cb-more-saved">我的搜索…</button>
+          ${n.browseSelectMode?`<div class="popup-sep"></div>
+<button type="button" class="popup-item" id="cb-more-select-all">全选当前</button>
+<button type="button" class="popup-item" id="cb-more-clear-sel">清空选择</button>
+<button type="button" class="popup-item" id="cb-more-exit-select">退出多选</button>`:`<div class="popup-sep"></div>
+<button type="button" class="popup-item" id="cb-more-select-all">全选当前</button>`}
+        </div>
+</div>
+    `),n.overflowOpen&&n.snapshot?.item?.card){let l=!!n.snapshot.item.card.state?.hold;e.push(`
+      <div class="popup-backdrop" data-close-overlay="overflow">
+<div class="popup-menu" onclick="event.stopPropagation()">
+<button type="button" class="popup-item" id="menu-info-active">卡片信息</button>
+<div class="popup-sep"></div>
+<button type="button" class="popup-item" id="menu-pause-active">待办暂停</button>
+<button type="button" class="popup-item" id="menu-hold-active">${l?"取消留存判断":"留存判断"}</button>
+<button type="button" class="popup-item" id="menu-bury-active">搁置</button>
+</div>
+</div>
+    `)}if(n.todoOverflowOpen&&n.todoSnapshot?.item){let c=(n.todoSnapshot.item.card||n.todoSnapshot.item)?.kind==="cloze";e.push(`
+      <div class="popup-backdrop" data-close-overlay="todoOverflow">
+<div class="popup-menu" onclick="event.stopPropagation()">
+<button type="button" class="popup-item" id="todo-menu-info">卡片信息</button>
+<button type="button" class="popup-item" id="todo-menu-priority">调整优先级</button>
+<div class="popup-sep"></div>
+          ${c?'<button type="button" class="popup-item" id="todo-menu-enroll">加入复习</button>':'<button type="button" class="popup-item" id="todo-menu-dismiss">完成（移出待办）</button>'}
+          <button type="button" class="popup-item" id="todo-menu-hold">留存判断</button>
+</div>
+</div>
+    `)}if(n.againSheet){let{choices:l,selected:c}=n.againSheet;e.push(`
+      <div class="sheet-backdrop" data-close-overlay="again">
+<div class="sheet" onclick="event.stopPropagation()">
+<div class="sheet-handle"></div>
+<div class="sheet-head">
+<div class="sheet-title">选择要一起重来的先修子卡</div>
+<button type="button" class="ab-btn" data-close-overlay="again">${O("x",18)}</button>
+</div>
+<div class="sheet-body">
+<div style="padding:4px 16px 10px;font-size:12px;color:var(--text-muted);">
+              不勾选 = 只重来当前卡；勾选的先修卡会一起重来（可撤销）
+            </div>
+            ${l.map(d=>`
+              <div class="again-row">
+                <input type="checkbox" data-again-check="${m(d.id)}" ${c.has(d.id)?"checked":""} />
+<div class="again-row-title">${m(d.title)}</div>
+<button type="button" class="ab-btn ab-btn-accent" data-inspect-card="${m(d.id)}">查看</button>
+</div>
+            `).join("")}
+          </div>
+<div class="sheet-foot">
+<button type="button" class="btn-flat" data-close-overlay="again">取消</button>
+<button type="button" class="btn-flat danger" id="btn-confirm-again">
+              ${c.size>0?`一起重来 (${c.size+1} 张)`:"只重来当前卡"}
+            </button>
+</div>
+</div>
+</div>
+    `)}if(n.summaryView){let l=n.summaryView;e.push(`
+      <div class="full-page summary-view-page">
+<div class="appbar">
+<button type="button" class="ab-btn" data-close-overlay="summaryView" title="返回">${O("corner-up-left",20)}</button>
+<div class="appbar-title">${m(l.title||"")}</div>
+</div>
+        ${Ir(l.zone,l.targetId)}
+      </div>
+    `)}if(n.cardView){let l=n.cardView,c=l.kind==="cloze",d=!!l.state?.hold,u=c&&!l.state?.reviewEnabled&&!d,b=On(),f=!!n.linkHighlightSelect;if(e.push(`
+<div class="full-page card-view-page${n.highlightJumpMode?" is-hl-jump":""}${f?" is-hl-select":""}">
+<div class="appbar">
+<button type="button" class="ab-btn" data-close-overlay="cardView">${O("corner-up-left",20)}</button>
+<div class="appbar-title">${Be(l.kind)}</div>
+          ${d?"":`<button type="button" class="ab-btn" id="btn-view-edit" title="编辑" aria-label="编辑">${O("pencil",18)}</button>`}
+<button type="button" class="ab-btn" id="btn-view-add" title="新建卡片" aria-label="新建卡片">${O("plus",20)}</button>
+<button type="button" class="ab-btn" title="更多" id="btn-view-overflow" aria-label="更多">${O("more-vertical",18)}</button>
+</div>
+        ${n.hlFilterOpen?`
+<div class="hl-filter-backdrop" data-close-overlay="hlFilter"></div>
+<div class="hl-filter-popover" role="group" aria-label="高亮显示筛选" onclick="event.stopPropagation()">
+            ${[["all","全部"],["topic","主题"],["extract","提取"],["cloze","检测"],["related","关联"],["prerequisite","先修"],["readingPoint","阅读点"]].map(([g,$])=>{let I=g==="all"?tn.every(T=>n.highlightFilters[T]!==!1):n.highlightFilters[g]!==!1;return`<button type="button" class="hl-swatch-btn" data-hl-filter="${g}" aria-pressed="${I?"true":"false"}" title="${$}" aria-label="${$}"></button>`}).join("")}
+</div>
+        `:""}
+        ${f?(()=>{let g=n.linkHighlightSelect.plan,$=n.linkHighlightSelect.isReadingPoint?"添加阅读点":(()=>{let T=g.relation==="prerequisite"?"先修":g.relation==="related"?"关联":"直属",p=g.mode==="parent"?"父级":g.mode==="sibling"?"同级":"子级";return g.action==="create"?`新建${et(g.kind)}卡（${T}·${p}）`:`${T}（${p}）→ ${g.targetTitle||"目标卡"}`})(),I=(n.linkHighlightSelect.quote||"").trim();return`
+<div class="hl-select-bar" id="hl-select-bar">
+<div class="hl-select-info">
+<strong>${m($)}</strong>
+<span class="hl-select-quote">${m(I?"已选："+(I.length>36?I.slice(0,36)+"…":I):"请在正文或答案中拖动选中文字")}</span>
+</div>
+<div class="hl-select-actions">
+<button type="button" class="btn-flat" id="btn-hl-select-cancel">取消</button>
+<button type="button" class="btn-flat is-primary" id="btn-hl-select-ok"${!I||n.linkHighlightSelect.busy?" disabled":""}>${n.linkHighlightSelect.busy?"处理中…":n.linkHighlightSelect.isReadingPoint?"确认添加":"确认关联"}</button>
+</div>
+</div>
+          `})():""}
+<div class="scroll-area has-toolbar">
+<div class="card-canvas">
+<div class="card-subtle-head">
+<div class="card-title-line">${m(l.title)}</div>
+              ${(()=>{let g=[l.deckTitle?`<span class="tag-chip">${m(l.deckTitle)}</span>`:"",u?'<span class="tag-chip paused">待办暂停</span>':"",d?'<span class="tag-chip hold">留存判断</span>':"",l.prerequisites?.blocked?'<span class="tag-chip">先修锁定</span>':"",...(l.tags||[]).filter($=>$.raw!=="hold").map($=>`<span class="tag-chip ${$.raw==="leech"?"leech":""}">${m($.label)}</span>`)].filter(Boolean);return g.length?`<div class="card-tags-line">${g.join("")}</div>`:""})()}
+</div>
+<div class="md-body" data-outline-section="content">${l.contentHtml||'<p style="color:var(--text-muted)">（空）</p>'}</div>
+            ${c?`
+<hr class="anki-answer-hr" />
+<div class="md-body" data-outline-section="answer">${l.answerHtml||'<p style="color:var(--text-muted)">（无答案内容）</p>'}</div>
+            `:""}
+</div>
+</div>
+<nav class="format-bar" aria-label="卡片操作"><div class="format-buttons"><button class="hl-filter-btn${b?" is-filtered":""}${n.hlFilterOpen?" is-open":""}" id="btn-view-hl-filter" aria-label="高亮筛选" aria-expanded="${n.hlFilterOpen?"true":"false"}"><span class="hl-filter-box" aria-hidden="true"></span></button><button class="hl-jump-btn${n.highlightJumpMode?" is-active":""}" id="btn-view-hl-jump" aria-label="高亮跳转" aria-pressed="${n.highlightJumpMode?"true":"false"}">${O("jump",18)}</button>${d?"":`<button id="btn-view-link" aria-pressed="${Er("view")}" aria-label="关联对应卡片">${O("link",19)}</button>`}<button id="btn-view-outline" aria-label="大纲">${O("outline",20)}</button><button id="btn-view-memory" aria-label="关联树">${O("relation-tree",20)}</button></div></nav>
+</div>
+    `),n.viewOverflowOpen){let g=!!l.state?.buried;e.push(`
+<div class="popup-backdrop" data-close-overlay="viewOverflow">
+<div class="popup-menu" onclick="event.stopPropagation()">
+<button type="button" class="popup-item" id="btn-view-info">卡片信息</button>
+            ${d?"":'<button type="button" class="popup-item" id="btn-view-priority">调整优先级</button>'}
+<button type="button" class="popup-item" id="btn-view-change-kind" data-view-action="changeKind">转换卡片类型…</button>
+<div class="popup-sep"></div>
+            ${c&&!d?`
+<button type="button" class="popup-item" id="btn-view-pause">${u?"恢复复习":"待办暂停"}</button>
+            `:""}
+<button type="button" class="popup-item" id="btn-view-hold">${d?"取消留存判断":"留存判断"}</button>
+            ${d?"":`
+<button type="button" class="popup-item" id="btn-view-bury">${g?"取消搁置":"搁置"}</button>
+<button type="button" class="popup-item" id="btn-view-due">设置到期日…</button>
+<div class="popup-sep"></div>
+<button type="button" class="popup-item" id="btn-view-reset-todo">重置卡片待办数据</button>
+              ${c?'<button type="button" class="popup-item" id="btn-view-reset-review">重置复习进度</button>':""}
+<button type="button" class="popup-item is-danger" id="btn-view-clear-algo">清除算法数据</button>
+            `}
+</div>
+</div>
+      `)}}if(n.cardEdit){let l=n.cardEdit,c=l.card,d=c.kind==="cloze",u=!!c.state?.hold,b=d&&!c.state?.reviewEnabled&&!u,f=u?'<span class="tag-chip hold">留存判断</span>':b?'<span class="tag-chip paused">待办暂停</span>':"";e.push(`
+      <div class="full-page card-edit-page">
+<div class="appbar">
+<button type="button" class="ab-btn" data-close-overlay="cardEdit">${O("corner-up-left",20)}</button>
+<div class="appbar-title">编辑卡片</div>
+<button type="button" class="ab-btn" id="btn-edit-outline" title="大纲" aria-label="大纲">${O("outline",20)}</button>
+<button type="button" class="ab-btn" id="btn-edit-memory" title="关联树" aria-label="关联树">${O("relation-tree",20)}</button>
+<button type="button" class="ab-btn" id="btn-toggle-preview" title="${l.previewMode?"编辑":"预览"}" aria-label="${l.previewMode?"编辑":"预览"}">${l.previewMode?O("pencil",18):O("eye",19)}</button>
+<button type="button" class="ab-btn ab-btn-accent" id="btn-save-edit" title="保存">✓</button>
+<button type="button" class="ab-btn" id="btn-edit-overflow" title="更多">${O("more-vertical",18)}</button>
+</div>
+<div class="editor-deck-strip">
+<span>${f} ${Be(c.kind)}</span>
+</div>
+<div class="scroll-area">
+          ${l.previewMode?`
+            <div class="card-canvas">
+<div class="card-subtle-head"><div class="card-title-line">${m(l.title)}</div></div>
+<div class="md-body" data-outline-section="content">${l.previewHtml.contentHtml}</div>
+              ${d?`<hr class="anki-answer-hr" /><div class="md-body" data-outline-section="answer">${l.previewHtml.answerHtml}</div>`:""}
+            </div>
+          `:`
+            <div class="edit-pad">
+<label class="field-label" for="btn-edit-owner">归属</label>
+<button type="button" class="text-input edit-owner-box" id="btn-edit-owner" aria-label="选择归属">
+<span class="edit-owner-text">${m(Nu(l))}</span>
+<span class="edit-owner-chevron" aria-hidden="true">›</span>
+</button>
+
+              <label class="field-label">标题</label>
+              <input type="text" class="text-input" id="edit-title" value="${m(l.title)}" />
+
+              <div class="field-line">
+<label class="field-label" for="edit-content">${d?"编辑区（正面）":"正文"}</label>
+<button class="fold-field" type="button" aria-controls="edit-content" aria-expanded="true" aria-label="展开或收起${d?"编辑区（正面）":"正文"}">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+</button>
+</div>
+              <textarea class="md-textarea" id="edit-content">${m(l.content)}</textarea>
+
+              ${d?`
+                <div class="field-line">
+<label class="field-label" for="edit-answer">答案区（背面）</label>
+<button class="fold-field" type="button" aria-controls="edit-answer" aria-expanded="true" aria-label="展开或收起答案区（背面）">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+</button>
+</div>
+                <textarea class="md-textarea" id="edit-answer">${m(l.answer)}</textarea>
+              `:""}
+
+              <div class="field-line">
+<label class="field-label" for="edit-tags">标签</label>
+<button type="button" class="tag-pick-btn" id="btn-edit-pick-tags">选择标签</button>
+</div>
+<div class="tag-chip-editor" data-tag-chips="cardEdit">
+                ${Qe(l.tagsText).filter(g=>g!=="hold"&&g!=="buried").map(g=>`
+                  <span class="tag-chip editable-chip">${m(g)}<button type="button" class="chip-x" data-remove-tag="cardEdit" data-tag-name="${m(g)}" aria-label="移除标签 ${m(g)}">×</button></span>
+                `).join("")}
+              </div>
+              <input type="text" class="text-input" id="edit-tags" value="${m(l.tagsText)}" placeholder="空格分隔或点上方选择标签" />
+</div>
+          `}
+        </div>
+        ${l.previewMode?"":`
+          <div class="format-bar" id="format-bar" role="group" aria-label="Markdown 格式">
+<div class="format-options" hidden></div>
+<div class="format-buttons"></div>
+</div>
         `}
       </div>
-    `);
-
-    if (state.editOverflowOpen) {
-      parts.push(`
+    `),n.editOverflowOpen&&e.push(`
         <div class="popup-backdrop" data-close-overlay="editOverflow">
-          <div class="popup-menu" onclick="event.stopPropagation()">
-            ${isCloze && !isHold ? `
-              <button type="button" class="popup-item" id="edit-menu-pause">${isPaused ? '恢复复习' : '待办暂停'}</button>
-            ` : ''}
-            <button type="button" class="popup-item" id="edit-menu-hold">${isHold ? '取消留存判断' : '留存判断'}</button>
-            <div class="popup-sep"></div>
-          </div>
-        </div>
-      `);
-    }
-  }
-
-  // 长按文件夹 / 牌组：节点操作菜单，按区与节点类型分派可用动作
-  if (state.zoneNodeMenu) {
-    const menu = state.zoneNodeMenu;
-    // 顺序照 AnkiDroid 的长按骨架：添加 → 浏览 → 重命名 → 创建子级 → 选项 → 删除，
-    // 中间换成我们自己有的动作（开始复习 / 局部图谱 / 统计）
-    const items = [
-      { action: 'create', label: '新建卡片' },
-      ...(menu.zone === 'review' ? [{ action: 'browse', label: '浏览卡片' }] : []),
-      ...(menu.zone === 'review'
-        ? [{ action: 'study', label: '开始复习' }]
-        : menu.zone === 'todo'
-          ? [{ action: 'study', label: '开始待办' }]
-          : [{ action: 'graph', label: '局部图谱' }]),
-      { action: 'rename', label: '重命名' },
-      { action: 'newChild', label: menu.zone === 'review' ? '新建子牌组' : '新建子文件夹' },
-      // 只有复习区牌组有可改的复习参数；待办 / 体系文件夹没有可配项，不进菜单
-      ...(menu.zone === 'review' ? [{ action: 'settings', label: '牌组选项' }] : []),
-      { action: 'stats', label: '统计' },
-      { action: 'remove', label: '删除', danger: true },
-    ];
-    const menuItems = items
-      .map((item) => {
-        const sep = item.danger ? '<div class="menu-sep"></div>' : '';
-        return `${sep}<button type="button" class="menu-item${item.danger ? ' is-danger' : ''}" data-zone-node="${item.action}">${esc(item.label)}</button>`;
-      })
-      .join('');
-    parts.push(`
+<div class="popup-menu" onclick="event.stopPropagation()">
+            ${u?"":'<button type="button" class="popup-item" id="edit-menu-priority">调整优先级</button>'}
+            ${d&&!u?`
+              <button type="button" class="popup-item" id="edit-menu-pause">${b?"恢复复习":"待办暂停"}</button>
+            `:""}
+            <button type="button" class="popup-item" id="edit-menu-hold">${u?"取消留存判断":"留存判断"}</button>
+<div class="popup-sep"></div>
+</div>
+</div>
+      `)}if(n.zoneNodeMenu){let l=n.zoneNodeMenu,c=[{action:"create",label:"新建卡片"},{action:"browse",label:"浏览卡片"},...l.zone==="review"||l.zone==="system"?[{action:"triage",label:"遍历整理"}]:[],...l.zone==="review"?[{action:"study",label:"开始复习"}]:l.zone==="todo"?[{action:"study",label:"开始待办"}]:[{action:"graph",label:"局部图谱"}],...Bt(l)||["review-deck:default","system-folder:default"].includes(l.id)?[]:[{action:"rename",label:"重命名"}],{action:"newChild",label:l.zone==="review"?"新建子牌组":"新建子文件夹"},...de&&l.zone==="todo"?[{action:"settings",label:"文件夹设置"}]:[],...l.zone==="review"?[{action:"settings",label:"牌组选项"}]:[],{action:"stats",label:"统计"},...Bt(l)?[{action:"remove",label:"清空",danger:!0}]:de&&l.zone==="todo"?[{action:"removeSingle",label:"仅删除文件夹",danger:!0},{action:"remove",label:"删除整个文件夹",danger:!0}]:l.zone==="todo"?[{action:"remove",label:"删除",danger:!0}]:["review-deck:default","system-folder:default"].includes(l.id)?[]:[{action:"removeSingle",label:"取消分类",danger:!0},{action:"remove",label:"取消所有分类",danger:!0}]],d=!1,u=Te(C.localPrefs.menuLayouts,`${l.zone}.folder`,c,Bt(l)).map((b,f)=>{let g=f>0&&b.danger&&!d?'<div class="menu-sep"></div>':"";return d=!!b.danger,`${g}<button type="button" class="menu-item${b.danger?" is-danger":""}" data-zone-node="${b.action}">${m(b.label)}</button>`}).join("");e.push(`
       <div class="dialog-backdrop" data-close-overlay="zoneNodeMenu">
-        <div class="dialog" onclick="event.stopPropagation()">
-          <div class="dialog-title">${esc(menu.title || '未命名')}</div>
-          <div class="dialog-list">${menuItems}</div>
-        </div>
-      </div>
-    `);
-  }
-
-  // 重命名浮层：应用内输入框替代不可用的 window.prompt
-  if (state.renameSheet) {
-    const sheet = state.renameSheet;
-    parts.push(`
+<div class="dialog" onclick="event.stopPropagation()">
+<div class="dialog-title">${m(l.title||"未命名")}</div>
+<div class="dialog-list">${u||'<div class="empty-hint">暂无可显示的操作</div>'}</div>
+</div>
+</div>
+    `)}if(n.renameSheet){let l=n.renameSheet;e.push(`
       <div class="sheet-backdrop" data-close-overlay="renameSheet">
-        <div class="sheet" onclick="event.stopPropagation()">
-          <div class="sheet-handle"></div>
-          <div class="sheet-head">
-            <div class="sheet-title">重命名</div>
-            <button type="button" class="ab-btn" data-close-overlay="renameSheet">${svgIcon('x', 18)}</button>
-          </div>
-          <div class="sheet-body">
-            <div class="create-field">
-              <input type="text" id="rename-title" class="text-input" value="${esc(sheet.draft || '')}" />
-            </div>
-            <div class="empty-hint">${sheet.saving ? '正在保存…' : '只改名称，里面的卡片不受影响'}</div>
-          </div>
-          <div class="sheet-foot">
-            <button type="button" class="btn-flat" data-close-overlay="renameSheet">取消</button>
-            <button type="button" class="btn-flat danger" id="btn-rename-save">保存</button>
-          </div>
-        </div>
-      </div>
-    `);
-  }
-
-  // 长按卡片：动作菜单，顺序照 Anki 的卡片菜单，中间换成我们有的动作
-  if (state.cardNodeMenu) {
-    const menu = state.cardNodeMenu;
-    const card = menu.card || {};
-    const isCloze = menu.kind === 'cloze';
-    const isHold = Boolean(card.state?.hold);
-    const isPaused = isCloze && !card.state?.reviewEnabled && !isHold;
-    const items = [
-      { action: 'view', label: '查看卡片' },
-      { action: 'edit', label: '编辑' },
-      { action: 'memory', label: '关系树' },
-      ...(isCloze && !isHold ? [{ action: 'pause', label: isPaused ? '恢复复习' : '待办暂停' }] : []),
-      { action: 'hold', label: isHold ? '取消留存判断' : '留存判断' },
-      { action: 'relate', label: '新建关联卡片' },
-      ...(menu.zone === 'review' ? [] : [{ action: 'move', label: '移至…' }]),
-      { action: 'remove', label: '删除', danger: true },
-    ];
-    const menuItems = items
-      .filter(item => !isHold || ['hold', 'remove'].includes(item.action))
-      .map((item) => {
-        const sep = item.danger ? '<div class="menu-sep"></div>' : '';
-        return `${sep}<button type="button" class="menu-item${item.danger ? ' is-danger' : ''}" data-card-node="${item.action}">${esc(item.label)}</button>`;
-      })
-      .join('');
-    parts.push(`
+<div class="sheet" onclick="event.stopPropagation()">
+<div class="sheet-handle"></div>
+<div class="sheet-head">
+<div class="sheet-title">重命名</div>
+<button type="button" class="ab-btn" data-close-overlay="renameSheet">${O("x",18)}</button>
+</div>
+<div class="sheet-body">
+<div class="create-field">
+              <input type="text" id="rename-title" class="text-input" value="${m(l.draft||"")}" />
+</div>
+<div class="empty-hint">${l.saving?"正在保存…":"只改名称，里面的卡片不受影响"}</div>
+</div>
+<div class="sheet-foot">
+<button type="button" class="btn-flat" data-close-overlay="renameSheet">取消</button>
+<button type="button" class="btn-flat danger" id="btn-rename-save">保存</button>
+</div>
+</div>
+</div>
+    `)}if(n.cardNodeMenu){let l=n.cardNodeMenu,c=l.card||{},d=l.kind==="cloze",u=!!c.state?.hold,b=d&&!c.state?.reviewEnabled&&!u,f=!u&&!(d&&c.state?.reviewEnabled)&&c.state?.pushEnabled!==!1&&!c.state?.buried&&!c.state?.dismissed,g=!!c.systemFolderId||(n.systemData?.cards||[]).some(y=>y.id===l.id),$=l.zone==="todo"&&(l.kind==="material"||c.kind==="material")&&!u&&!g,I=[{action:"view",label:"查看卡片"},{action:"edit",label:"编辑"},...f?[{action:"todoEval",label:"待办评价"}]:[],{action:"memory",label:"关联树"},...d&&!u?[{action:"pause",label:b?"恢复复习":"待办暂停"}]:[],{action:"hold",label:u?"取消留存判断":"留存判断"},{action:"relate",label:"添加关联卡片"},...$?[{action:"attachSystem",label:"加入体系…"}]:[],{action:"move",label:"调整…"},...de?[{action:"removeSingle",label:"仅删除此卡",danger:!0}]:[],{action:"remove",label:de?"删除全部卡片":"删除",danger:!0}],T=!1,p=Te(C.localPrefs.menuLayouts,l.kind,I.filter(y=>!u||["hold","remove","removeSingle"].includes(y.action))).map((y,h)=>{let S=h>0&&y.danger&&!T?'<div class="menu-sep"></div>':"";T=!!y.danger;let E=y.action==="memory"?`<span class="menu-item-icon">${O("relation-tree",16)}</span>`:"";return`${S}<button type="button" class="menu-item${y.danger?" is-danger":""}" data-card-node="${y.action}">${E}${m(y.label)}</button>`}).join("");e.push(`
       <div class="dialog-backdrop" data-close-overlay="cardNodeMenu">
-        <div class="dialog" onclick="event.stopPropagation()">
-          <div class="dialog-title">${esc(menu.title || '未命名')}</div>
-          <div class="dialog-list">${menuItems}</div>
-        </div>
-      </div>
-    `);
-  }
-
-  // 新建子牌组 / 子文件夹：建在当前节点下，名称走应用内输入框
-  if (state.childSheet) {
-    const sheet = state.childSheet;
-    const noun = sheet.zone === 'review' ? '子牌组' : '子文件夹';
-    parts.push(`
+<div class="dialog" onclick="event.stopPropagation()">
+<div class="dialog-title">${m(l.title||"未命名")}</div>
+<div class="dialog-list">${p||'<div class="empty-hint">暂无可显示的操作</div>'}</div>
+</div>
+</div>
+    `)}if(n.treeBlankMenu){let l=n.treeBlankMenu,c=l.zone==="review",d=Te(C.localPrefs.menuLayouts,`${l.zone}.blank`,[{action:"create"}]).length,u=c?"新建牌组":"新建文件夹";e.push(`
+      <div class="dialog-backdrop" data-close-overlay="treeBlankMenu">
+<div class="dialog" onclick="event.stopPropagation()">
+<div class="dialog-title">${c?"复习树":l.zone==="system"?"体系树":"待办树"}</div>
+<div class="dialog-list">
+            ${d?`<button type="button" class="menu-item" id="btn-tree-blank-create">${u}</button>`:'<div class="empty-hint">暂无可显示的操作</div>'}
+          </div>
+</div>
+</div>
+    `)}if(n.childSheet){let l=n.childSheet,c=!l.parentId,d=l.zone==="review"?c?"牌组":"子牌组":c?"文件夹":"子文件夹";e.push(`
       <div class="sheet-backdrop" data-close-overlay="childSheet">
-        <div class="sheet" onclick="event.stopPropagation()">
-          <div class="sheet-handle"></div>
-          <div class="sheet-head">
-            <div class="sheet-title">新建${noun}</div>
-            <button type="button" class="ab-btn" data-close-overlay="childSheet">${svgIcon('x', 18)}</button>
+<div class="sheet" onclick="event.stopPropagation()">
+<div class="sheet-handle"></div>
+<div class="sheet-head">
+<div class="sheet-title">新建${d}</div>
+<button type="button" class="ab-btn" data-close-overlay="childSheet">${O("x",18)}</button>
+</div>
+<div class="sheet-body">
+<div class="menu-meta">${c?"建在顶层":`建在「${m(l.parentTitle||"未命名")}」下`}</div>
+<div class="create-field">
+              <input type="text" id="child-title" class="text-input" aria-label="名称" value="${m(l.draft||"")}" />
+</div>
+<div class="empty-hint">${l.saving?"正在创建…":c?`新${d}建在当前树顶层`:`新${d}里面没有卡片，复习参数跟随上一级`}</div>
+</div>
+<div class="sheet-foot">
+<button type="button" class="btn-flat" data-close-overlay="childSheet">取消</button>
+<button type="button" class="btn-flat danger" id="btn-child-create">创建</button>
+</div>
+</div>
+</div>
+    `)}if(n.movePlan){let l=n.movePlan,c=(d,u)=>u.map(([b,f])=>`<button type="button" data-move-${d}="${b}" aria-pressed="${l[d]===b}">${d==="kind"?Be(b):f}</button>`).join("");e.push(`
+      <div class="sheet-backdrop is-top" data-close-overlay="movePlan">
+<div class="sheet create-plan${r?" is-entering":""}" data-plan-sheet="movePlan" role="dialog" aria-label="调整选项" onclick="event.stopPropagation()">
+<div class="sheet-handle"></div>
+<div class="sheet-body">
+<div><span>目标</span><button type="button" data-move-pick="target">${m(l.targetTitle||"默认")}　›</button></div>
+            ${!l.node.folder&&!l.targetIsFolder&&l.zone!=="review"?`<div><span>位置</span>${c("mode",[["parent","父级"],["sibling","同级"],["child","子级"]])}</div>`:""}
+            ${l.node.folder?"":`<div><span>类型</span>${l.zone==="todo"?c("kind",[["topic","主题卡"],["material","提取卡"],["cloze","检测卡"]]):Be(l.kind)}</div>`}
           </div>
-          <div class="sheet-body">
-            <div class="menu-meta">建在「${esc(sheet.parentTitle || '未命名')}」下</div>
-            <div class="create-field">
-              <input type="text" id="child-title" class="text-input" placeholder="名称" value="${esc(sheet.draft || '')}" />
+<div class="sheet-foot">
+<button type="button" class="btn-flat" data-close-overlay="movePlan">取消</button>
+<button type="button" class="btn-flat" data-move-ok>确认</button>
+</div>
+</div>
+</div>
+    `)}if(n.createPlan){let l=n.createPlan,c=(d,u)=>u.map(([b,f])=>`<button type="button" data-plan-${d}="${b}" aria-pressed="${l[d]===b}">${d==="kind"?Be(b):f}</button>`).join("");e.push(`
+      <div class="sheet-backdrop is-top" data-close-overlay="createPlan">
+<div class="sheet create-plan${s?" is-entering":""}" data-plan-sheet="createPlan" role="dialog" aria-label="建卡选项" onclick="event.stopPropagation()">
+<div class="sheet-handle"></div>
+<div class="sheet-body">
+            ${l.zone==="review"?"":`<div><span>归属</span><button data-pick="owner">${m(l.containerTitle||"默认")}${l.refId?" / "+m(l.refTitle):""}　›</button></div>`}
+            ${l.zone!=="review"?"":`<div><span>牌组</span><button data-pick="deck">${m(l.deckTitle||"默认牌组")}　›</button></div>`}
+            <div><span>类型</span>${l.zone==="todo"?c("kind",[["topic","主题卡"],["material","提取卡"],["cloze","检测卡"]]):Be(l.kind)}</div>
+            ${l.refId?`<div><span>关系</span>${c("mode",[["parent","父级"],["sibling","同级"],["child","子级"]])}</div>`:""}
+          </div>
+<div class="sheet-foot">
+<button class="btn-flat" data-close-overlay="createPlan">取消</button>
+<button class="btn-flat" data-plan-ok>确认</button>
+</div>
+</div>
+</div>`)}if(n.createSheet){let l=n.createSheet,c=l.kind,d=c==="cloze",u=l.related?"related":l.refId?"relative":"plain",b=n.pinnedCreate||{},f=(g,$)=>`<button type="button" class="pin-btn${b[g]?" is-pinned":""}" data-pin-field="${g}" aria-pressed="${b[g]?"true":"false"}" title="连续制卡固定${$}">${b[g]?"已固定":"固定"}</button>`;e.push(`
+      <div class="full-page card-create-page">
+<div class="appbar">
+<button type="button" class="ab-btn" data-close-overlay="createSheet" title="返回">${O("corner-up-left",20)}</button>
+<div class="appbar-title">新建卡片</div>
+<button type="button" class="ab-btn" id="btn-create-preview" title="${l.previewMode?"编辑":"预览"}" aria-label="${l.previewMode?"编辑":"预览"}">${l.previewMode?O("pencil",18):O("eye",19)}</button>
+<button type="button" class="ab-btn ab-btn-text" data-create-continue="${u}" title="保存并继续新建下一张">继续</button>
+<button type="button" class="ab-btn ab-btn-accent" data-create-kind="${u}">保存</button>
+</div>
+<div class="editor-deck-strip">${fa(l,!0)}<span>${Be(c)}</span></div>
+<div class="scroll-area">
+          ${l.previewMode?`
+            <div class="card-canvas">
+<div class="card-subtle-head"><div class="card-title-line">${m(l.title||"新建卡片")}</div></div>
+<div class="md-body">${l.previewHtml?.contentHtml||'<p style="color:var(--text-muted)">（空）</p>'}</div>
+              ${d?`<hr class="anki-answer-hr" /><div class="md-body">${l.previewHtml?.answerHtml||'<p style="color:var(--text-muted)">（无答案内容）</p>'}</div>`:""}
             </div>
-            <div class="empty-hint">${sheet.saving ? '正在创建…' : `新${noun}里面没有卡片，复习参数跟随上一级`}</div>
-          </div>
-          <div class="sheet-foot">
-            <button type="button" class="btn-flat" data-close-overlay="childSheet">取消</button>
-            <button type="button" class="btn-flat danger" id="btn-child-create">创建</button>
-          </div>
+          `:`
+            <div class="edit-pad">
+<div class="field-line">
+<label class="field-label" for="create-title">标题</label>
+                ${f("title","标题")}
+              </div>
+              <input type="text" class="text-input" id="create-title" value="${m(l.title||"")}" />
+<div class="field-line">
+<label class="field-label" for="create-content">${d?"编辑区（正面）":"正文"}</label>
+                ${f("content",d?"正面":"正文")}
+                <button class="fold-field" type="button" aria-controls="create-content" aria-expanded="true" aria-label="展开或收起${d?"正面":"正文"}">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+</button>
+</div>
+              <textarea class="md-textarea" id="create-content">${m(l.content||"")}</textarea>
+              ${d?`
+                <div class="field-line">
+<label class="field-label" for="create-answer">答案区（背面）</label>
+                  ${f("answer","背面")}
+                  <button class="fold-field" type="button" aria-controls="create-answer" aria-expanded="true" aria-label="展开或收起背面">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+</button>
+</div>
+                <textarea class="md-textarea" id="create-answer">${m(l.answer||"")}</textarea>
+              `:""}
+              <div class="field-line">
+<label class="field-label" for="create-tags">标签</label>
+                ${f("tagsText","标签")}
+                <button type="button" class="tag-pick-btn" id="btn-create-pick-tags">选择标签</button>
+</div>
+<div class="tag-chip-editor" data-tag-chips="createSheet">
+                ${Qe(l.tagsText).filter(g=>g!=="hold"&&g!=="buried").map(g=>`
+                  <span class="tag-chip editable-chip">${m(g)}<button type="button" class="chip-x" data-remove-tag="createSheet" data-tag-name="${m(g)}" aria-label="移除标签 ${m(g)}">×</button></span>
+                `).join("")}
+              </div>
+              <input type="text" class="text-input" id="create-tags" value="${m(l.tagsText||"")}" placeholder="空格分隔或点上方选择标签" />
+</div>
+          `}
         </div>
-      </div>
-    `);
-  }
-
-  if (state.createPlan) {
-    const p = state.createPlan;
-    const choices = (key, options) => options.map(([value, label]) =>
-      `<button type="button" data-plan-${key}="${value}" aria-pressed="${p[key] === value}">${key === 'kind' ? cardKindText(value) : label}</button>`).join('');
-    parts.push(`
-      <div class="sheet-backdrop" data-close-overlay="createPlan">
-        <div class="sheet create-plan" role="dialog" aria-label="建卡选项" onclick="event.stopPropagation()">
-          <div class="sheet-handle"></div>
-          <div class="sheet-body">
-            ${p.zone === 'review' ? '' : `<div><span>归属</span><button data-pick="owner">${esc(p.containerTitle || '默认')}${p.refId ? ' / ' + esc(p.refTitle) : ''}　›</button></div>`}
-            ${p.kind !== 'cloze' ? '' : `<div><span>牌组</span><button data-pick="deck">${esc(p.deckTitle || '默认牌组')}　›</button></div>`}
-            <div><span>类型</span>${p.zone === 'todo' ? choices('kind', [['topic','主题卡'],['material','提取卡'],['cloze','检测卡']]) : cardKindText(p.kind)}</div>
-            ${p.refId ? `<div><span>关系</span>${choices('mode', [['parent','父级'],['sibling','同级'],['child','子级']])}</div>` : ''}
-          </div>
-          <div class="sheet-foot">
-            <button class="btn-flat" data-close-overlay="createPlan">取消</button>
-            <button class="btn-flat" data-plan-ok>确认</button>
-          </div>
-        </div>
-      </div>`);
-  }
-
-  if (state.createSheet) {
-    const sheet = state.createSheet;
-    const kind = sheet.kind;
-    const isCloze = kind === 'cloze';
-    parts.push(`
-      <div class="full-page">
-        <div class="appbar">
-          <button type="button" class="ab-btn" data-close-overlay="createSheet" title="返回">${svgIcon('corner-up-left', 20)}</button>
-          <div class="appbar-title">编辑卡片</div>
-          <button type="button" class="ab-btn ab-btn-text" data-create-kind="${sheet.related ? 'related' : sheet.refId ? 'relative' : 'plain'}">保存</button>
-        </div>
-        <div class="editor-deck-strip">${editorLocation(sheet, true)}<span>${cardKindText(kind)}</span></div>
-        <div class="scroll-area">
-          <div class="edit-pad">
-            <label class="field-label">标题</label>
-            <input type="text" class="text-input" id="create-title" value="${esc(sheet.title || '')}" placeholder="卡片标题" />
-            <label class="field-label">${isCloze ? '正面' : '内容'}</label>
-            <textarea class="md-textarea" id="create-content">${esc(sheet.content || '')}</textarea>
-            ${isCloze ? `<label class="field-label">背面</label>
-              <textarea class="md-textarea" id="create-answer">${esc(sheet.answer || '')}</textarea>` : ''}
-          </div>
-        </div>
-      </div>`);
-  }
-
-  // 删除确认：待办区整棵子树进回收站，体系 / 复习区是容器移除、卡片退回默认
-  if (state.removeSheet) {
-    const sheet = state.removeSheet;
-    const fallback = sheet.zone === 'review' ? '默认牌组' : '默认文件夹';
-    const note =
-      sheet.zone === 'todo'
-        ? ANDROID_APP
-          ? '它和下面的子级会一起移除，里面的卡片退回「默认」文件夹，卡片本身不删；删完几秒内可以撤销。'
-          : '它和下面的子级、卡片会一起进回收站，删完几秒内可以撤销。'
-        : `它和下面的子级会一起从树上移除，里面的卡片退回「${fallback}」，卡片本身不删；删完几秒内可以撤销。`;
-    parts.push(`
+        ${l.previewMode?"":`
+          <div class="format-bar" id="format-bar" role="group" aria-label="Markdown 格式">
+<div class="format-options" hidden></div>
+<div class="format-buttons"></div>
+</div>
+        `}
+      </div>`)}if(n.removeSheet){let l=n.removeSheet,c=Bt(l)?"清空":l.zone==="todo"?"删除":l.single?"取消分类":"取消所有分类",d=l.zone==="review"?"默认牌组":"默认文件夹",u=l.zone==="todo"?l.single?"仅文件夹进入回收站。下级保留并移到上一级，顶层文件夹里的卡片移入「默认」。":l.id==="folder:unfiled"?"保留默认文件夹、日记和恢复文件夹，全部内容一起进入回收站。":Bt(l)?"仅将本文件夹内的内容移入回收站，保留文件夹本身。":"文件夹及下级内容一起进入回收站，可撤销或到回收站还原。":l.single?`直属子分类上提一级，本级卡片退回「${d}」，保留所有卡片。`:`同时取消下级分类，所有卡片退回「${d}」，保留所有卡片。`;e.push(`
       <div class="sheet-backdrop" data-close-overlay="removeSheet">
-        <div class="sheet" onclick="event.stopPropagation()">
-          <div class="sheet-handle"></div>
-          <div class="sheet-head">
-            <div class="sheet-title">删除「${esc(sheet.title || '未命名')}」</div>
-            <button type="button" class="ab-btn" data-close-overlay="removeSheet">${svgIcon('x', 18)}</button>
+<div class="sheet" onclick="event.stopPropagation()">
+<div class="sheet-handle"></div>
+<div class="sheet-head">
+<div class="sheet-title">${c}「${m(l.title||"未命名")}」</div>
+<button type="button" class="ab-btn" data-close-overlay="removeSheet">${O("x",18)}</button>
+</div>
+<div class="sheet-body">
+<div class="menu-meta">${u}</div>
+</div>
+<div class="sheet-foot">
+<button type="button" class="btn-flat" data-close-overlay="removeSheet">取消</button>
+<button type="button" class="btn-flat danger" id="btn-remove-confirm">${l.busy?"正在处理…":c}</button>
+</div>
+</div>
+</div>
+    `)}if(n.memorySheet){let l=n.memorySheet,c=l.collapsed||new Set,d=l.branches||{prerequisite:[],related:[],memory:[]},u=l.branch==="related"||l.branch==="memory"?l.branch:"prerequisite",b=(d.memory||[]).some(z=>z.role==="parent"),f={parent:"父卡",sibling:"同级",child:"子卡",related:"无方向关联"},g=[{key:"prerequisite",label:"先修",groups:["parent","child"]},{key:"related",label:"关联",groups:["parent","sibling","child"]},{key:"memory",label:"直属",groups:b?["parent","sibling","child"]:["parent","child"]}],$=z=>`<span class="tree-type tree-type-${m(z||"topic")}">${z==="cloze"?"L":"T"}</span>`,I=z=>(d[z]||[]).filter(B=>!(B.role==="current"||z==="prerequisite"&&B.role==="sibling"||z==="memory"&&!b&&B.role==="sibling")),T=g.map(z=>{let B=I(z.key).length;return`
+        <button type="button" class="sheet-tab mem-tab ${u===z.key?"active":""}" data-mem-branch="${z.key}">
+<span class="mem-dot mem-dot-${z.key}"></span>
+<span>${z.label}</span>
+          ${B?`<span class="mem-tab-count">${B}</span>`:""}
+        </button>
+      `}).join(""),p=g.find(z=>z.key===u)||g[0],y=I(p.key),h=new Map(p.groups.map(z=>[z,[]]));for(let z of y){let B=z.role||"related";h.has(B)||h.set(B,[]),h.get(B).push(z)}let S="branch:"+p.key,E=!c.has(S),L=y.length,M=[...h.entries()],P=p.key==="prerequisite"||p.key==="related",H=E?M.map(([z,B],K)=>{let J=`group:${p.key}:${z}`,W=!c.has(J),me=K===M.length-1,At=!W||!B.length?"":B.map((Ve,Bn)=>{let Mt=Bn===B.length-1;return`
+          <div class="mem-row mem-card-row${(l.selectedId||l.cardId)===Ve.id?" is-selected":""}" data-focus-relation="${m(Ve.id)}" data-focus-title="${m(Ve.title)}" data-focus-kind="${m(Ve.kind||"topic")}" data-focus-branch="${m(p.key)}" data-focus-role="${m(z)}">
+            ${me?"":'<span class="tree-rail" style="left:13px"></span>'}
+            <span class="tree-elbow${Mt?" is-last":""}" style="left:33px"></span>
+<span class="mem-card-spacer"></span>
+            ${$(Ve.kind)}
+            <span class="mem-card-title">${m(Ve.title)}</span>
+            ${P?`<button type="button" class="mem-view-btn danger" data-remove-rel="${m(Ve.id)}" data-remove-branch="${p.key}" data-remove-role="${m(z)}">移除</button>`:""}
           </div>
-          <div class="sheet-body">
-            <div class="menu-meta">${note}</div>
+        `}).join("");return`
+        <div class="mem-group-wrap">
+<div class="mem-row mem-subgroup-row" data-mem-toggle="${m(J)}">
+<span class="tree-elbow${me&&(!W||!B.length)?" is-last":""}" style="left:13px"></span>
+<button type="button" class="tree-toggle" data-mem-toggle="${m(J)}" aria-expanded="${W}">${W?"−":"+"}</button>
+<span class="mem-subgroup-label">${m(f[z]||z)}</span>
+            ${B.length?`<span class="mem-count">${B.length}</span>`:""}
           </div>
-          <div class="sheet-foot">
-            <button type="button" class="btn-flat" data-close-overlay="removeSheet">取消</button>
-            <button type="button" class="btn-flat danger" id="btn-remove-confirm">${sheet.busy ? '正在删除…' : '删除'}</button>
-          </div>
+          ${At}
         </div>
+      `}).join(""):"",N=l.loading?'<div class="empty-hint">正在加载关联树…</div>':`
+      <div class="mem-branch-block" data-branch="${p.key}">
+<div class="mem-row mem-branch-row" data-mem-toggle="${m(S)}">
+<button type="button" class="tree-toggle" data-mem-toggle="${m(S)}" aria-expanded="${E}">${E?"−":"+"}</button>
+<span class="mem-dot mem-dot-${p.key}"></span>
+<span class="mem-branch-label">${p.label}</span>
+          ${L?`<span class="mem-count">${L}</span>`:""}
+        </div>
+        ${H}
       </div>
-    `);
-  }
-
-  // 记忆树底部抽屉
-  if (state.memorySheet) {
-    const { cardTitle, branch, tree } = state.memorySheet;
-    const rows = tree?.rows || [];
-    const directory = state.screen === 'system' ? 'system' : 'todo';
-
-    const symFor = (row) => {
-      if (row.role === 'current') return '●';
-      if (row.prerequisiteDirection === 'requires') return '⊙';
-      if (row.prerequisiteDirection === 'requiredBy') return '○';
-      if (row.arrow) return '↗';
-      return '·';
-    };
-
-    parts.push(`
-      <div class="full-page">
-        <div class="appbar">
-          <button type="button" class="ab-btn" data-close-overlay="memory" title="返回">${svgIcon('corner-up-left', 20)}</button>
-          <div class="appbar-title">关系树 · ${esc(cardTitle)}</div>
-          <div class="abbar-right"></div>
+    `,F=`
+      <nav class="todo-toolbar" aria-label="关联树操作">
+<button type="button" id="btn-mem-view">查看</button>
+<button type="button" id="btn-mem-adjust">调整</button>
+<button type="button" id="btn-mem-add">添加</button>
+      </nav>
+    `,j=(l.selectedId||l.cardId)===l.cardId;e.push(`
+      <div class="full-page mem-page">
+<div class="appbar">
+<button type="button" class="ab-btn" data-close-overlay="memory" title="返回">${O("corner-up-left",20)}</button>
+<div class="appbar-title">关联树</div>
+<button type="button" class="ab-btn" id="btn-mem-collapse-all" title="展开或折叠全部">${O("chevrons-in",18)}</button>
+</div>
+<div class="sheet-tabs mem-tabs">
+          ${T}
         </div>
-        <div class="sheet-tabs">
-          <button type="button" class="sheet-tab ${branch === 'prerequisite' ? 'active' : ''}" data-mem-branch="prerequisite">先修</button>
-          <button type="button" class="sheet-tab ${branch === 'related' ? 'active' : ''}" data-mem-branch="related">关联</button>
-          <button type="button" class="sheet-tab ${branch === 'memory' ? 'active' : ''}" data-mem-branch="memory">直属</button>
-          <button type="button" class="sheet-tab ${branch === directory ? 'active' : ''}" data-mem-branch="${directory}">${directory === 'system' ? '体系' : '待办'}</button>
-        </div>
-        <div class="scroll-area">
-          ${rows.length <= 1 ? '<p style="text-align:center;color:var(--text-muted);padding:24px 0;font-size:13px;">当前视角下暂无其他卡片</p>' : ''}
-          ${rows.map((row) => `
-            <div class="tree-row ${row.role === 'current' ? 'is-current' : ''}"
-                 data-focus-relation="${esc(row.id)}"
-                 style="padding-left:${16 + (row.depth || 0) * 18}px">
-              <span class="tree-sym">${symFor(row)}</span>
-              <span class="tree-title">${({current:'当前', parent:'父级', sibling:'同级', child:'子级'})[row.role] || '关联'} · ${esc(row.title)}</span>
-              <span class="tag-chip">${cardKindText(row.kind, '')}</span>
+<div class="scroll-area mem-scroll">
+<div class="mem-container">
+<div class="mem-current-pill${j?" is-selected":""}" id="mem-current-pill">
+              ${$(l.cardKind)}
+              <span class="mem-current-title">${m(l.cardTitle)}</span>
+</div>
+<div class="mem-tree">
+              ${N}
             </div>
-          `).join('')}
-        </div>
+</div>
+</div>
+        ${F}
       </div>
-    `);
-  }
+    `)}if(n.memAddPlan){let l=n.memAddPlan,c=new Set(l.allowedModes||["parent","child"]),d=[["parent","父级"],["child","子级"],["sibling","同级"]].map(([u,b])=>{let f=c.has(u);return`<button type="button" data-mem-add-mode="${u}" aria-pressed="${f&&l.mode===u}"${f?"":" disabled"}>${b}</button>`}).join("");e.push(`
+      <div class="sheet-backdrop is-top" data-close-overlay="memAddPlan">
+<div class="sheet create-plan${i?" is-entering":""}" data-plan-sheet="memAddPlan" role="dialog" aria-label="添加关系" onclick="event.stopPropagation()">
+<div class="sheet-handle"></div>
+<div class="sheet-body">
+<div><span>目标</span><button type="button" data-mem-add-pick="target">${m(l.targetTitle||"选择卡片")}　›</button></div>
+<div><span>关系</span>${d}</div>
+</div>
+<div class="sheet-foot">
+<button type="button" class="btn-flat" data-close-overlay="memAddPlan">取消</button>
+<button type="button" class="btn-flat" data-mem-add-ok${l.targetId?"":" disabled"}>确认</button>
+</div>
+</div>
+</div>
+    `)}if(n.prioritySheet){let l=n.prioritySheet;e.push(`
+      <div class="sheet-backdrop is-top" data-close-overlay="prioritySheet">
+<div class="sheet" role="dialog" aria-label="调整优先级" onclick="event.stopPropagation()">
+<div class="sheet-handle"></div>
+<div class="sheet-head">
+<div class="sheet-title">优先级 · ${m(l.cardTitle||"")}</div>
+<button type="button" class="ab-btn" data-close-overlay="prioritySheet">${O("x",18)}</button>
+</div>
+<div class="sheet-body" style="padding:12px 16px;">
+<div class="empty-hint" style="padding:0 0 10px;text-align:left;">选择卡片在待办阅读队列中的优先级（0 最低/未设，10 最高）</div>
+<div class="priority-grid">
+              ${[0,1,2,3,4,5,6,7,8,9,10].map(c=>`
+                <button type="button" class="priority-btn${l.priority===c?" is-selected":""}" data-pick-priority="${c}">
+                  ${c===0?"0":"P"+c}
+                </button>
+              `).join("")}
+            </div>
+</div>
+<div class="sheet-foot">
+<button type="button" class="btn-flat" data-close-overlay="prioritySheet">取消</button>
+</div>
+</div>
+</div>
+    `)}if(n.cardInfoSheet&&e.push(`
+      <div class="sheet-backdrop is-top" data-close-overlay="cardInfoSheet">
+<div class="sheet" role="dialog" aria-label="卡片信息" onclick="event.stopPropagation()">
+<div class="sheet-handle"></div>
+<div class="sheet-head">
+<div class="sheet-title">卡片信息 · ${m(n.cardInfoSheet.title||"未命名")}</div>
+<button type="button" class="ab-btn" data-close-overlay="cardInfoSheet">${O("x",18)}</button>
+</div>
+<div class="sheet-body info-sheet-body" id="card-info-body"></div>
+<div class="sheet-foot">
+<button type="button" class="btn-flat" data-close-overlay="cardInfoSheet">关闭</button>
+</div>
+</div>
+</div>
+    `),n.dueSheet){let l=n.dueSheet;e.push(`
+      <div class="sheet-backdrop is-top" data-close-overlay="dueSheet">
+<div class="sheet" role="dialog" aria-label="设置到期日" onclick="event.stopPropagation()">
+<div class="sheet-handle"></div>
+<div class="sheet-head">
+<div class="sheet-title">设置到期日 · ${m(l.cardTitle||"")}</div>
+<button type="button" class="ab-btn" data-close-overlay="dueSheet">${O("x",18)}</button>
+</div>
+<div class="sheet-body" style="padding:12px 16px;">
+            ${l.isCloze?`
+              <div class="due-seg">
+<button type="button" class="btn-flat${l.target==="review"?" is-selected-seg":""}" data-due-target="review">复习到期日</button>
+<button type="button" class="btn-flat${l.target==="todo"?" is-selected-seg":""}" data-due-target="todo">待办到期日</button>
+</div>
+            `:'<div class="menu-meta" style="padding:0 0 8px;">调整待办排程的下次到期时间</div>'}
+            <div class="due-presets">
+<button type="button" class="md-tool-btn" data-due-preset="0">今天 (0天)</button>
+<button type="button" class="md-tool-btn" data-due-preset="1">明天 (1天)</button>
+<button type="button" class="md-tool-btn" data-due-preset="3">3 天后</button>
+<button type="button" class="md-tool-btn" data-due-preset="7">7 天后</button>
+</div>
+<label class="field-label" for="due-days-input">距今天数（0 = 今天，正整数 = N 天后）</label>
+            <input type="number" class="text-input" id="due-days-input" min="0" max="36500" step="1" value="${m(l.days)}" />
+<label class="field-label" for="due-date-input">或直接指定日期</label>
+            <input type="date" class="text-input" id="due-date-input" value="${m(l.date)}" />
+</div>
+<div class="sheet-foot">
+<button type="button" class="btn-flat" data-close-overlay="dueSheet">取消</button>
+<button type="button" class="btn-flat danger" id="btn-due-confirm">${l.saving?"正在保存…":"保存"}</button>
+</div>
+</div>
+</div>
+    `)}if(n.tagPicker){let l=n.tagPicker,c=(l.query||"").trim(),d=c.toLowerCase(),u=l.all.filter(f=>!d||f.toLowerCase().includes(d)),b=!!(c&&!/\s/.test(c)&&c!=="hold"&&c!=="buried"&&!l.all.some(f=>f.toLowerCase()===d));e.push(`
+      <div class="sheet-backdrop is-top" data-close-overlay="tagPicker">
+<div class="sheet" role="dialog" aria-label="选择标签" onclick="event.stopPropagation()">
+<div class="sheet-handle"></div>
+<div class="sheet-head">
+<div class="sheet-title">选择标签（已选 ${l.selected.size}）</div>
+<button type="button" class="ab-btn" data-close-overlay="tagPicker">${O("x",18)}</button>
+</div>
+<div class="sheet-body" style="padding:10px 16px;">
+            <input type="search" class="text-input" id="tag-picker-search" aria-label="标签" placeholder="搜索或输入新标签名" value="${m(l.query)}" />
+            ${b?`<button type="button" class="tag-create-row" id="btn-tag-create">＋ 创建并选中「${m(c)}」</button>`:""}
+            <div class="tag-picker-list">
+              ${u.length?u.map(f=>{let g=l.selected.has(f);return`
+                  <label class="tag-picker-row">
+                    <input type="checkbox" data-tag-option="${m(f)}" ${g?"checked":""} />
+<span>${m(f)}</span>
+</label>`}).join(""):'<div class="empty-hint">暂无匹配标签</div>'}
+            </div>
+</div>
+<div class="sheet-foot">
+<button type="button" class="btn-flat" data-close-overlay="tagPicker">取消</button>
+<button type="button" class="btn-flat danger" id="btn-tag-picker-apply">确定</button>
+</div>
+</div>
+</div>
+    `)}if(n.outlineSheet){let l=n.outlineSheet,c=l.tab==="points"?"points":"outline",d=l.items||[],u=l.readingPoints||[],b=d.some(h=>h.section==="answer"),f=d.filter(h=>h.section==="content").map(h=>h.level),g=d.filter(h=>h.section==="answer").map(h=>h.level),$=f.length?Math.min(...f):1,I=g.length?Math.min(...g):1,T="",p=d.length?d.map((h,S)=>{let E=h.section==="answer"?I:$,L=Math.max(0,h.level-E),M="";return b&&h.section!==T&&(T=h.section,M=`<div class="outline-section-label">${h.section==="answer"?"答案":"正面"}</div>`),`${M}<button type="button" class="outline-item" data-outline-index="${S}" style="--outline-depth:${L}"><span class="outline-item-text">${m(h.label||"未命名标题")}</span></button>`}).join(""):'<div class="empty-hint">暂无标题</div>',y=u.length?u.map((h,S)=>`
+          <div class="rp-item-row">
+<button type="button" class="rp-item-main" data-rp-jump="${S}">
+<span class="rp-item-sec">${h.section==="answer"?"答案":"正面"}</span>
+<span class="rp-item-text">${m(h.name||h.quote||"阅读点")}</span>
+</button>
+            ${l.source!=="edit"?`<button type="button" class="ab-btn rp-item-del" data-rp-del="${m(h.id)}" title="删除阅读点" aria-label="删除阅读点">${O("x",15)}</button>`:""}
+          </div>
+        `).join(""):'<div class="empty-hint">暂无阅读点</div>';e.push(`
+      <div class="sheet-backdrop is-top" data-close-overlay="outlineSheet">
+<div class="sheet" role="dialog" aria-label="大纲与阅读点" onclick="event.stopPropagation()">
+<div class="sheet-handle"></div>
+<div class="sheet-head">
+<div class="outline-tabs" role="tablist">
+<button type="button" class="outline-tab${c==="outline"?" is-active":""}" data-outline-tab="outline" role="tab" aria-selected="${c==="outline"}">大纲 (${d.length})</button>
+<button type="button" class="outline-tab${c==="points"?" is-active":""}" data-outline-tab="points" role="tab" aria-selected="${c==="points"}">阅读点 (${u.length})</button>
+</div>
+<button type="button" class="ab-btn" data-close-overlay="outlineSheet" aria-label="关闭">${O("x",18)}</button>
+</div>
+<div class="sheet-body outline-list" id="outline-sheet-list">
+            ${c==="points"?y:p}
+          </div>
+          ${c==="points"&&l.source!=="edit"?`
+            <div class="sheet-foot">
+<button type="button" class="btn-flat is-primary" id="btn-outline-add-rp">添加阅读点</button>
+</div>
+          `:""}
+        </div>
+</div>
+    `)}if(n.splitOverflowOpen&&n.splitCard&&!n.cardView){let l=n.splitCard,c=l.kind==="cloze",d=!!l.state?.hold,u=c&&!l.state?.reviewEnabled&&!d,b=!!l.state?.buried;e.push(`
+      <div class="popup-backdrop" data-close-overlay="splitOverflow">
+<div class="popup-menu" onclick="event.stopPropagation()">
+<button type="button" class="popup-item" id="btn-split-menu-info">卡片信息</button>
+          ${d?"":'<button type="button" class="popup-item" id="btn-split-menu-priority">调整优先级</button>'}
+          <button type="button" class="popup-item" id="btn-split-menu-change-kind">转换卡片类型…</button>
+<div class="popup-sep"></div>
+          ${c&&!d?`<button type="button" class="popup-item" id="btn-split-menu-pause">${u?"恢复复习":"待办暂停"}</button>`:""}
+          <button type="button" class="popup-item" id="btn-split-menu-hold">${d?"取消留存判断":"留存判断"}</button>
+          ${d?"":`
+            <button type="button" class="popup-item" id="btn-split-menu-bury">${b?"取消搁置":"搁置"}</button>
+<button type="button" class="popup-item" id="btn-split-menu-due">设置到期日…</button>
+<div class="popup-sep"></div>
+<button type="button" class="popup-item" id="btn-split-menu-reset-todo">重置卡片待办数据</button>
+            ${c?'<button type="button" class="popup-item" id="btn-split-menu-reset-review">重置复习进度</button>':""}
+            <button type="button" class="popup-item is-danger" id="btn-split-menu-clear-algo">清除算法数据</button>
+          `}
+        </div>
+</div>
+    `)}if(n.hlFilterOpen&&n.splitCard&&!n.cardView&&e.push(`
+      <div class="hl-filter-backdrop" data-close-overlay="hlFilter"></div>
+<div class="hl-filter-popover" role="group" aria-label="高亮显示筛选" onclick="event.stopPropagation()">
+        ${[["all","全部"],["topic","主题"],["extract","提取"],["cloze","检测"],["related","关联"],["prerequisite","先修"],["readingPoint","阅读点"]].map(([l,c])=>{let d=l==="all"?tn.every(u=>n.highlightFilters[u]!==!1):n.highlightFilters[l]!==!1;return`<button type="button" class="hl-swatch-btn" data-hl-filter="${l}" aria-pressed="${d?"true":"false"}" title="${c}" aria-label="${c}"></button>`}).join("")}
+      </div>
+    `),n.linkHighlightPlan){let l=n.linkHighlightPlan,c=l.relation==="prerequisite",d=l.cardKind==="cloze",u=[["memory","直属"],["related","关联"],["prerequisite","先修"]].map(([h,S])=>{let E=h==="prerequisite"&&!d;return`<button type="button" data-link-hl-relation="${h}" aria-pressed="${!E&&l.relation===h}"${E?" disabled":""}>${S}</button>`}).join(""),b=[["topic","主题卡"],["material","提取卡"],["cloze","检测卡"]].map(([h,S])=>`<button type="button" data-link-hl-kind="${h}" aria-pressed="${l.kind===h}">${Be(h)}</button>`).join(""),g=(c?[["child","子卡"],["parent","父卡"]]:[["child","子卡"],["parent","父卡"],["sibling","同级"]]).map(([h,S])=>`<button type="button" data-link-hl-mode="${h}" aria-pressed="${l.mode===h}">${S}</button>`).join(""),$=l.presetSelection,I=$?.quote?$.quote.trim():"",T=l.action==="create"||!!l.targetId,p=I?`<div><span class="link-hl-label">选区</span><button type="button" class="link-hl-right" data-link-hl-clear-preset title="点击改为稍后重新选字">${m(I.length>24?I.slice(0,24)+"…":I)}　×</button></div>`:'<div><span class="link-hl-label">选区</span><span class="link-hl-right is-muted">未选（确认后去选字）</span></div>',y=l.action==="create"?`<div><span class="link-hl-label">目标卡片</span><button type="button" class="link-hl-right" data-link-hl-pick="target">${m(l.createRefTitle||l.cardTitle||"当前卡片")}　›</button></div>`:`<div><span class="link-hl-label">目标卡片</span><button type="button" class="link-hl-right" data-link-hl-pick="target">${m(l.targetTitle||"选择卡片")}　›</button></div>`;e.push(`
+      <div class="sheet-backdrop is-top" data-close-overlay="linkHighlightPlan">
+<div class="sheet create-plan link-hl-sheet${a?" is-entering":""}" data-plan-sheet="linkHighlightPlan" role="dialog" aria-label="关联对应卡片" onclick="event.stopPropagation()">
+<div class="sheet-handle"></div>
+<div class="link-hl-tabs" role="tablist">
+<button type="button" class="link-hl-tab${l.action==="create"?" is-active":""}" data-link-hl-action="create" role="tab" aria-selected="${l.action==="create"}">新建卡片</button>
+<button type="button" class="link-hl-tab${l.action==="existing"?" is-active":""}" data-link-hl-action="existing" role="tab" aria-selected="${l.action==="existing"}">关联已有</button>
+</div>
+<div class="sheet-body">
+            ${p}
+            <div><span class="link-hl-label">关系</span>${u}</div>
+            ${l.action==="create"?`<div><span class="link-hl-label">类型</span>${c?Be("cloze"):b}</div>`:""}
+            <div><span class="link-hl-label">作为目标</span>${g}</div>
+            ${y}
+          </div>
+<div class="sheet-foot">
+<button type="button" class="btn-flat" data-close-overlay="linkHighlightPlan">取消</button>
+<button type="button" class="btn-flat" data-link-hl-ok${T?"":" disabled"}>${I?"确认":"确认并选字"}</button>
+</div>
+</div>
+</div>
+    `)}if(n.hlDisambigSheet){let l=n.hlDisambigSheet.items||[],c=d=>d==="prerequisite"?"先修":d==="related"?"关联":"直属";e.push(`
+      <div class="sheet-backdrop is-top" data-close-overlay="hlDisambigSheet">
+<div class="sheet" role="dialog" aria-label="选择要跳转的卡片" onclick="event.stopPropagation()">
+<div class="sheet-handle"></div>
+<div class="sheet-head">
+<div class="sheet-title">选择要跳转的卡片</div>
+<button type="button" class="ab-btn" data-close-overlay="hlDisambigSheet">${O("x",18)}</button>
+</div>
+<div class="sheet-body hl-disambig-list">
+            ${l.map(d=>`
+              <button type="button" class="hl-disambig-item" data-hl-jump-target="${m(d.targetId)}">
+<span class="hl-disambig-dot" data-hl-kind="${m(d.kind)}"></span>
+<span class="hl-disambig-title">${m(d.targetTitle||"未命名")}</span>
+<span class="hl-disambig-rel">${c(d.relation)}</span>
+</button>
+            `).join("")}
+          </div>
+</div>
+</div>
+    `)}if(n.triageSession){let l=n.triageSession,c=l.zone==="review",d=kr(l.zone,l.containerId),u=(l.filter||"").trim().toLowerCase(),b=u?d.filter(I=>I.path.toLowerCase().includes(u)):d;(!l.selectedTargetId||!b.some(I=>I.id===l.selectedTargetId))&&(l.selectedTargetId=b[0]?.id||null);let f=new Map(d.map(I=>[I.id,I])),g=(n.triageRecent[l.zone]||[]).map(I=>f.get(I)).filter(Boolean),$=l.card;e.push(`
+      <div class="full-page triage-page">
+<div class="appbar">
+<button type="button" class="ab-btn" id="btn-triage-exit" title="退出遍历">${O("corner-up-left",20)}</button>
+<div class="appbar-title">遍历整理 · ${m(l.containerTitle)}</div>
+<span class="triage-progress-pill">${l.index+1} / ${l.queue.length}</span>
+</div>
+<div class="scroll-area triage-scroll">
+          ${$?`
+            <div class="card-canvas triage-card-canvas">
+<div class="card-subtle-head">
+<div class="card-title-line">${m($.title||"未命名")}</div>
+</div>
+<div class="triage-field-block">
+<label class="field-label" for="triage-content">${c?"正面":"正文"}</label>
+                <textarea class="md-textarea triage-textarea" id="triage-content">${m(l.editContent)}</textarea>
+</div>
+              ${c||$.kind==="cloze"?`
+                <div class="triage-field-block">
+<label class="field-label" for="triage-answer">答案（保持展开可编辑）</label>
+                  <textarea class="md-textarea triage-textarea" id="triage-answer">${m(l.editAnswer)}</textarea>
+</div>
+              `:""}
+            </div>
+          `:'<div class="empty-hint" style="padding:24px;text-align:center;">正在加载卡片…</div>'}
+        </div>
+<div class="triage-dock">
+          ${g.length?`
+            <div class="triage-recent-row">
+<span class="triage-recent-label">最近</span>
+              ${g.map(I=>`<button type="button" class="triage-recent-chip" data-triage-recent="${m(I.id)}" title="${m(I.path)}"${l.busy?" disabled":""}>${m(I.title)}</button>`).join("")}
+            </div>
+          `:""}
+          <div class="triage-picker-row">
+            <input type="search" class="text-input triage-search" id="triage-filter" value="${m(l.filter||"")}" placeholder="按路径搜索目标…" />
+            <select class="text-input triage-select" id="triage-target"${b.length?"":" disabled"}>
+              ${b.length?b.map(I=>`<option value="${m(I.id)}"${I.id===l.selectedTargetId?" selected":""}>${m(I.path)}</option>`).join(""):`<option value="">${u?"无匹配目标":"暂无其他目标"}</option>`}
+            </select>
+</div>
+          ${l.createOpen?`
+            <div class="triage-create-row">
+              <input type="text" class="text-input" id="triage-create-input" value="${m(l.createDraft||"")}" placeholder="${c?"新牌组名（支持 / 或 :: 建子级）":"新文件夹名（支持 / 或 :: 建子级）"}" />
+<button type="button" class="btn-flat is-primary" id="btn-triage-create-ok"${l.busy?" disabled":""}>创建并移入</button>
+<button type="button" class="btn-flat" id="btn-triage-create-cancel">取消</button>
+</div>
+          `:""}
+          <div class="triage-actions-row">
+<button type="button" class="btn-flat" id="btn-triage-prev"${l.index<=0||l.busy?" disabled":""}>上一张</button>
+<button type="button" class="btn-flat" id="btn-triage-keep"${l.busy?" disabled":""}>保留</button>
+<button type="button" class="btn-flat" id="btn-triage-new"${l.busy?" disabled":""}>新建并移入</button>
+<button type="button" class="btn-flat is-primary" id="btn-triage-move"${!l.selectedTargetId||l.busy?" disabled":""}>移入并下一张</button>
+</div>
+</div>
+</div>
+    `)}A.innerHTML=e.join(""),n.splitCard&&document.querySelector?.("#btn-split-link")?.setAttribute("aria-pressed",String(Er("split"))),ac();let o=A.querySelector("#card-info-body");if(o&&n.cardInfoSheet){let l=n.cardInfoSheet,c=()=>{let d=A.querySelector("#card-info-history-host");d&&sc(d,l.id)};v.mountCardInfo?v.mountCardInfo(o,l).then(c).catch(()=>{o.textContent="卡片信息不可用"}):c()}Ll(),Ru(),cn(A),n.hlFilterOpen&&ic()}pe.renderOverlays=Bu;function ic(){let e=A.querySelector(".hl-filter-popover"),t=document.getElementById(n.cardView?"btn-view-hl-filter":"btn-split-hl-filter");if(!e||!t?.getBoundingClientRect)return;let r=t.getBoundingClientRect(),s=r.left+(r.width-e.offsetWidth)/2;e.style.left=`${Math.max(8,Math.min(s,innerWidth-e.offsetWidth-8))}px`;let i=n.cardView?r.top-e.offsetHeight-6:r.bottom+6;e.style.top=`${Math.max(8,Math.min(i,innerHeight-e.offsetHeight-8))}px`}window.addEventListener?.("resize",ic);function Hn(e,t){let r=e;for(let s=0;s<t.length;s+=1)r=Math.imul(r^t.charCodeAt(s),16777619);return r>>>0}function Ns(e,t){if(!t||typeof t!="object")return"";let r=e==="decks"?t.decks||[]:e==="system"?t.containers||[]:t.folders||[],s=Array.isArray(t.cards)?t.cards:[],i=2166136261;if(t.rev!=null&&t.rev!==""&&(i=Hn(i,String(t.rev))),i=Hn(i,t.lazyTree?"L1":"L0"),t.totals){let a=t.totals;i=Hn(i,`${a.due??""}:${a.cards??""}:${a.folders??""}:${a.new??""}:${a.learning??""}:${a.review??""}:${a.totalCount??""}`)}i=Hn(i,`C${r.length}|K${s.length}`);for(let a=0;a<r.length;a+=1){let o=r[a],l=o.counts;i=Hn(i,`${o.id??""}|${o.parentId??""}|${o.title??""}|${o.due??""}|${o.total??""}|${o.count??""}|${l?`${l.new??0},${l.learning??0},${l.review??0}`:""}`)}if(!t.rev)for(let a=0;a<s.length;a+=1){let o=s[a];i=Hn(i,`${o.id??""}|${o.parentId??""}|${o.folderId??o.deckId??o.containerId??""}|${o.title??""}|${o.dueAt??""}|${o.contentUpdatedAt??""}|${o.position??""}|${o.priority??""}|${o.due?1:0}${o.enabled?1:0}${o.hold?1:0}`)}return`${e}:${r.length}:${s.length}:${i}`}function Fu(e,t,r,s){if(!!e!=!!t)return!1;if(e&&t){for(let i of["due","cards","folders","new","learning","review","totalCount"])if((e[i]??"")!==(t[i]??""))return!1}for(let i=0;i<r.length;i+=1){let a=r[i],o=s[i];if(!a||!o||a.id!==o.id||(a.due??"")!==(o.due??"")||(a.total??"")!==(o.total??"")||(a.count??"")!==(o.count??""))return!1;let l=a.counts,c=o.counts;if(!!l!=!!c||l&&c&&((l.new??0)!==(c.new??0)||(l.learning??0)!==(c.learning??0)||(l.review??0)!==(c.review??0)||(l.totalCount??"")!==(c.totalCount??"")))return!1}return!0}function nn(e,t,r){if(!t||!r)return!1;if(t===r)return!0;if(t.lazyTree&&r.lazyTree&&t.rev&&t.rev===r.rev){let s=e==="decks"?t.decks||[]:e==="system"?t.containers||[]:t.folders||[],i=e==="decks"?r.decks||[]:e==="system"?r.containers||[]:r.folders||[];if(s.length===i.length&&Fu(t.totals,r.totals,s,i))return!0}return Ns(e,t)===Ns(e,r)}var oc=new WeakMap,zu=0;function lc(e){if(!e||typeof e!="object")return"0";let t=oc.get(e);return t||(t=String(++zu),oc.set(e,t)),t}function ma(){return new Promise(e=>{let t=!1,r=()=>{t||(t=!0,e())};typeof requestAnimationFrame=="function"&&requestAnimationFrame(r)||r()})}function Fs(e){if(n.splitCardLoading||!n.splitCard||n.splitCard.id!==e)return'<div class="split-empty">正在加载卡片内容…</div>';let t=n.splitCard,r=t.kind==="cloze",s=!!t.state?.hold,i=r&&!t.state?.reviewEnabled&&!s,a=typeof t.priority=="number"?t.priority:t.info?.todo?.priority??5,o=On(),l=!!n.linkHighlightSelect&&!n.cardView,c=n.splitCardStack.length>0;return`
+    <div class="split-card-pane${n.highlightJumpMode?" is-hl-jump":""}${l?" is-hl-select":""}">
+<div class="split-card-toolbar">
+<div class="split-card-left">
+          ${c?`<button type="button" class="ab-btn" id="btn-split-back" title="返回上一张卡片" aria-label="返回上一张卡片">${O("corner-up-left",18)}</button>`:""}
+          <span class="split-card-kind">${Be(t.kind)}</span>
+</div>
+<div class="split-card-actions">
+<button type="button" class="ab-btn hl-filter-btn${o?" is-filtered":""}${n.hlFilterOpen?" is-open":""}" id="btn-split-hl-filter" title="高亮筛选" aria-label="高亮筛选" aria-expanded="${n.hlFilterOpen?"true":"false"}"><span class="hl-filter-box" aria-hidden="true"></span></button>
+<button type="button" class="ab-btn hl-jump-btn${n.highlightJumpMode?" is-active":""}" id="btn-split-hl-jump" title="高亮跳转" aria-label="高亮跳转" aria-pressed="${n.highlightJumpMode?"true":"false"}">${O("jump",18)}</button>
+          ${s?"":`<button type="button" class="ab-btn" id="btn-split-link" aria-pressed="${Er("split")}" title="关联对应卡片" aria-label="关联对应卡片">${O("link",18)}</button>`}
+          <button type="button" class="split-action-btn" id="btn-split-outline" title="大纲与阅读点" aria-label="大纲与阅读点">${O("outline",18)}</button>
+          ${s?"":`<button type="button" class="split-action-btn" id="btn-split-edit" title="编辑" aria-label="编辑">${O("pencil",18)}</button>`}
+          <button type="button" class="split-action-btn" id="btn-split-overflow" title="更多" aria-label="更多">${O("more-vertical",18)}</button>
+</div>
+</div>
+      ${l?(()=>{let d=n.linkHighlightSelect.plan,u=n.linkHighlightSelect.isReadingPoint?"添加阅读点":(()=>{let f=d.relation==="prerequisite"?"先修":d.relation==="related"?"关联":"直属",g=d.mode==="parent"?"父级":d.mode==="sibling"?"同级":"子级";return d.action==="create"?`新建${et(d.kind)}卡（${f}·${g}）`:`${f}（${g}）→ ${d.targetTitle||"目标卡"}`})(),b=(n.linkHighlightSelect.quote||"").trim();return`
+          <div class="hl-select-bar" id="hl-select-bar">
+<div class="hl-select-info">
+              <strong>${m(u)}</strong>
+<span class="hl-select-quote">${m(b?"已选："+(b.length>36?b.slice(0,36)+"…":b):"请在正文或答案中拖动选中文字")}</span>
+</div>
+<div class="hl-select-actions">
+<button type="button" class="btn-flat" id="btn-hl-select-cancel">取消</button>
+<button type="button" class="btn-flat is-primary" id="btn-hl-select-ok"${!b||n.linkHighlightSelect.busy?" disabled":""}>${n.linkHighlightSelect.busy?"处理中…":n.linkHighlightSelect.isReadingPoint?"确认添加":"确认关联"}</button>
+</div>
+</div>
+        `})():""}
+      <div class="scroll-area split-card-scroll">
+<div class="card-canvas">
+<div class="card-subtle-head">
+<div class="card-title-line">${m(t.title)}</div>
+<span class="split-priority">优先级 ${a}</span>
+            ${(()=>{let d=[t.deckTitle?`<span class="tag-chip">${m(t.deckTitle)}</span>`:"",i?'<span class="tag-chip paused">待办暂停</span>':"",s?'<span class="tag-chip hold">留存判断</span>':"",t.prerequisites?.blocked?'<span class="tag-chip">先修锁定</span>':"",...(t.tags||[]).filter(u=>u.raw!=="hold").map(u=>`<span class="tag-chip ${u.raw==="leech"?"leech":""}">${m(u.label)}</span>`)].filter(Boolean);return d.length?`<div class="card-tags-line">${d.join("")}</div>`:""})()}
+          </div>
+<div class="md-body" data-outline-section="content">${t.contentHtml||'<p style="color:var(--text-muted)">（空）</p>'}</div>
+          ${r?`
+            <hr class="anki-answer-hr" />
+<div class="md-body" data-outline-section="answer">${t.answerHtml||'<p style="color:var(--text-muted)">（无答案内容）</p>'}</div>
+          `:""}
+        </div>
+</div>
+</div>
+  `}function Ir(e,t){if(e==="todo"){let l=n.todoData?.folders||[],c=t&&l.find($=>$.id===t)||null,d=c?c.id==="folder:unfiled"?c.title||"默认":c.title:"全部待办",u=Number(c?c.due||0:n.todoData?.totals?.due||0),b=Number(c?c.total||0:n.todoData?.totals?.total||0),f=c?l.filter($=>$.parentId===c.id).length:l.length,g=c?c.id:"__all__";return`
+      <div class="split-summary-scroll">
+<div class="study-options split-summary">
+          <h2 class="so-title">${m(d)}</h2>
+<div class="so-table">
+<div class="so-row"><span>待处理</span><span class="${u?"c-new":"c-zero"}">${u}</span></div>
+<div class="so-row"><span>卡片总数</span><span>${b}</span></div>
+<div class="so-row"><span>${c?"子文件夹":"文件夹数"}</span><span>${f}</span></div>
+</div>
+<button type="button" class="so-start-btn" id="btn-split-start-todo" data-split-target="${m(g)}">
+            ${u>0?"开始待办":"进入待办"}
+          </button>
+<button type="button" class="so-sub-btn" id="btn-split-create-todo" data-split-target="${m(c?c.id:"")}">在此新建卡片</button>
+</div>
+</div>
+    `}if(e==="review"){let l=n.deckData?.decks||[],c=t&&l.find(g=>g.id===t)||null,d=c?c.id:"__all__",u=c?c.title:"全部牌组",b=c?c.counts||{new:0,learning:0,review:0}:n.deckData?.totals||{new:0,learning:0,review:0},f=(b.new||0)+(b.learning||0)+(b.review||0);return`
+      <div class="split-summary-scroll">
+<div class="study-options split-summary">
+          <h2 class="so-title">${m(u)}</h2>
+<div class="so-table">
+<div class="so-row"><span>新卡片</span><span class="${b.new?"c-new":"c-zero"}">${b.new||0}</span></div>
+<div class="so-row"><span>学习中</span><span class="${b.learning?"c-learn":"c-zero"}">${b.learning||0}</span></div>
+<div class="so-row"><span>待复习</span><span class="${b.review?"c-rev":"c-zero"}">${b.review||0}</span></div>
+</div>
+<button type="button" class="so-start-btn" id="btn-split-start-review" data-split-target="${m(d)}" ${f===0?"disabled":""}>
+            ${f>0?"开始复习":"今日已完成"}
+          </button>
+<button type="button" class="so-sub-btn" id="btn-split-browse" data-split-target="${m(d)}">浏览此牌组卡片</button>
+<div class="split-sub-row">
+            ${c?`<button type="button" class="so-sub-btn" id="btn-split-deck-settings" data-split-target="${m(c.id)}" data-split-title="${m(c.title)}">牌组选项</button>`:""}
+            <button type="button" class="so-sub-btn" id="btn-split-stats" data-split-target="${m(c?c.id:"")}" data-split-title="${m(u)}">统计</button>
+</div>
+</div>
+</div>
+    `}let r=n.systemData?.containers||[],s=t&&r.find(l=>l.id===t)||null,i=s?s.title:"全部体系",a=Number(s?s.count||0:n.systemData?.totals?.cards||0),o=s?r.filter(l=>l.parentId===s.id).length:r.length;return`
+    <div class="split-summary-scroll">
+<div class="study-options split-summary">
+        <h2 class="so-title">${m(i)}</h2>
+<div class="so-table">
+<div class="so-row"><span>提取卡数</span><span>${a}</span></div>
+<div class="so-row"><span>${s?"子文件夹":"文件夹数"}</span><span>${o}</span></div>
+</div>
+<button type="button" class="so-start-btn" id="btn-split-graph" data-split-target="${m(s?s.id:"")}">打开体系图谱</button>
+<button type="button" class="so-sub-btn" id="btn-split-create-system" data-split-target="${m(s?s.id:"")}">在此新建卡片</button>
+</div>
+</div>
+  `}function dn(e){let t=n.splitCardStack.length&&n.splitCardId?n.splitCardId:tr();if(t)return Fs(t);let r=e==="todo"?n.selectedTodoId:e==="review"?n.selectedDeckId:n.selectedSystemId;return Ir(e,r)}function xs(e,t=null){e.querySelector("#btn-split-start-todo")?.addEventListener("click",r=>{let s=r.currentTarget.getAttribute("data-split-target")||"__all__";t&&t("study"),Pe(s)}),e.querySelector("#btn-split-create-todo")?.addEventListener("click",r=>{let s=r.currentTarget.getAttribute("data-split-target")||"",i=s?(n.todoData?.folders||[]).find(a=>a.id===s):null;t&&t("create"),we("todo",i?{id:i.id,title:i.title,folder:!0,kind:"folder"}:void 0)}),e.querySelector("#btn-split-start-review")?.addEventListener("click",r=>{let s=r.currentTarget.getAttribute("data-split-target")||"__all__";t&&t("study"),ot(s)}),e.querySelector("#btn-split-browse")?.addEventListener("click",r=>{let s=r.currentTarget.getAttribute("data-split-target")||"__all__";t&&t("browse"),Rt(s,"decks",{scope:"review"})}),e.querySelector("#btn-split-deck-settings")?.addEventListener("click",r=>{let s=r.currentTarget.getAttribute("data-split-target"),i=r.currentTarget.getAttribute("data-split-title")||"";t&&t("settings"),s&&Kr("review",s,i)}),e.querySelector("#btn-split-stats")?.addEventListener("click",r=>{let s=r.currentTarget.getAttribute("data-split-target")||null,i=r.currentTarget.getAttribute("data-split-title")||"全部牌组";t&&t("stats"),Nt(s,i)}),e.querySelector("#btn-split-graph")?.addEventListener("click",r=>{let s=r.currentTarget.getAttribute("data-split-target")||null;t&&t("graph"),Pt(null,s)}),e.querySelector("#btn-split-create-system")?.addEventListener("click",r=>{let s=r.currentTarget.getAttribute("data-split-target")||"",i=s?(n.systemData?.containers||[]).find(a=>a.id===s):null;t&&t("create"),we("system",i?{id:i.id,title:i.title,folder:!0,kind:"folder"}:void 0)})}function _u(){let e=k.querySelector?.("#split-divider"),t=e?.closest?.(".split-layout");if(!e||!t)return;let r=!1,s=a=>{let o=t.getBoundingClientRect();if(!o.width)return;let l=Math.max(20,Math.min(68,Math.round((a-o.left)/o.width*1e3)/10));n.splitLeftPercent=l,t.style.setProperty("--split-left",l+"%")};e.addEventListener("pointerdown",a=>{r=!0,e.classList.add("is-dragging");try{e.setPointerCapture(a.pointerId)}catch{}s(a.clientX),a.preventDefault()}),e.addEventListener("pointermove",a=>{r&&s(a.clientX)});let i=a=>{if(r){r=!1,e.classList.remove("is-dragging");try{e.releasePointerCapture(a.pointerId)}catch{}try{localStorage.setItem("kn.splitLeftPercent.v1",String(n.splitLeftPercent))}catch{}}};e.addEventListener("pointerup",i),e.addEventListener("pointercancel",i)}function cc(e=k){gc();let t=()=>{if(!n.splitCard)return;let s=je();s&&(C.pendingViewSelection={cardId:n.splitCard.id,...s})};e.querySelector("#btn-split-back")?.addEventListener("click",()=>{let s=n.splitCardStack.pop();s&&Mn(s,{fromBack:!0})}),e.querySelector("#btn-split-hl-filter")?.addEventListener("click",s=>{s.stopPropagation(),n.hlFilterOpen=!n.hlFilterOpen,q()}),e.querySelector("#btn-split-hl-jump")?.addEventListener("click",()=>{n.highlightJumpMode=!n.highlightJumpMode,Nn(n.splitCardId)||x()});let r=e.querySelector("#btn-split-link");r?.addEventListener("pointerdown",t),r?.addEventListener("touchstart",t,{passive:!0}),Ls(r,()=>n.splitCard),r?.addEventListener("click",()=>Xe()),e.querySelector("#btn-split-outline")?.addEventListener("click",()=>En("split")),e.querySelector("#btn-split-edit")?.addEventListener("click",()=>{n.splitCard&&Re(n.splitCard)}),e.querySelector("#btn-split-overflow")?.addEventListener("click",s=>{s.stopPropagation(),n.splitOverflowOpen=!n.splitOverflowOpen,q()}),e.querySelector("#hl-select-bar #btn-hl-select-cancel")?.addEventListener("click",()=>{n.linkHighlightSelect=null;try{window.getSelection?.()?.removeAllRanges?.()}catch{}Nn(n.splitCardId)||x()}),e.querySelector("#hl-select-bar #btn-hl-select-ok")?.addEventListener("click",()=>{xt()}),e.querySelectorAll(".split-card-pane .kn-hl").forEach(s=>{s.addEventListener("click",i=>{!n.highlightJumpMode||n.linkHighlightSelect||(i.stopPropagation(),An(s,"split"))})}),xs(e)}function ju(){_u(),cc(k)}function rn(e){!e||typeof e.querySelectorAll!="function"||e.querySelectorAll("video, audio").forEach(t=>{try{t.pause?.(),t.removeAttribute?.("src"),t.load?.()}catch{}})}var Rn=new Map;function Lr(){let e=k.firstElementChild,t=e?.getAttribute?.("data-zone-shell");e&&t&&t===n.screen&&(e.__zoneShellKey=Bs(t))}function dc(e,t){let r=k.querySelector?.(".split-right");return r?(rn(r),r.innerHTML=Ir(e==="decks"?"review":e==="system"?"system":"todo",t),xs(r),Lr(),!0):!1}function Nn(e){let t=k.querySelector?.(".split-right");if(!t)return!1;rn(t);let r=n.screen==="decks"?"review":n.screen==="system"?"system":"todo",s=r==="review"?n.selectedDeckId:r==="system"?n.selectedSystemId:n.selectedTodoId;return t.innerHTML=e?Fs(e):Ir(r,s),cc(t),Lr(),va(t),!0}function ga(e){if(e){let t=Rn.get(e);t?.el&&rn(t.el),Rn.delete(e)}else{for(let t of Rn.values())t?.el&&rn(t.el);Rn.clear()}}function Bs(e){let t=Tr(e),r=ie()&&!C.treePicker,s=e==="system"?n.selectedSystemId:e==="decks"?n.selectedDeckId:n.selectedTodoId,i=e==="system"?n.collapsedSystemFolders.size:e==="decks"?n.collapsedDecks.size:n.collapsedTodoFolders.size,a=Array.isArray(t?.cards)?t.cards.length:0;return`${e}|${lc(t)}|${t?.rev||""}|${a}|${i}|${ve(e)}|${r?`1:${n.splitLeftPercent}:${n.splitCardId||""}`:"0"}|${s||""}|${n.highlightJumpMode?1:0}`}function Vu(){let e=n.screen,t=e==="todo"||e==="system"||e==="decks",r=k.firstElementChild,s=r?.getAttribute?.("data-zone-shell");if(s&&!C.treePicker&&typeof k.replaceChildren=="function"){let a=r.querySelector?.(".tree-scroll-area");s!==e&&Rn.set(s,{el:r,key:r.__zoneShellKey||Bs(s),treeWindow:C.treeWindow&&C.treeWindow.zone===s?C.treeWindow:null,scrollTop:a?a.scrollTop:0})}else rn(k);if(t&&!C.treePicker&&typeof k.replaceChildren=="function"&&!n.revealNodeId){let a=Bs(e),o=Rn.get(e);if(o&&o.key===a&&o.el&&o.el!==r){k.replaceChildren(o.el),o.treeWindow&&(C.treeWindow=o.treeWindow);let l=o.el.querySelector?.(".tree-scroll-area");l&&(l.scrollTop=o.scrollTop||0),bn(),q(),St(),ya();return}}let i=e==="settings"?rl():null;e==="todo"?k.innerHTML=zs():e==="todo-study"?k.innerHTML=_s():e==="system"?k.innerHTML=Ms():e==="graph"?k.innerHTML=Ba():e==="decks"?k.innerHTML=Br():e==="overview"?k.innerHTML=_a():e==="browse"?k.innerHTML=Os():e==="sync"?k.innerHTML=us():e==="settings"?(k.innerHTML=bs(),sl(i)):e==="nodeStats"?k.innerHTML=Ga():e==="nodeSettings"?k.innerHTML=Ja():k.innerHTML=Rs(),t&&!C.treePicker&&k.firstElementChild?.getAttribute?.("data-zone-shell")===e&&(k.firstElementChild.__zoneShellKey=Bs(e)),C.treePicker&&yc(),t&&(k.querySelector("#btn-relation-tree")?.addEventListener("click",()=>{let a=Ge();if(!a||a.folder)return w("请先选中一张卡片");Le(a.id,a.title)}),bc(),mc(),fc(),k.querySelector(".split-layout")&&ju()),e==="todo"||e==="todo-study"?pc():e==="system"?Fl():e==="graph"?za():e==="decks"||e==="overview"?ja():e==="browse"?ec():e==="sync"?ps():e==="settings"?ms():e==="nodeStats"||e==="nodeSettings"?Wa():nc(),ha(),q(),St(),cn(k),va(k),ya()}function uc(e){e.querySelectorAll("[data-sheet-close]").forEach(t=>{t.addEventListener("click",()=>{n.zoneMenuOpen=!1,bn()})}),e.querySelectorAll(".zone-switch-sheet [data-zone]").forEach(t=>{t.addEventListener("click",()=>{let r=t.getAttribute("data-zone");n.zoneMenuOpen=!1,bn(),r&&r!==n.screen&&js(r)})})}function bn(){let e=k.querySelector?.("#btn-zone-switch"),t=e?.parentElement;if(!e||!t){x();return}t.querySelectorAll(".zone-dismiss, .zone-switch-sheet").forEach(r=>r.remove()),e.setAttribute("aria-expanded",String(!!n.zoneMenuOpen)),n.zoneMenuOpen&&(t.insertAdjacentHTML("beforeend",pt()),uc(t))}function ha(){k.querySelector("#btn-zone-switch")?.addEventListener("click",()=>{C.zoneRequest++,n.zoneMenuOpen=!n.zoneMenuOpen,bn()}),uc(k),k.querySelector("#btn-drawer")?.addEventListener("click",()=>{n.drawerOpen=!0,q()})}pe.render=Vu;var ke={data:null,mode:"",dir:"",held:-1,result:null},Ku=new Intl.Collator("zh-Hans-CN",{numeric:!0}),sn=new Set;function vl(e){!e||sn.has(e)||(sn.add(e),ke.result=null)}function wl(e){sn.delete(e)&&(ke.result=null)}function Zu(e){return e?e.hold===!0||Array.isArray(e.tags)&&e.tags.includes("hold")?!0:e.hold===!1&&!(Array.isArray(e.tags)&&e.tags.includes("hold"))?(sn.delete(e.id),!1):sn.has(e.id):!1}function Ee(){let e=ve("todo"),t=String(n.treeSort?.todo?.dir||"");if(ke.data===n.todoData&&ke.mode===e&&ke.dir===t&&ke.held===sn.size&&ke.result)return ke.result;let{folders:r,cards:s}=n.todoData,i=new Map,a=qt("todo",n.todoData);for(let f of r){let g=f.id==="folder:unfiled"?f.title||"默认":f.title,$=Number(f.due||0),I=Number(f.total||0);i.set(f.id,{id:f.id,kind:"folder",title:g,createdAt:f.createdAt,parentId:f.parentId||null,position:Number(f.position??0),due:$,total:I,hasRemoteKids:a&&I>0,trailing:`<span class="folder-counts" aria-label="待办可出 ${$}"><span class="count-reading${$===0?" is-zero":""}">${$}</span></span>`})}i.has("folder:unfiled")||i.set("folder:unfiled",{id:"folder:unfiled",kind:"folder",title:"默认",parentId:null,position:-999999,due:0,total:0,trailing:'<span class="folder-counts" aria-label="待办可出 0"><span class="count-reading is-zero">0</span></span>'});for(let f of s)Zu(f)||i.set(f.id,{id:f.id,kind:f.kind,title:f.title,createdAt:f.createdAt,dueAt:f.dueAt,parentId:f.parentId||f.folderId||"folder:unfiled",ownerContainerId:f.folderId||"folder:unfiled",hasRemoteKids:a&&!!f.hasChildren,position:Number(f.position??0),contentUpdatedAt:Number(f.contentUpdatedAt??f.updatedAt??0),due:f.due?1:0,total:1});for(let f of i.values())f.kind==="folder"?f.parentId&&!i.has(f.parentId)&&(f.parentId=null):(!f.parentId||!i.has(f.parentId))&&(f.parentId="folder:unfiled");let o=new Map;for(let f of i.values()){let g=o.get(f.parentId)||[];g.push(f),o.set(f.parentId,g)}let l=new Map,c=new Set,d=f=>{if(l.has(f))return l.get(f);let g=i.get(f);if(!g||g.kind==="folder"||c.has(f))return 0;c.add(f);let $=Number(g.contentUpdatedAt||0);for(let I of o.get(f)||[])I.kind!=="folder"&&($=Math.max($,d(I.id)));return c.delete(f),l.set(f,$),$},u=(f,g)=>Ku.compare(f.title||"",g.title||"")||(f.id<g.id?-1:f.id>g.id?1:0);if(e==="activity")for(let f of o.values())f.sort((g,$)=>{let I=g.kind==="folder",T=$.kind==="folder";if(I!==T)return I?-1:1;if(I)return g.id==="folder:unfiled"?-1:$.id==="folder:unfiled"?1:u(g,$);let p=d($.id)-d(g.id);return p!==0?p:g.position-$.position||(g.id<$.id?-1:g.id>$.id?1:0)});else{let f=ct("todo","folder:unfiled");for(let g of o.values())g.sort(f)}let b={nodes:i,children:o};return ke.data=n.todoData,ke.mode=e,ke.dir=t,ke.held=sn.size,ke.result=b,b}function zs(){let{children:e}=Ee(),t=Dt(e,n.collapsedTodoFolders),r=ie()&&!C.treePicker,s=`
+    <div class="tree-header">
+<span class="tree-header-title">待办树</span>
+      ${dt("todo")}
+      <button type="button" class="tree-header-btn" id="btn-todo-collapse" title="全部折叠">${O("chevrons-in",17)}</button>
+</div>
+<div class="scroll-area tree-scroll-area has-toolbar">
+<div class="zone-tree-list mobile-tree">
+        ${t}
+      </div>
+</div>
+    <nav class="todo-toolbar" aria-label="待办操作">
+<button type="button" data-todo-bar="view">查看</button>
+<button type="button" data-todo-bar="move">调整</button>
+<button type="button" data-todo-bar="study">待办</button>
+    </nav>
+  `;return`<div class="zone-shell" data-zone-shell="todo">
+<div class="appbar">
+<button type="button" class="ab-btn" id="btn-drawer" title="菜单">${O("menu",20)}</button>
+<div class="abbar-right">
+<button type="button" class="ab-btn" id="btn-todo-add" title="新建待办卡片">${O("plus",20)}</button>
+<button type="button" class="ab-btn" id="btn-relation-tree" title="关联树" aria-label="关联树">${O("relation-tree",20)}</button>
+<button type="button" class="ab-btn ab-btn-zone" id="btn-zone-switch" title="切换区域" aria-label="切换区域" aria-expanded="${n.zoneMenuOpen}">
+          <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/></svg>
+</button>
+        ${pt()}
+      </div>
+</div>
+    ${r?`
+      <div class="split-layout" style="--split-left:${n.splitLeftPercent}%">
+<div class="split-left">${s}</div>
+<div class="split-divider" id="split-divider" role="separator" aria-orientation="vertical" aria-label="拖动调节分栏比例"></div>
+<div class="split-right">${dn("todo")}</div>
+</div>
+    `:s}
+  </div>`}function _s(){let e=n.todoSnapshot,t=e?.item;if(!t)return`
+      <div class="appbar">
+<button type="button" class="ab-btn" id="btn-todo-back" title="返回待办">${O("corner-up-left",20)}</button>
+<div class="ab-title">待办阅读</div>
+</div>
+<div class="scroll-area">
+<div class="done-card">
+<div class="done-icon">✓</div>
+<div class="done-title">当前待办队列已完成</div>
+<div class="done-sub">已处理 ${e?.completed??0} 张卡片</div>
+<button type="button" class="primary-btn" id="btn-todo-back-main">返回待办</button>
+</div>
+</div>
+    `;let r=t.card||t,s=t.pushPreview?.readDays,i=t.pushPreview?.laterDays,a=typeof t.priority=="number"?t.priority:typeof r.priority=="number"?r.priority:5,o=e.title||"待办阅读";return`
+    <div class="appbar">
+<button type="button" class="ab-btn" id="btn-todo-back" title="返回待办">${O("corner-up-left",20)}</button>
+<div class="ab-title">${m(o)}（剩 ${e.remaining??1}）</div>
+      ${e.canUndo?`<button type="button" class="ab-btn" id="btn-todo-undo" title="撤销">${O("undo",18)}</button>`:""}
+      <button type="button" class="ab-btn ab-btn-text" id="btn-todo-priority" title="优先级">P${a}</button>
+<button type="button" class="ab-btn" id="btn-todo-memory" title="关联树" aria-label="关联树">${O("relation-tree",20)}</button>
+<button type="button" class="ab-btn" id="btn-todo-edit" title="编辑卡片">${O("pencil",18)}</button>
+<button type="button" class="ab-btn" id="btn-todo-overflow" title="更多">${O("more-vertical",18)}</button>
+</div>
+<div class="scroll-area review-scroll">
+<div class="review-card-body">
+<div class="todo-study-head">
+<span class="zone-kind-tag kind-${m(r.kind)}">${et(r.kind)}</span>
+          <h2 class="todo-study-title">${m(r.title)}</h2>
+</div>
+<div class="md-content md-body">${t.contentHtml||""}</div>
+        ${t.answerHtml?`<hr class="anki-answer-hr" /><div class="md-content md-body">${t.answerHtml}</div>`:""}
+      </div>
+</div>
+<div class="todo-action-bar" aria-busy="${n.busy?"true":"false"}">
+<button type="button" class="todo-act-btn${n.busy?" is-pending":""}" data-todo-act="later"${n.busy?" disabled":""}>
+<span class="todo-act-label">稍后</span>
+        ${i?`<span class="todo-act-sub">${i}天</span>`:""}
+      </button>
+<button type="button" class="todo-act-btn${n.busy?" is-pending":""}" data-todo-act="soon"${n.busy?" disabled":""}>
+<span class="todo-act-label">置于末尾</span>
+<span class="todo-act-sub">本轮</span>
+</button>
+<button type="button" class="todo-act-btn${n.busy?" is-pending":""}" data-todo-act="bury"${n.busy?" disabled":""}>
+<span class="todo-act-label">待办搁置</span>
+<span class="todo-act-sub">次日</span>
+</button>
+<button type="button" class="todo-act-btn is-primary${n.busy?" is-pending":""}" data-todo-act="read"${n.busy?" disabled":""}>
+<span class="todo-act-label">${n.busy?"处理中…":"读完"}</span>
+        ${s?`<span class="todo-act-sub">${s}天</span>`:""}
+      </button>
+</div>
+  `}function pc(){k.querySelector("#btn-todo-add")?.addEventListener("click",()=>{we("todo")}),k.querySelectorAll("[data-todo-start]").forEach(e=>{e.addEventListener("click",t=>{t.stopPropagation(),Pe(e.getAttribute("data-todo-start"))})}),k.querySelector("#btn-todo-back")?.addEventListener("click",()=>{ce("todo")}),k.querySelector("#btn-todo-back-main")?.addEventListener("click",()=>{ce("todo")}),k.querySelector("#btn-todo-undo")?.addEventListener("click",()=>{wa()}),k.querySelector("#btn-todo-memory")?.addEventListener("click",()=>{let e=n.todoSnapshot?.item?.card||n.todoSnapshot?.item;e?.id&&Le(e.id,e.title)}),k.querySelector("#btn-todo-priority")?.addEventListener("click",()=>{let e=n.todoSnapshot?.item,t=e?.card||e;t?.id&&Xt({id:t.id,title:t.title,priority:e?.priority??t.priority??5})}),k.querySelector("#btn-todo-overflow")?.addEventListener("click",()=>{n.todoOverflowOpen=!0,q()}),k.querySelector("#btn-todo-edit")?.addEventListener("click",()=>{let e=n.todoSnapshot?.item?.card||n.todoSnapshot?.item;e?.id&&hc(e.id)}),k.querySelectorAll("[data-todo-act]").forEach(e=>{e.addEventListener("click",async()=>{if(n.busy||e.disabled)return;let t=n.todoSnapshot,r=[...k.querySelectorAll("[data-todo-act]")];r.forEach(s=>{s.disabled=!0,s.classList?.add("is-pending")});try{await wr(e.getAttribute("data-todo-act"))}finally{r.forEach(s=>{s.disabled=!1,s.classList?.remove("is-pending")}),n.todoSnapshot===t&&x()}})}),k.querySelectorAll("[data-todo-bar]").forEach(e=>{e.addEventListener("click",()=>{let t=e.getAttribute("data-todo-bar"),r=n.selectedTodoId;if(t==="view"){Ot("todo");return}if(t==="move")return Je();if(t==="study"){let s=r&&k.querySelector(`[data-tree-node="${r}"]`)?.getAttribute("data-kind")==="folder";Pe(s?r:"__all__")}})}),k.querySelector("#btn-todo-collapse")?.addEventListener("click",()=>{let{children:e}=Ee(),t=[],r=i=>{for(let a of e.get(i)||[])(e.get(a.id)||[]).length&&t.push(a.id),r(a.id)};r(null);let s=t.some(i=>!n.collapsedTodoFolders.has(i));n.collapsedTodoFolders=new Set(s?t:[]),ut()||x()})}var Cr=!1,vc=0;function Ar(){return Cr||Date.now()<vc}function Cn(e,t,r,s,i=1,a=.5){if(!e||!t)return;let o=e,l=t,c=h=>Math.max(a,Math.min(i,Math.round(h*100)/100)),d=h=>{let S=c(h);return s(S),l.style.zoom=S===1?"":String(S),S};d(r()||i);let u=0,b=1,f=1,g=1,$=0,I=0,T=0,p=()=>{if(T=0,!u)return;let h=c(g)/b;h!==f&&(f=h,l.style.transform=h===1?"":`scale(${h})`)};o.addEventListener("touchstart",h=>{if(h.touches.length===1&&!u&&(Cr=!1),h.touches.length===2){h.cancelable&&h.preventDefault(),Cr=!0;let S=h.touches[0],E=h.touches[1];u=Math.hypot(S.clientX-E.clientX,S.clientY-E.clientY)||1,b=Number(l.style.zoom)||1,f=1,g=b,$=o.scrollTop,I=o.scrollLeft;let L=Math.max(0,Math.round(I/b)),M=Math.max(0,Math.round($/b));l.style.willChange="transform",l.style.transformOrigin=`${L}px ${M}px`}},{passive:!1}),o.addEventListener("touchmove",h=>{if(h.touches.length!==2||!u)return;h.cancelable&&h.preventDefault();let S=h.touches[0],E=h.touches[1],L=Math.hypot(S.clientX-E.clientX,S.clientY-E.clientY);g=c(b*(L/u)),g/b!==f&&!T&&(T=requestAnimationFrame(p))},{passive:!1});let y=h=>{if(u&&(h.touches.length<2||h.type==="touchcancel")){T&&(cancelAnimationFrame(T),T=0);let S=c(g),E=S/b;if(l.style.transform="",l.style.transformOrigin="",l.style.willChange="",u=0,S!==b){d(S);let L=Math.max(0,o.scrollHeight-o.clientHeight),M=Math.max(0,o.scrollWidth-o.clientWidth);o.scrollTop=Math.min(L,Math.max(0,Math.round($*E))),o.scrollLeft=Math.min(M,Math.max(0,Math.round(I*E))),o.__repaintTreeWindow?.()}Cr&&(Cr=!1,vc=Date.now()+220)}};o.addEventListener("touchend",y,{passive:!0}),o.addEventListener("touchcancel",y,{passive:!0}),o.addEventListener("wheel",h=>{if(!(h.ctrlKey||h.metaKey)||!h.deltaY)return;h.preventDefault(),h.stopPropagation();let S=Number(l.style.zoom)||1,E=o.scrollTop,L=d(S+(h.deltaY<0?.05:-.05)),M=Math.max(0,o.scrollHeight-o.clientHeight);o.scrollTop=Math.min(M,Math.max(0,Math.round(E*(L/S)))),o.__repaintTreeWindow?.()},{passive:!1})}var $r={todo:["activity","name","nameDesc","created","createdAsc","due","dueDesc"],decks:["name","nameDesc","created","createdAsc","due","dueDesc"],system:["name","nameDesc","created","createdAsc","manual"]},xr={activity:"默认顺序",name:"名称 (A–Z)",nameDesc:"名称 (Z–A)",created:"创建时间（从新到旧）",createdAsc:"创建时间（从旧到新）",due:"到期时间（从早到晚）",dueDesc:"到期时间（从晚到早）",manual:"手动排序"},Gu=new Intl.Collator(void 0,{numeric:!0,sensitivity:"base"});function ve(e){let t=C.localPrefs.treeOrders?.[e];return $r[e].includes(t)?t:$r[e][0]}function ct(e,t){let r=ve(e),s=i=>{let a=r.startsWith("due")?i.dueAt:i.createdAt,o=typeof a=="string"?Date.parse(a):a;return Number.isFinite(o)&&o>0?o:null};return(i,a)=>{let o=+(a.id===t)-+(i.id===t)||+(a.kind==="folder")-+(i.kind==="folder");if(o)return o;if(r==="manual")return(i.position??0)-(a.position??0);if(r==="created"||r==="createdAsc"||r.startsWith("due")&&i.kind!=="folder"){let l=s(i),c=s(a);if(l!==c)return l==null||c==null?l==null?1:-1:r==="createdAsc"||r==="due"?l-c:c-l}return Gu.compare(i.title,a.title)*(r==="nameDesc"?-1:1)}}function dt(e){if(C.treePicker)return"";let t=ve(e);return`<button type="button" class="tree-header-btn" id="tree-sort" aria-expanded="false"
+    title="排序 · ${xr[t]}" aria-label="排序 · ${xr[t]}">
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 21V3m-4 4 4-4 4 4M12 11h3m-3 5h6m-6 5h10"/></svg></button>`}function zt(){let e=k.querySelector("#tree-sort-popup");return e?(e.remove(),k.querySelector("#tree-sort")?.setAttribute("aria-expanded","false"),!0):!1}function fc(){let e=k.querySelector("#tree-sort");e&&e.addEventListener("click",()=>{let t=n.screen,r=document.createElement("div");r.id="tree-sort-popup",r.innerHTML=`<div class="zone-dismiss"></div><div class="zone-switch-sheet tree-sort-list" role="group" aria-label="排序">
+      ${$r[t].map(a=>`<button type="button" data-tree-order="${a}" aria-pressed="${a===ve(t)}">${xr[a]}</button>`).join("")}
+      </div>`,k.append(r);let s=r.querySelector(".tree-sort-list"),i=e.getBoundingClientRect();s.style.left=Math.max(6,i.right-s.offsetWidth)+"px",s.style.top=Math.max(6,Math.min(i.bottom+4,innerHeight-s.offsetHeight-6))+"px",e.setAttribute("aria-expanded","true"),r.querySelector(".zone-dismiss").onclick=zt,r.querySelectorAll("[data-tree-order]").forEach(a=>a.onclick=()=>{let o=a.dataset.treeOrder;ge({treeOrders:{...C.localPrefs.treeOrders,[t]:o}}),n.revealNodeId=n[re().selection],x(),k.querySelector(".tree-row.is-active")?.scrollIntoView({block:"nearest"})})})}var Ju='<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>';function Ps(e,t,r,s,i,a,o){let l=[];for(let f=1;f<t;f+=1)o[f]||l.push(`<span class="tree-rail" style="left:${f*20-7}px"></span>`);let c=t?`<span class="tree-elbow${a?" is-last":""}" style="left:${t*20-7}px"></span>`:"",d=r?`<button type="button" class="tree-toggle" data-toggle-node="${m(e.id)}" aria-expanded="${!s}">${s?"+":"−"}</button>`:'<button type="button" class="tree-toggle" disabled></button>',u=e.kind==="folder"?`<span class="tree-type tree-type-folder">${Ju}</span>`:`<span class="tree-type tree-type-${m(e.kind)}">${e.kind==="cloze"?"L":"T"}</span>`,b=e.trailing!==void 0?e.trailing:e.kind==="folder"?`<span class="folder-counts"><span>${e.total}</span></span>`:"";return`<div class="tree-row${i?" is-active":""}" style="padding-left:${t*20+3}px"
+    data-tree-node="${m(e.id)}" data-kind="${m(e.kind)}" data-has-kids="${r?"1":"0"}">
+    ${l.join("")}${c}${d}
+    <button type="button" class="tree-label" title="${m(e.title)}">${u}<span class="tree-name">${m(e.title)}</span>${b}</button>
+</div>`}var wc=new Map,$e={rev:"",initedZones:new Set,pages:new Map};function qt(e,t){if(!t?.lazyTree)return!1;let r=String(t.rev||"");return $e.rev!==r&&($e.rev=r,$e.initedZones.clear(),$e.pages.clear()),$e.initedZones.has(e)||($e.initedZones.add(e),e==="todo"?n.collapsedTodoFolders=new Set((t.folders||[]).map(s=>s.id)):e==="decks"?n.collapsedDecks=new Set((t.decks||[]).map(s=>s.id)):e==="system"&&(n.collapsedSystemFolders=new Set((t.containers||[]).map(s=>s.id)))),!0}function Tr(e){return e==="system"?n.systemData:e==="decks"?n.deckData:n.todoData}function Hr(e){e==="todo"?ke.data=null:e==="decks"?De.data=null:e==="system"&&(Ne.data=null)}function Wu(e){return e==="todo"?Ee().children:e==="decks"?lt().children:e==="system"?Qt():null}async function tt(e,t,r=!1,s=""){let i=Tr(e);if(!i?.lazyTree||!t||typeof v.scaleTreePage!="function")return;let a=`${e}:${t}:${s||""}`,o=$e.pages.get(a);if(o||(o={loaded:!1,loading:!1,hasMore:!0,nextCursor:null,ids:new Set},$e.pages.set(a,o)),o.loading||!r&&o.loaded||r&&!o.hasMore)return;o.loading=!0;let l=$e.rev;try{let c=ve(e),d=await v.scaleTreePage({zone:e==="decks"?"review":e,containerId:t,parentId:s||"",sortMode:c==="manual"?"manual":c==="name"?"name":"default",afterSort:r?o.nextCursor?.sort:null,afterTitle:r?o.nextCursor?.title:null,afterNid:r?o.nextCursor?.nid:null,limit:200});if($e.rev!==l)return;let u=Array.isArray(d?.items)?d.items:[];Array.isArray(i.cards)||(i.cards=[]);let b=e==="system"?n.collapsedSystemFolders:e==="decks"?n.collapsedDecks:n.collapsedTodoFolders;for(let f of u)o.ids.has(f.id)||(o.ids.add(f.id),i.cards.push(f),f.hasChildren&&!$e.pages.get(`${e}:${t}:${f.id}`)?.loaded&&b.add(f.id));if(o.loaded=!0,o.hasMore=!!d?.hasMore,o.nextCursor=d?.nextCursor||null,Hr(e),ga(e),n.screen===e){let f=Wu(e);f&&C.treeWindow&&(C.treeWindow.children=f,ut()||x())}}catch(c){w(String(c?.message||c))}finally{o.loading=!1}}async function _n(e,t,r){if(!r?.lazyTree||!t||!Array.isArray(r.cards)||r.cards.some(o=>o.id===t)||typeof v.cardDetail!="function")return;let s=await v.cardDetail(t).catch(()=>null),i=s&&typeof s=="object"&&"card"in s?s.card:s;if(!i||!i.id||e==="decks"&&i.kind!=="cloze"||e==="system"&&!i.systemFolderId)return;let a=e==="decks"?i.deckId||"review-deck:default":e==="system"?String(i.systemFolderId):i.folderId||"folder:unfiled";if(e==="todo"?n.todoData=r:e==="decks"?n.deckData=r:n.systemData=r,qt(e,r),await tt(e,a,!1,""),!r.cards.some(o=>o.id===t)){let o=`${e}:${a}:`,l=$e.pages.get(o);l&&l.ids.add(t);let c=e==="decks"?{id:i.id,deckId:a,kind:i.kind||"cloze",title:i.title||"",position:Number(i.position??0),dueAt:i.state?.dueAt||null,enabled:!!i.state?.reviewEnabled,hold:!!i.state?.hold}:e==="system"?{id:i.id,containerId:i.systemParentId||a,systemFolderId:a,systemParentId:i.systemParentId||null,position:Number(i.position??0),hold:!!i.state?.hold,kind:i.kind||"material",title:i.title||""}:{id:i.id,parentId:i.parentId||null,folderId:a,kind:i.kind||"topic",title:i.title||"",position:Number(i.position??0),contentUpdatedAt:Number(i.updatedAt||0),dueAt:i.state?.readingDueAt||null,priority:Number(i.priority??5),readingEnabled:!!i.state?.readingEnabled,due:!1};r.cards.push(c),Hr(e)}}function Dt(e,t){let r=[],s=[{list:e.get(null)||[],index:0,rails:[]}],i=new Set;for(;s.length;){let u=s[s.length-1];if(u.index===u.list.length){s.pop();continue}let b=u.list[u.index++];if(i.has(b.id))continue;i.add(b.id);let f=u.index===u.list.length,g=e.get(b.id),$=t.has(b.id),I=!!(g?.length||b.hasRemoteKids);r.push({node:b,last:f,collapsed:$,kids:I,rails:u.rails}),g?.length&&!$&&s.push({list:g,index:0,rails:[...u.rails,f]})}if(C.treeWindow={rows:r,zone:n.screen,reveal:n.revealNodeId,children:e},!r.length)return'<div class="empty-hint">暂无卡片</div>';let a=re().selection,o=n.revealNodeId?r.findIndex(u=>u.node.id===n.revealNodeId):-1,l=o>=0?Math.max(0,o-40):0,c=Math.min(r.length,o>=0?o+40:80),d=[];for(let u=l;u<c;u+=1){let{node:b,last:f,collapsed:g,kids:$,rails:I}=r[u];d.push(Ps(b,I.length,$,g,n[a]===b.id,f,I))}return`<div class="tree-window">${d.join("")}</div>`}function $c(e=!1){let t=k.querySelector(".tree-window");if(!t||!C.treeWindow)return;let{rows:r,zone:s,reveal:i}=C.treeWindow,a=t.closest(".tree-scroll-area");if(!a)return;a.__treeScrollHandler&&(a.removeEventListener("scroll",a.__treeScrollHandler),a.removeEventListener("touchend",a.__treeScrollHandler),a.__treeScrollHandler=null);let o=re().selection,l=S=>{let{node:E,last:L,collapsed:M,kids:P,rails:H}=r[S];return Ps(E,H.length,P,M,n[o]===E.id,L,H)},c=a.scrollTop;t.innerHTML=l(0);let d=()=>Number(t.parentElement?.style?.zoom)||1,u=t.firstElementChild?.getBoundingClientRect?.().height||0,b=(u>0?u/d():0)||t.firstElementChild?.offsetHeight||28;t.style.height=r.length*b+"px";let f=()=>b*d(),g=i?r.findIndex(S=>S.node.id===i):-1;if(g>=0)a.scrollTop=Math.max(0,(g-4)*f()),n.revealNodeId===i&&(n.revealNodeId=null);else if(e){let S=Math.max(0,r.length*f()-(a.clientHeight||0));a.scrollTop=Math.max(0,Math.min(c,S))}else a.scrollTop=wc.get(s)||0;let $=-1,I=-1,T=!1;function p(S=!1){if(T=!1,!t.isConnected)return;let E=a.scrollTop;wc.set(s,E);let L=f(),M=Math.max(0,Math.floor(E/L)),P=Math.min(r.length,Math.ceil((E+a.clientHeight)/L));if(!S&&$>=0&&($===0||M>=$+12)&&(I===r.length||P<=I-12))return;$=Math.max(0,M-40),I=Math.min(r.length,P+40);let H=[];for(let F=$;F<I;F++)H.push(l(F));if(t.style.boxSizing="border-box",t.style.paddingTop=$*b+"px",t.innerHTML=H.join(""),Uu(t),Tr(s)?.lazyTree&&I>$){let F=Math.min(r.length,I+20);for(let j=$;j<F;j+=1){let z=r[j]?.node;if(!z||z.kind==="folder")continue;let B=z.ownerContainerId||z.parentId;if(!B)continue;let K=r[j+1]?.node;if(!K||K.kind==="folder"||(K.ownerContainerId||K.parentId)!==B){let W=$e.pages.get(`${s}:${B}:`);W&&W.loaded&&W.hasMore&&!W.loading&&tt(s,B,!0,"")}if(z.parentId&&z.parentId!==B&&(!K||K.parentId!==z.parentId)){let me=$e.pages.get(`${s}:${B}:${z.parentId}`);me&&me.loaded&&me.hasMore&&!me.loading&&tt(s,B,!0,z.parentId)}}}}function y(S=!1){if(S){T=!1,p(!0);return}T||(T=!0,requestAnimationFrame(()=>p(!1)))}a.__repaintTreeWindow=()=>{t.isConnected&&y(!1)};let h=()=>y(!1);a.__treeScrollHandler=h,a.addEventListener("scroll",h,{passive:!0}),a.addEventListener("touchend",h,{passive:!0}),p(!0)}function ut(){if(!C.treeWindow?.children||C.treeWindow.zone!==n.screen)return!1;let e=k.querySelector?.(".zone-tree-list.mobile-tree");if(!e)return!1;let{collapsed:t}=re(),r=Dt(C.treeWindow.children,t);return C.treeWindow.rows.length?(e.querySelector(".tree-window")||(e.innerHTML=r),$c(!0),Lr(),!0):(e.innerHTML=r,!0)}function pt(){return n.zoneMenuOpen?`<div class="zone-dismiss" data-sheet-close="1"></div>
+<div class="zone-switch-sheet" role="group" aria-label="切换区域">
+      ${[["todo","待办区"],["decks","复习区"],["system","体系区"]].map(([t,r])=>`<button type="button" data-zone="${t}" aria-pressed="${n.screen===t}">${r}</button>`).join("")}
+    </div>`:""}function re(){return n.screen==="system"?{collapsed:n.collapsedSystemFolders,selection:"selectedSystemId"}:n.screen==="decks"?{collapsed:n.collapsedDecks,selection:"selectedDeckId"}:{collapsed:n.collapsedTodoFolders,selection:"selectedTodoId"}}function Sc(e){let{collapsed:t}=re(),r=t.has(e);if(r?t.delete(e):t.add(e),ga(n.screen),ut()||x(),r&&Tr(n.screen)?.lazyTree){let s=C.treeWindow?.rows?.find(c=>c.node.id===e)?.node,i=s&&s.kind!=="folder",a=i?s.ownerContainerId||"":e,o=i?e:"",l=`${n.screen}:${a}:${o}`;a&&!$e.pages.get(l)?.loaded&&tt(n.screen,a,!1,o)}}function bc(){let e=k.querySelector(".tree-scroll-area"),t=e?.querySelector(".mobile-tree"),r=Math.max(.6,Math.min(1.2,(Number(C.localPrefs.treeZoomMax)||100)/100)),s=Math.max(.35,Math.min(r,(Number(C.localPrefs.treeZoomMin)||50)/100));Cn(e,t,()=>n.treeZoom??r,i=>{n.treeZoom=i},r,s)}function Uu(e){let{selection:t}=re();e.querySelectorAll("[data-toggle-node]").forEach(r=>{r.addEventListener("click",s=>{s.stopPropagation(),Sc(r.getAttribute("data-toggle-node"))})}),e.querySelectorAll("[data-tree-node]").forEach(r=>{let s=r.getAttribute("data-tree-node"),i=Ke(r,()=>!!(C.treePicker||Ar()),()=>{let a=r.querySelector(".tree-name")?.textContent||"",o=n.screen==="system"?"system":n.screen==="decks"?"review":"todo",l=r.getAttribute("data-kind");if(l==="folder"){n.zoneNodeMenu={zone:o,id:s,kind:l,title:a},q();return}xc({id:s,title:a,kind:l,zone:o})});r.addEventListener("click",a=>{Ar()||i.consumeLongPress()||a.target.closest("[data-toggle-node]")||(C.zoneRequest++,r.getAttribute("data-kind")!=="folder"&&(C.zoneFocus=null),n[t]=n[t]===s?null:s,k.querySelectorAll("[data-tree-node]").forEach(o=>{o.classList.toggle("is-active",o.getAttribute("data-tree-node")===n[t])}),Lr(),!C.treePicker&&ie()&&ze())}),r.addEventListener("dblclick",a=>{a.target.closest("[data-toggle-node]")||r.getAttribute("data-has-kids")==="1"&&Sc(s)})})}function mc(){$c();let e=k.querySelector?.(".tree-scroll-area");if(e&&!C.treePicker){let t=null,r=!1,s=0,i=0,a=()=>{t&&(clearTimeout(t),t=null)};e.addEventListener("pointerdown",o=>{o.target?.closest?.("[data-tree-node], button, input, a")||(r=!1,s=o.clientX||0,i=o.clientY||0,a(),!(C.treePicker||Ar())&&(t=setTimeout(()=>{if(Ar())return;r=!0;let l=n.screen==="system"?"system":n.screen==="decks"?"review":"todo";n.treeBlankMenu={zone:l},q()},550)))}),e.addEventListener("pointermove",o=>{t&&Math.hypot((o.clientX||0)-s,(o.clientY||0)-i)>10&&a()}),e.addEventListener("touchend",o=>{r&&o.cancelable&&o.preventDefault(),r=!1},{passive:!1}),e.addEventListener("pointerup",a),e.addEventListener("pointercancel",a),e.addEventListener("contextmenu",o=>{o.target?.closest?.("[data-tree-node], button, input, a")||o.preventDefault()})}}function Ge(){let e=n[re().selection],t=[...k.querySelectorAll("[data-tree-node]")].find(r=>r.dataset.treeNode===e);return t&&{id:e,title:t.querySelector(".tree-name").textContent,folder:t.dataset.kind==="folder",kind:t.dataset.kind}}async function Tl(e){let t=n.createPlan;if(!t)return;let r=n.screen,s=n.cardView,i=n.memorySheet,a=n.summaryView;n.createPlan=null,n.cardView=null,n.memorySheet=null,n.summaryView=null;let o=e?"decks":t.zone==="system"?"system":"todo";o==="decks"&&!n.deckData&&(n.deckData=await v.decks()),o==="system"&&!n.systemData&&(n.systemData=await v.systemTree()),o==="todo"&&!n.todoData&&(n.todoData=await v.todoTree()),n.screen=o;let l=re().selection;C.treePicker={screen:r,plan:t,deck:e,cardView:s,memorySheet:i,summaryView:a,previous:n[l]},n[l]=e?t.deckId:t.refId||t.containerId;let c=e?n.deckData?.decks||[]:n.screen==="system"?n.systemData?.containers||[]:n.todoData?.folders||[],d=new Map(c.map(f=>[f.id,f.parentId])),u=d.get(n[l]),b=new Set;for(;u&&!b.has(u);)b.add(u),re().collapsed.delete(u),u=d.get(u);x()}function ia(e,t,r=null){let s=t.folder?"folder":t.kind||"topic",i=null,a=e==="review"?"默认牌组":"默认",o=!0;if(e==="review")if(t.folder)i=(n.deckData.decks||[]).find(c=>c.id===t.id)?.parentId||null,a=i?Ze(i):"顶层";else{let l=(n.deckData.cards||[]).find(c=>c.id===t.id);s=l?.kind||"cloze",i=l?.deckId||"review-deck:default",a=Ze(i)}else if(e==="system")if(t.folder)i=(n.systemData.containers||[]).find(d=>d.id===t.id)?.parentId||null,a=(n.systemData.containers||[]).find(d=>d.id===i)?.title||"顶层";else{let l=(n.systemData.cards||[]).find(c=>c.id===t.id);if(s=l?.kind||"material",l?.parentId){let c=(n.systemData.cards||[]).find(d=>d.id===l.parentId);c&&(i=c.id,a=c.title,o=!1)}o&&(i=l?.containerId||"system-folder:default",a=(n.systemData.containers||[]).find(d=>d.id===i)?.title||"默认")}else if(t.folder)i=(n.todoData.folders||[]).find(d=>d.id===t.id)?.parentId||null,a=(n.todoData.folders||[]).find(d=>d.id===i)?.title||"顶层";else{let l=(n.todoData.cards||[]).find(d=>d.id===t.id);s=l?.kind||"topic";let c=l?.parentId?(n.todoData.cards||[]).find(d=>d.id===l.parentId):null;if(c)i=c.id,a=c.title,o=!1;else{i=l?.folderId||"folder:unfiled";let d=(n.todoData.folders||[]).find(u=>u.id===i);a=d?d.id==="folder:unfiled"?d.title||"默认":d.title:"默认"}}n.movePlan={zone:e,node:{...t,kind:s},targetId:i,targetTitle:a,targetIsFolder:o,initialTargetId:i,initialMode:"child",mode:"child",kind:s,initialKind:s,outerPicker:r},q()}function Je(){let e=Ge();if(!e)return w("请先选中卡片或文件夹");let t=n.screen==="decks"?"review":n.screen;ia(t,e,C.treePicker||null)}async function Cl(){let e=n.movePlan;if(!e)return;let t=n.screen,r=n.memorySheet;n.movePlan=null,n.memorySheet=null;let s=e.zone==="review"?"decks":e.zone==="system"?"system":"todo";s==="todo"&&!n.todoData&&(n.todoData=await v.todoTree()),s==="system"&&!n.systemData&&(n.systemData=await v.systemTree()),s==="decks"&&!n.deckData&&(n.deckData=await v.decks()),n.screen=s;let i=re().selection;C.treePicker={outer:e.outerPicker||null,screen:t,movePlan:e,memorySheet:r,previous:n[i]},n[i]=e.targetId||null,x()}async function Al(){let e=n.memAddPlan;if(!e)return;let t=n.screen,r=n.memorySheet;n.memAddPlan=null,n.memorySheet=null;let s=e.branch==="prerequisite"?"decks":"todo";s==="todo"&&!n.todoData&&(n.todoData=await v.todoTree()),s==="decks"&&!n.deckData&&(n.deckData=await v.decks()),n.screen=s;let i=re().selection;C.treePicker={screen:t,memAddPlan:e,memorySheet:r,previous:n[i]},n[i]=e.targetId||null,x()}async function Ml(e){q();let t=n.screen,r=n.selectedSystemId;try{n.systemData=await v.systemTree()}catch(s){w(s.message);return}n.screen="system",n.selectedSystemId=null,C.treePicker={outer:C.treePicker,node:{id:e.id,title:e.title||e.card?.title||"未命名",folder:!1},previous:r,screen:t,returnScreen:t},x()}function Pl(){let e=n.cardEdit;if(!e)return;let t=ba(e.card),r=n.screen;n.cardEdit=null,t==="review"?n.screen="decks":t==="system"?n.screen="system":n.screen="todo";let s=re().selection;C.treePicker={screen:r,editDraft:e,editZone:t,previous:n[s]},n[s]=e.pendingOwner?.targetId||(t==="review"?e.card.deckId:null),x()}function Oe(){if(C.treePicker.busy)return;let{previous:e,screen:t,plan:r,movePlan:s,memAddPlan:i,linkHighlightPlan:a,memorySheet:o,cardView:l,summaryView:c,editDraft:d,outer:u}=C.treePicker;n[re().selection]=e,n.screen=t,l&&(n.cardView=l),c&&(n.summaryView=c),o&&(n.memorySheet=o),r&&(n.createPlan=r),s&&(n.movePlan=s),i&&(n.memAddPlan=i),a&&(n.linkHighlightPlan=a),d&&(n.cardEdit=d),C.treePicker=u||null,x()}async function kc(e=!1){let t=C.treePicker;if(!t||t.busy)return;let r=e?null:Ge();if(!e&&!r)return w("请先选中目标");let{plan:s,movePlan:i,memAddPlan:a,linkHighlightPlan:o,editDraft:l,editZone:c,deck:d,node:u}=t;if(o)return e||r.folder?w("请选择目标卡片"):o.action==="existing"&&r.id===o.cardId?w("不能选择当前卡片自身"):o.relation==="prerequisite"&&r.kind!=="cloze"?w("先修关系仅支持选择检测卡"):(o.action==="create"?(o.createRefId=r.id,o.createRefTitle=r.title||"未命名"):(o.targetId=r.id,o.targetTitle=r.title||"未命名",o.targetKind=r.kind||"topic"),Oe());if(a)return e||r.folder?w("请选择目标卡片"):r.id===(a.ownerId||a.cardId)?w("不能选择当前卡片自身"):(a.targetId=r.id,a.targetTitle=r.title||"未命名",a.targetKind=r.kind||"topic",Oe());if(l){if(e)return w("请选择目标归属");if(r.id===l.card.id)return w("不能选择当前卡片自身");if(c==="review"){let f=r.folder?r.id:(n.deckData.cards||[]).find(g=>g.id===r.id)?.deckId||"review-deck:default";l.pendingOwner={zone:"review",targetId:f},l.ownerPathText=nt("review",f,Ze(f)).join(" / ")}else l.pendingOwner={zone:c,targetId:r.id},l.ownerPathText=nt(c,r.id,r.title).join(" / ");return Oe()}if(i){if(e)return i.node.folder?(i.targetId=null,i.targetTitle="顶层",i.targetIsFolder=!0,Oe()):w("卡片请选择目标文件夹或卡片");if(r.id===i.node.id)return w("不能以自身为目标");if(i.node.folder&&!r.folder)return w("文件夹请选择目标目录");if(i.zone==="review"&&!i.node.folder){if(r.folder)i.targetId=r.id,i.targetTitle=r.title,i.targetIsFolder=!0;else{let g=(n.deckData.cards||[]).find($=>$.id===r.id)?.deckId||"review-deck:default";i.targetId=g,i.targetTitle=Ze(g),i.targetIsFolder=!0}return Oe()}return i.targetId=r.id,i.targetTitle=r.title,i.targetIsFolder=!!r.folder,Oe()}if(s){if(d)if(r.folder)s.deckId=r.id,s.deckTitle=r.title;else{let g=(n.deckData.cards||[]).find($=>$.id===r.id)?.deckId||"review-deck:default";s.deckId=g,s.deckTitle=Ze(g)}else Object.assign(s,Vs(s.zone,r));return Oe()}let b=n.screen==="decks"?"review":n.screen;if(r&&!r.folder){if(b==="review"&&!u.folder)return w("请选择目标牌组");if(!(b==="system"&&!u.folder))return w("请选择目标文件夹")}t.busy=!0;try{await v.moveNode({zone:b,id:u.id,folder:u.folder,target:r?.id||null}),r?.id&&re().collapsed.delete(r.id),b==="review"?n.deckData=await v.decks():b==="todo"?n.todoData=await v.todoTree():n.systemData=await v.systemTree();let f=t.outer?.plan;f?.refId&&b===f.zone&&Object.assign(f,Vs(b,{id:f.refId,title:f.refTitle})),t.busy=!1,t.returnScreen?(n.selectedSystemId=u.id,n.revealNodeId=u.id,C.treePicker=t.outer||null,x(),w("已加入体系")):(Oe(),w("已移动"))}catch(f){t.busy=!1,w(f.message)}}function Ot(e,t={}){if(!!!t.fromPicker&&ie()&&!C.treePicker)return;let s=Ge();if(s&&!s.folder){ye(s.id);return}let i=s?s.id:null,a=e==="review"?"全部牌组":e==="system"?"全部体系":"全部待办";if(i)if(e==="review")a=Ze(i);else if(e==="system")a=(n.systemData?.containers||[]).find(l=>l.id===i)?.title||s?.title||a;else{let o=(n.todoData?.folders||[]).find(l=>l.id===i);a=o?o.id==="folder:unfiled"?o.title||"默认":o.title:s?.title||a}n.summaryView={zone:e,targetId:i,title:a},q()}function yc(){let{node:e,movePlan:t,memAddPlan:r,editDraft:s,deck:i,returnScreen:a}=C.treePicker,o=s?"选择归属":r?"选择目标卡片":t?"选择目标 · "+t.node.title:e?(a?"加入体系 · ":"调整 · ")+e.title:i?"选择牌组":"选择归属";k.querySelector(".appbar").innerHTML='<div class="appbar-title">'+m(o)+"</div>";let l=k.querySelector(".todo-toolbar");l.setAttribute("aria-label",o);let c=e&&e.folder||t&&t.node.folder;l.innerHTML="<button data-accept>"+(e&&a?"确认加入":"确认")+"</button><button data-picker-view>查看</button>"+(c?"<button data-top>移至顶层</button>":!e&&!t&&!r&&!s?"<button data-move>调整</button>":"")+"<button data-cancel>取消</button>",l.querySelector("[data-accept]").onclick=()=>kc(),l.querySelector("[data-picker-view]")?.addEventListener("click",()=>{let d=n.screen==="decks"?"review":n.screen==="system"?"system":"todo";Ot(d,{fromPicker:!0})}),l.querySelector("[data-move]")?.addEventListener("click",Je),l.querySelector("[data-top]")?.addEventListener("click",()=>kc(!0)),l.querySelector("[data-cancel]").onclick=Oe}async function Pe(e="__all__",t){if(!n.busy){n.busy=!0,n.todoFolderId=e||"__all__";try{let r=await v.startTodo(e==="__all__"?null:e,t);n.todoSnapshot=r.snapshot,n.screen="todo-study",rt(),x()}catch(r){w(r.message)}finally{n.busy=!1}}}var Ec;function rt(e=0){clearTimeout(Ec);let t=n.todoSnapshot;n.screen!=="todo-study"||t?.item||!t?.refreshAt||document.hidden||(Ec=setTimeout(Yu,e||Math.max(0,t.refreshAt-Date.now())))}async function Yu(){let e=n.todoSnapshot;if(!(n.screen!=="todo-study"||e?.item||!e?.refreshAt||document.hidden)){if(Date.now()<e.refreshAt)return rt();if(n.busy)return rt(1e3);n.busy=!0;try{let t=await v.todoAction({sessionId:e.sessionId,action:"refreshCompleted",token:"",revision:0});if(!t.snapshot||n.todoSnapshot!==e||n.screen!=="todo-study")return;n.todoSnapshot=t.snapshot,rt(),x()}catch(t){n.todoSnapshot===e&&n.screen==="todo-study"&&(w(t.message),rt(6e4))}finally{n.busy=!1}}}document.addEventListener?.("visibilitychange",()=>rt());window.addEventListener?.("pageshow",()=>rt());async function wr(e){let t=n.todoSnapshot;if(!(n.busy||!t?.item)){n.busy=!0;try{let r=await v.todoAction({sessionId:t.sessionId,token:t.item.token,revision:t.item.revision,action:e});n.todoSnapshot=r.snapshot,rt(),x()}catch(r){w(r.message)}finally{n.busy=!1}}}async function wa(){let e=n.todoSnapshot;if(!(n.busy||!e?.canUndo)){n.busy=!0;try{let t=await v.todoUndo(e.sessionId);t.snapshot&&(n.todoSnapshot=t.snapshot,rt(),w("已撤销"),x())}catch(t){w(t.message)}finally{n.busy=!1}}}async function Xu(e=C.zoneRequest){let t=n.deckData,r=await v.decks();if(e!==C.zoneRequest&&n.screen!=="decks")return;let s=nn("decks",t,r);s||(n.deckData=r),n.screen==="decks"&&(!s||!k.querySelector(".tree-window"))&&x()}async function le(){try{let e=v.listLibraries?await v.listLibraries():await(await fetch("/api/libraries")).json();if(!e)return;n.libraries={activeId:e.activeId||"",items:e.libraries||[],removed:e.removed||[],folders:e.folders||[],unavailable:!!e.unavailable}}catch{}}async function ae(e=C.zoneRequest){let t=n.todoData,r=await v.todoTree();if(e!==C.zoneRequest&&n.screen!=="todo")return;let s=nn("todo",t,r);s||(n.todoData=r),n.screen==="todo"&&(!s||!k.querySelector(".tree-window"))&&x()}async function oe(e=C.zoneRequest){let t=n.systemData,r=await v.systemTree();if(e!==C.zoneRequest&&n.screen!=="system")return;let s=nn("system",t,r);s||(n.systemData=r),n.screen==="system"&&(!s||!k.querySelector(".tree-window"))&&x()}async function js(e){let t=n.screen,r=n[re().selection],s=Lc()||C.zoneFocus;if(!s||C.treePicker)return ce(e);let i=++C.zoneRequest,a=e==="todo"?n.todoData:e==="system"?n.systemData:n.deckData,o=(c,d)=>{let u=c.cards?.find(g=>g.id===d);C.zoneFocus=u?null:d,n.screen=e,e==="todo"?n.todoData=c:e==="system"?n.systemData=c:n.deckData=c;let{selection:b,collapsed:f}=re();if(n[b]=u?d:null,n.revealNodeId=u?d:null,n.todoRowLimit=n.systemRowLimit=300,u){let g=e==="todo"?Ee().nodes:e==="decks"?lt().nodes:new Map(c.containers.map(T=>[T.id,T])),$=e==="system"?u.containerId:g.get(d)?.parentId,I=new Set;for(;$&&!I.has($);)I.add($),f.delete($),$=g.get($)?.parentId}return x(),{card:u,selection:b}},l=null;a&&(l=o(a,s)),await ma();try{let c=await(e==="todo"?v.todoTree():e==="system"?v.systemTree():v.decks());if(c?.lazyTree&&!c.cards?.some(b=>b.id===s)&&await _n(e,s,c),i!==C.zoneRequest||!a&&(n.screen!==t||n[re().selection]!==r)||a&&n.screen!==e||C.treePicker)return;let{card:d,selection:u}=a&&l&&nn(e,a,c)&&l.card?l:o(c,s);await ze(),d&&i===C.zoneRequest&&n.screen===e&&n[u]===s&&k.querySelector(".tree-row.is-active")?.scrollIntoView({block:"nearest"})}catch(c){i===C.zoneRequest&&n.screen===t&&w(c.message)}}async function ce(e){let t=++C.zoneRequest;if(C.zoneFocus=null,n.drawerOpen=!1,n.revealNodeId=null,n.screen=e,(e==="todo"?n.todoData:e==="system"?n.systemData:n.deckData)&&(x(),await ma()),!(t!==C.zoneRequest||n.screen!==e))try{e==="todo"?await ae(t):e==="system"?await oe(t):await Q(t),t===C.zoneRequest&&n.screen===e&&ze(!0)}catch(s){t===C.zoneRequest&&n.screen===e&&w(s.message)}}function In(e){let t=e.zone==="review"?"review":e.zone==="system"?"system":"todo",r=n.pinnedCreate||{title:!1,content:!1,answer:!1,tagsText:!1,values:{}},s=(e.kind||(t==="review"?"cloze":""))==="cloze",i={title:r.title&&r.values.title||"",content:e.highlightSelection?.quote?e.highlightSelection.quote:r.content&&r.values.content||"",answer:s&&r.answer&&r.values.answer||"",tagsText:r.tagsText&&r.values.tagsText||"",previewMode:!1,previewHtml:{contentHtml:"",answerHtml:""},activeField:"content",mode:"child",kind:t==="review"?"cloze":t==="system"?"material":"topic",...e};delete i.applyPins,n.createSheet=i,Xn(n.createSheet),q(),requestAnimationFrame(()=>document.getElementById("create-title")?.focus())}async function gr(e,t=!1){let r=n.createSheet;if(!r||r.saving)return;r.saving=!0;let s=(r.title||"").trim(),i=r.zone==="system"?"system":r.zone==="review"?"review":"todo",a={zone:i,containerId:r.containerId,deckId:r.deckId,title:s,kind:r.kind,content:r.content||"",answer:r.kind==="cloze"&&r.answer||"",tagsText:r.tagsText||""},o="/api/cards/create";r.refId&&e==="relative"?(o="/api/cards/create-relative",a.cardId=r.refId,a.mode=r.mode||"child"):r.refId&&e==="related"&&(o="/api/cards/create-related",a.cardId=r.refId);try{let l=await fetch(o,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(a)}),c=await l.json().catch(()=>({}));if(!l.ok)throw new Error(c.error||"新建失败");if(n.createSheet!==r)return;if(nr(r),n.createSheet=null,r.highlightSelection&&c.card?.id)try{let d=r.highlightSelection,u=await v.linkHighlight({sourceCardId:d.sourceCardId,section:d.section||"question",quote:d.quote,occurrence:d.occurrence||0,action:"existing",relation:r.related?"related":"memory",mode:r.mode||"child",targetId:c.card.id});u?.card&&n.cardView?.id===d.sourceCardId&&(n.cardView=u.card)}catch(d){w("卡片已建，但高亮锚点未写入："+(d.message||String(d)))}i!=="review"&&c.card?.id&&(n[re().selection]=c.card.id,n.revealNodeId=c.card.id,e==="relative"&&r.mode==="child"&&(i==="system"?n.collapsedSystemFolders:n.collapsedTodoFolders).delete(r.refId)),i==="system"?await oe():i==="review"?await Q():await ae(),t?(In({zone:i,kind:r.kind,containerId:r.containerId,containerTitle:r.containerTitle,deckId:r.deckId,deckTitle:r.deckTitle,refId:r.refId,refTitle:r.refTitle,mode:r.mode,related:r.related,applyPins:!0}),w("已保存，继续新建下一张")):w(e==="related"?"已添加关联卡片":"已新建卡片")}catch(l){w(String(l.message||l))}finally{r.saving=!1}}function Vs(e,t){let r=e==="system",s=r?n.systemData:n.todoData,i=r?s.containers:s.folders,a=t&&!t.folder?s.cards.find(u=>u.id===t.id):null,o=new Map(s.cards.map(u=>[u.id,u])),l=a?r?a.containerId:a.folderId:t?.id,c=new Set;for(;r&&o.has(l)&&!c.has(l);)c.add(l),l=o.get(l).containerId;let d=i.find(u=>u.id===l)||i.find(u=>u.id===(r?"system-folder:default":"folder:unfiled"))||i[0];return{containerId:d?.id,containerTitle:d?.title,refId:a?.id,refTitle:a?.title}}function we(e,t=Ge()){let r=e==="review",s=n.deckData.decks,i=r&&s.find(a=>a.id===t?.id)||s.find(a=>a.id==="review-deck:default")||s[0];n.createPlan={zone:e,kind:r?"cloze":e==="system"?"material":"topic",mode:"child",deckId:i?.id,deckTitle:i?.title,...r?{}:Vs(e,t)},q()}async function Ht(e,t){n.selectedDeckId=e,n.selectedDeckTitle=t,n.screen="overview",x();try{n.deckData=await v.decks(),x()}catch(r){w(r.message)}}var st=0;async function Rt(e,t="decks",r={}){let s=r&&typeof r=="object"?r.scope:null,i=e||"__all__",a=s==="all"||s==="review"||s==="todo"||s==="system"?s:i!=="__all__"||t==="overview"?"review":"todo";n.browseScope=a,n.browseContainerId=a==="all"?"__all__":i,n.browseDeckId=a==="review"?n.browseContainerId:"__all__",n.browseReturnScreen=t||"decks",n.browseError="",n.browseSelectMode=!1,n.browseSelectAll=!1,n.browseExcluded=new Set,n.browsePendingIds=null,n.browseSelected=new Set,n.drawerOpen=!1,n.browsePopup=null,n.screen="browse",x();try{let[o,l,c]=await Promise.allSettled([v.decks(),v.todoTree(),v.systemTree(),ee()]);o.status==="fulfilled"&&o.value&&(n.deckData=o.value),l.status==="fulfilled"&&l.value&&(n.todoData=l.value),c.status==="fulfilled"&&c.value&&(n.systemData=c.value),x()}catch(o){w(o.message)}}async function ee(){let e=++st,t=n.browseScope||"todo",r=t==="all"||n.browseContainerId==="__all__"?null:n.browseContainerId,s=pr(n.browseQuery||"",Me()),i=JSON.stringify([t,r,s]);if(n.browseSelectionKey!==i&&(n.browseSelectionKey=i,n.browseSelectAll=!1,n.browseExcluded=new Set,n.browseSelected&&n.browseSelected.clear()),n.browseLoadingMore=!1,typeof v.browseCards=="function"){let a=await v.browseCards({scope:t,containerId:r,query:s,limit:200});if(e!==st)return!1;if(n.browseServerFiltered=!0,n.browseError=a?.error?String(a.error):"",n.browseCards=Array.isArray(a?.cards)?a.cards:[],n.browseTotal=typeof a?.total=="number"?a.total:n.browseCards.length,n.browseHasMore=!!a?.hasMore,n.browseNextCursor=a?.nextCursor||null,t==="todo"||t==="system"){let o=t;(async()=>{let l=o==="todo"?n.todoData:n.systemData,c=o==="todo"?l?.folders||[]:l?.containers||[];if(l?.lazyTree)for(let b of c.filter(f=>!f.parentId).slice(0,30)){if(e!==st)return;await tt(o,b.id,!1,"")}let d=n.browseNextCursor,u=0;for(;e===st&&n.browseHasMore&&d&&u<100;){u+=1;let b=await v.browseCards({scope:o,containerId:r,query:s,afterUpdated:d.updatedAt,afterNid:d.nid,limit:200});if(e!==st)return;let f=Array.isArray(b?.cards)?b.cards:[];if(!f.length)break;let g=new Set(n.browseCards.map($=>$.id));for(let $ of f)g.has($.id)||(g.add($.id),n.browseCards.push($));n.browseHasMore=!!b?.hasMore,n.browseNextCursor=b?.nextCursor||null,d=n.browseNextCursor}e===st&&n.screen==="browse"&&n.browseScope===o&&x()})()}}else{let a=await v.deckCards(n.browseDeckId||"__all__");if(e!==st)return!1;n.browseServerFiltered=!1,n.browseError="",n.browseCards=Array.isArray(a?.cards)?a.cards:[],n.browseTotal=n.browseCards.length,n.browseHasMore=!1,n.browseNextCursor=null}if(!n.browseSelectAll&&n.browseSelected&&n.browseSelected.size>0){let a=new Set(n.browseCards.map(o=>o.id));for(let o of[...n.browseSelected])a.has(o)||n.browseSelected.delete(o)}return!0}async function tc(){if(n.screen!=="browse"||!n.browseHasMore||n.browseLoadingMore||!n.browseNextCursor||typeof v.browseCards!="function")return;let e=st;n.browseLoadingMore=!0;try{let t=n.browseScope||"todo",r=t==="all"||n.browseContainerId==="__all__"?null:n.browseContainerId,s=await v.browseCards({scope:t,containerId:r,query:pr(n.browseQuery||"",Me()),afterUpdated:n.browseNextCursor.updatedAt,afterNid:n.browseNextCursor.nid,limit:200});if(e!==st||n.screen!=="browse")return;let i=Array.isArray(s?.cards)?s.cards:[];if(i.length){let l=new Set((n.browseCards||[]).map(c=>c.id));for(let c of i)l.has(c.id)||(l.add(c.id),n.browseCards.push(c))}n.browseHasMore=!!s?.hasMore,n.browseNextCursor=s?.nextCursor||null,typeof s?.total=="number"&&(n.browseTotal=s.total);let a=Ds(),o=k.querySelector("#browse-results");if(o){let l=o.scrollTop;o.innerHTML=Pn(a),qn(o,!0),o.scrollTop=l}}catch(t){w(String(t?.message||t))}finally{n.browseLoadingMore=!1}}async function cr(){(n.screen==="todo"||n.screen==="decks"||n.screen==="system")&&(n.syncReturnScreen=n.screen),n.drawerOpen=!1,n.syncFullConfirm=!1,n.syncModal=null,n.syncLanState="idle",n.syncLanPeers=[],n.screen="sync",x();try{let e=await v.syncStatus();n.sync=e.sync,x(),n.sync?.peers?.length&&ds(!0)}catch(e){w(e.message)}}async function ds(e=!1){let t=n.sync?.peers||[];if(!n.sync?.enabled||!t.length||!v.syncProbePeers)return;let r=Date.now(),s={...n.syncPeerProbe};t.forEach((i,a)=>{s[a]={...s[a]||{},checking:!0}}),n.syncPeerProbe=s,n.screen==="sync"&&x();try{let i=await v.syncProbePeers();if(s!==n.syncPeerProbe||!n.sync?.enabled)return;let a={};for(let o of i?.results||[])a[o.index]={...o,checking:!1,checkedAt:r,seenAt:o.online?Date.now():s[o.index]?.seenAt};n.syncPeerProbe=a,n.screen==="sync"&&x()}catch(i){if(s!==n.syncPeerProbe)return;n.syncPeerProbe={},n.screen==="sync"&&x(),e||w(i.message||String(i))}}async function _i(){if(n.syncLanState!=="scanning"){n.syncLanState="scanning",n.syncLanPeers=[],x();try{let e=await(v.syncDiscoverLan?v.syncDiscoverLan():Promise.resolve({peers:[]}));n.syncLanPeers=Gt(Array.isArray(e?.peers)?e.peers:[],n.sync),n.syncLanState="done",x()}catch(e){n.syncLanState="done",n.syncLanPeers=[],x(),w(e.message||String(e))}}}async function ji(e,t="已复制"){if(e)try{if(navigator.clipboard?.writeText)await navigator.clipboard.writeText(e);else{let r=document.createElement("textarea");r.value=e,document.body.append(r),r.select(),document.execCommand("copy"),r.remove()}w(t)}catch{w("复制失败")}}async function ot(e){if(!n.busy){n.reviewReturnScreen=n.screen==="overview"?"overview":"decks",n.busy=!0,n.screen==="decks"&&x();try{let t=await v.startStudy(e==="__all__"?null:e);n.snapshot=t.snapshot,n.answerShown=!1,n.screen="review",x()}catch(t){w(t.message)}finally{n.busy=!1}}}async function Es(e,t){let r=n.snapshot;if(n.busy||!r?.item)return;let s={sessionId:r.sessionId,token:r.item.token,revision:r.item.revision};n.busy=!0,x();try{if(e===1&&!t){let{choices:a}=await v.againDependents(s);if(a&&a.length>0){n.againSheet={choices:a,selected:new Set},q();return}}let i=await v.grade({...s,rating:e,...t?{againChildren:t}:{}});n.snapshot=i.snapshot,n.answerShown=!1,n.againSheet=null}catch(i){w(i.message)}finally{n.busy=!1,x()}}async function rc(){if(!(n.busy||!n.snapshot?.canUndo)){n.busy=!0;try{let e=await v.undo(n.snapshot.sessionId);e.snapshot&&(n.snapshot=e.snapshot,n.answerShown=!1,w("已撤销"),x())}catch(e){w(e.message)}finally{n.busy=!1}}}async function hs(e){let t=n.snapshot;if(!(n.busy||!t?.item)){n.overflowOpen=!1,n.busy=!0;try{let r={sessionId:t.sessionId,token:t.item.token,revision:t.item.revision};if(e==="pause"){let s=await v.pauseActive(r);n.snapshot=s.snapshot,n.answerShown=!1,w("已待办暂停")}else if(e==="bury"){let s=await v.buryActive(r);n.snapshot=s.snapshot,n.answerShown=!1,w("已搁置")}else if(e==="hold"){let s=!!t.item.card?.state?.hold,i=await v.setHold({id:t.item.id,hold:!s,sessionId:t.sessionId});i.snapshot&&(n.snapshot=i.snapshot,n.answerShown=!1),w(s?"已取消留存判断":"已标记留存判断")}x()}catch(r){w(r.message)}finally{n.busy=!1}}}function Qu(e,t){let r=[],s=new Set;for(let i of[...e||[],...t||[]]){if(!i||!i.id)continue;let a=i.role==="current"?"current:"+i.id:i.role+":"+i.id;s.has(a)||(s.add(a),r.push(i))}return r}async function Le(e,t,r){try{let s=r==="prerequisite"||r==="related"||r==="memory"?r:n.memorySheet?.branch||"prerequisite";n.memorySheet={cardId:e,cardTitle:t||"未命名",cardKind:"topic",selectedId:e,selectedTitle:t||"未命名",selectedKind:"topic",branch:s,collapsed:new Set,branches:{prerequisite:[],related:[],memory:[]},loading:!0},q();let i=r==="prerequisite"||r==="related"||r==="memory"?r:n.memorySheet?.branch||"prerequisite",[a,o,l,c]=await Promise.all([v.memoryTree(e,"prerequisite"),v.memoryTree(e,"related"),v.memoryTree(e,"memory"),v.memoryTree(e,"todo").catch(()=>({tree:{rows:[]}}))]),d=a?.tree?.rows||[],u=o?.tree?.rows||[],b=Qu(l?.tree?.rows||[],c?.tree?.rows||[]),f=d.find(g=>g.role==="current")||u.find(g=>g.role==="current")||b.find(g=>g.role==="current")||{id:e,title:t||"未命名",kind:"topic",role:"current"};n.memorySheet={cardId:e,cardTitle:f.title||t||"未命名",cardKind:f.kind||"topic",selectedId:e,selectedTitle:f.title||t||"未命名",selectedKind:f.kind||"topic",branch:i,collapsed:new Set,branches:{prerequisite:d,related:u,memory:b},loading:!1},q()}catch(s){w(s.message)}}async function xc({id:e,title:t,kind:r,zone:s}){try{let{card:i}=await v.cardDetail(e);n.cardNodeMenu={id:e,title:t,kind:r,zone:s,card:i},q()}catch(i){w(i.message)}}async function ql(e,t){Ye(e.card,t,async r=>{try{await v.setCardPaused(e.id,{enabled:t,...t?{memoryMode:r}:{}}),n.cardNodeMenu=null,w(t?r==="new"?"已重置并恢复复习":"已恢复复习":"已待办暂停"),n.screen==="browse"?await ee():n.screen==="system"?await oe():n.screen==="todo"?await ae():await Q()}catch(s){w(s.message)}})}async function Dl(e,t){try{await v.setHold({id:e.id,hold:t}),n.cardNodeMenu=null,w(t?"已标记留存判断":"已取消留存判断"),n.screen==="browse"?await ee():n.screen==="system"?await oe():n.screen==="todo"?await ae():await Q()}catch(r){w(r.message)}}function Sr(e,t){if(de&&window.KasaneriNative?.manageLibrary&&n.libraries?.activeId){let r=n.libraries.activeId;try{let s=e.ids?te("boundBatchPreview",r,JSON.stringify(e.ids)):te(t?"boundDeletePreview":"boundBranchPreview",r,e.id);if(s.bound){let i=s.batch?"及下级（共 "+s.count+" 项）":"",a=e.ids?"勾选的 "+s.count+" 张卡片（共 "+s.branches+" 枝）":"「"+(s.title||"无标题")+"」"+i;return Se("移入同步库回收站","将"+a+"从桌面和本机移入回收站？稍后可在同步库回收站还原。","移入回收站",!0,async()=>{if(n.busy||n.cardEdit||n.createSheet||C.pendingAttachment||n.screen==="review"||n.screen==="todo-study"){w("请先结束学习或编辑。");return}try{te("boundDelete",r,JSON.stringify(s)),await v.reloadSnapshot(),await ks(),n.screen==="browse"&&await ee(),x(),w("已移入同步库回收站")}catch(o){w(o.message+" 若连接中断，请重试同一范围或在桌面核对。")}}),!0}}catch(s){return w(s.message),!0}}return!1}async function Ol(e,t){if(!e||(n.cardNodeMenu=null,q(),Sr(e,t)))return;let r=async()=>{try{let s=await v.removeCard(de?{id:e.id,single:t}:e.id);n.splitCard?.id===e.id&&(n.splitCard=null,n.splitCardId=null),w("已删除",s.undoToken?{actionLabel:"撤销",onAction:()=>{di(s.undoToken)}}:{}),n.screen==="browse"?(await ee(),x()):n.screen==="system"?await oe():n.screen==="todo"?await ae():await Q()}catch(s){w(s.message)}};if(C.localPrefs.confirmDelete){let s=t?"下级保留并移到上一级。":"下级卡片也会进入回收站。";return Se(t?"仅删除此卡":"删除全部卡片",`删除「${e.title||"未命名"}」？${s}可撤销或到回收站还原。`,"删除",!0,r)}return r()}var tn=["topic","extract","cloze","related","prerequisite","readingPoint"];function ep(){try{localStorage.setItem("kn.highlightFilters.v1",JSON.stringify(n.highlightFilters))}catch{}}function On(){return tn.some(e=>n.highlightFilters[e]===!1)}function Er(e){let t=n.linkHighlightSelect,r=n.linkHighlightPlan??(t?.isReadingPoint?null:t?.plan),s=e==="view"?n.cardView:n.splitCard;return r?.sourceMode===e&&r.cardId===s?.id}function ka(){return n.cardView?{mode:"view",card:n.cardView,root:A,selector:".card-view-page"}:n.splitCard&&ie()?{mode:"split",card:n.splitCard,root:k,selector:".split-card-pane"}:null}function Is(e){if(e==="all"){let r=!tn.some(s=>n.highlightFilters[s]!==!1);for(let s of tn)n.highlightFilters[s]=r}else tn.includes(e)&&(n.highlightFilters[e]=n.highlightFilters[e]===!1);ep(),n.cardView?q():x()}async function ye(e,t={}){try{let{card:r}=await v.cardDetail(e);t.pushFrom&&t.pushFrom!==e?n.cardViewStack.push(t.pushFrom):!t.fromBack&&!t.keepStack&&(n.cardViewStack=[]),n.cardView=r,n.hlFilterOpen=!1,n.hlDisambigSheet=null,n.linkHighlightSelect=null,q()}catch(r){w(r.message)}}function mn(){if(rn(A),n.cardViewStack&&n.cardViewStack.length>0){let e=n.cardViewStack.pop();if(e){ye(e,{fromBack:!0});return}}n.cardView=null,n.cardViewStack=[],n.viewOverflowOpen=!1,n.outlineSheet=null,n.hlFilterOpen=!1,n.hlDisambigSheet=null,n.linkHighlightPlan=null,n.linkHighlightSelect=null,q()}function ws(e){let r=je()||(C.pendingViewSelection&&C.pendingViewSelection.cardId===e?C.pendingViewSelection:null);return C.pendingViewSelection=null,!r||!r.quote||!r.quote.trim()?null:{sourceCardId:e,section:r.section||"question",quote:r.quote,occurrence:r.occurrence||0}}function Ls(e,t){if(!e)return;let r=()=>e.classList.remove("is-drop-target");e.addEventListener("dragenter",s=>{s.preventDefault(),e.classList.add("is-drop-target")}),e.addEventListener("dragover",s=>{s.preventDefault(),s.dataTransfer&&(s.dataTransfer.dropEffect="copy"),e.classList.add("is-drop-target")}),e.addEventListener("dragleave",r),e.addEventListener("drop",s=>{s.preventDefault(),r();let i=t();if(!i)return;let a=je(),o=(s.dataTransfer?.getData?.("text/plain")||"").trim(),l=a||(C.pendingViewSelection&&C.pendingViewSelection.cardId===i.id?C.pendingViewSelection:null);C.pendingViewSelection=null;let c=o||l?.quote||"";if(!c.trim())return Xe();let d=l?.section||"question";!l&&i.kind==="cloze"&&!(i.content||"").includes(c)&&(i.answer||"").includes(c)&&(d="answer"),Xe({sourceCardId:i.id,section:d,quote:c,occurrence:l?.quote===c&&l.occurrence||0})})}function Xe(e=null){let t=ka(),r=t?.card;if(!r)return;if(r.state?.hold)return w("留存判断期间不可关联高亮");let s=e||ws(r.id);n.hlFilterOpen=!1,n.viewOverflowOpen=!1,n.splitOverflowOpen=!1,n.linkHighlightPlan={sourceMode:t.mode,cardId:r.id,cardTitle:r.title||"当前卡片",cardKind:r.kind||"topic",action:"create",relation:"memory",kind:"material",mode:"child",targetId:null,targetTitle:"",targetKind:null,createRefId:r.id,createRefTitle:r.title||"当前卡片",presetSelection:s},q()}async function Hl(){let e=n.linkHighlightPlan;if(!e)return;let t=n.screen,r=n.cardView;n.linkHighlightPlan=null,n.cardView=null;let s=e.relation==="prerequisite"?"decks":"todo";s==="decks"&&!n.deckData?.decks?.length&&(n.deckData=await v.decks()),s==="todo"&&!n.todoData?.folders?.length&&(n.todoData=await v.todoTree()),n.screen=s;let i=re().selection;C.treePicker={screen:t,linkHighlightPlan:e,cardView:r,previous:n[i]},n[i]=e.targetId||null,x()}function je(){if(typeof window>"u"||!window.getSelection)return null;let e=window.getSelection();if(!e||e.isCollapsed||e.rangeCount===0)return null;let t=e.getRangeAt(0),r=t.startContainer.nodeType===1?t.startContainer:t.startContainer.parentElement,s=t.endContainer.nodeType===1?t.endContainer:t.endContainer.parentElement,i=".card-view-page .md-body[data-outline-section], .split-card-pane .md-body[data-outline-section]",a=r?.closest?.(i);if(!a||!s?.closest?.(i)||a!==s.closest(i))return null;let o=e.toString();if(!o||!o.trim())return null;let l=a.getAttribute("data-outline-section")==="answer"?"answer":"question",c=0;try{let d=document.createRange();d.selectNodeContents(a),d.setEnd(t.startContainer,t.startOffset);let u=d.toString(),b=0;for(;b<=u.length-o.length;){let f=u.indexOf(o,b);if(f<0)break;c++,b=f+1}}catch{}return{quote:o,section:l,occurrence:c}}function Sa(){if(!n.linkHighlightSelect)return;let e=je();e&&(n.linkHighlightSelect.quote=e.quote,n.linkHighlightSelect.section=e.section,n.linkHighlightSelect.occurrence=e.occurrence);let t=A?.querySelector?.("#hl-select-bar")||k?.querySelector?.("#hl-select-bar");if(!t)return;let r=t.querySelector(".hl-select-quote"),s=t.querySelector("#btn-hl-select-ok"),i=(n.linkHighlightSelect.quote||"").trim();r&&(r.textContent=i?"已选："+(i.length>36?i.slice(0,36)+"…":i):"请在正文或答案中拖动选中文字"),s&&(s.disabled=!i||!!n.linkHighlightSelect.busy)}typeof document<"u"&&document.addEventListener&&document.addEventListener("selectionchange",()=>{if(n.linkHighlightSelect){Sa();return}let e=ka();if(e?.card){let t=je();t&&(C.pendingViewSelection={cardId:e.card.id,...t})}});async function xt(){let e=n.linkHighlightSelect,t=ka(),r=t?.card;if(!e||!r||e.busy)return;let s=je();if(s&&(e.quote=s.quote,e.section=s.section,e.occurrence=s.occurrence),!(e.quote||"").trim())return w("请先在正文中选中文字");e.busy=!0,Sa();try{let a;if(e.isReadingPoint)a=await v.addReadingPoint({cardId:r.id,section:e.section||"question",quote:e.quote,occurrence:e.occurrence||0});else{let o=e.plan;a=await v.linkHighlight({sourceCardId:r.id,section:e.section||"question",quote:e.quote,occurrence:e.occurrence||0,action:o.action,relation:o.relation,mode:o.mode,targetId:o.targetId||void 0,kind:o.kind})}a?.card&&(n.cardView?.id===r.id&&(n.cardView=a.card),n.splitCard?.id===r.id&&(n.splitCard=a.card)),n.linkHighlightSelect=null;try{window.getSelection?.()?.removeAllRanges?.()}catch{}t.mode==="split"?x():q(),w(e.isReadingPoint?"已添加阅读点":"已生成高亮关联"),e.isReadingPoint||Promise.allSettled([n.todoData?v.todoTree().then(o=>{n.todoData=o}):null,n.systemData?v.systemTree().then(o=>{n.systemData=o}):null,n.deckData?v.decks().then(o=>{n.deckData=o}):null])}catch(a){e.busy=!1,Sa(),w(a.message||String(a))}}function Ic(e,t,r){if(!e||!r||!Array.isArray(r.highlights)||!r.highlights.length||typeof document>"u"||!document.createTreeWalker)return;let s=e.querySelectorAll(`${t} .md-body[data-outline-section]`);s.length&&s.forEach(i=>{let a=i.getAttribute("data-outline-section")==="answer"?"answer":"question",o=[];if(r.highlights.forEach((S,E)=>{S.section===a&&n.highlightFilters[S.kind]!==!1&&(!S.quote||!S.quote.trim()||o.push({h:S,idx:E}))}),!o.length)return;let l=document.createTreeWalker(i,NodeFilter.SHOW_TEXT,null),c=[],d="",u;for(;u=l.nextNode();){let S=u.nodeValue||"";if(!S)continue;let E=d.length;d+=S,c.push({node:u,start:E,end:d.length})}if(!d)return;let b=Math.max(1,(a==="answer"?r.answer||"":r.content||"").length),f=[],g=o.length>64||d.length>5e4,$=4e3;for(let{h:S,idx:E}of o){if(f.length>=$)break;let L=S.quote;if(!L)continue;let M=-1;if(g){let P=Math.max(0,Math.min(d.length,Math.round(Number(S.start||0)/b*d.length))),H=Math.max(0,P-4096),N=Math.min(d.length,P+4096+L.length),F=d.indexOf(L,H);F>=0&&F<=N-L.length?M=F:o.length<=256&&(M=d.indexOf(L))}else{let P=[],H=0;for(;H<=d.length-L.length;){let N=d.indexOf(L,H);if(N<0)break;P.push(N),H=N+1}if(P.length===1)M=P[0];else if(P.length>1){let N=Math.round(Number(S.start||0)/b*d.length);M=P.reduce((F,j)=>Math.abs(j-N)<Math.abs(F-N)?j:F,P[0])}else{let N=L.trim();N&&(M=d.indexOf(N))}}if(M>=0){let P=d.slice(M,M+L.length)===L?L.length:L.trim().length;P>0&&f.push({start:M,end:M+P,kind:S.kind,idx:E,rpId:S.kind==="readingPoint"?S.targetId:null})}}if(!f.length)return;let I=new Array(f.length*2);for(let S=0;S<f.length;S+=1)I[S*2]={pos:f[S].start,delta:1,span:f[S]},I[S*2+1]={pos:f[S].end,delta:-1,span:f[S]};I.sort((S,E)=>S.pos-E.pos);let T=new Set,p=[],y=0;for(;y<I.length;){let S=I[y].pos;for(;y<I.length&&I[y].pos===S;)I[y].delta>0?T.add(I[y].span):T.delete(I[y].span),y+=1;if(y<I.length&&T.size>0){let E=I[y].pos;if(E>S){let L=[],M=[],P=null;for(let H of T)L.push(H.kind),M.push(H.idx),!P&&H.rpId&&(P=H.rpId);p.push({start:S,end:E,kinds:L,indices:M,rpId:P})}}}if(!p.length)return;let h=p.length-1;for(let S=c.length-1;S>=0;S-=1){let E=c[S];for(;h>=0&&p[h].start>=E.end;)h-=1;if(h<0)break;let L=h;for(;L>=0&&p[L].end>E.start;)L-=1;let M=L+1;if(M>h)continue;let P=E.node.parentNode;if(!P)continue;let H=E.node.nodeValue||"",N=document.createDocumentFragment(),F=0;for(let j=M;j<=h;j+=1){let z=p[j],B=Math.max(F,z.start-E.start),K=Math.min(H.length,z.end-E.start);if(K<=B)continue;B>F&&N.appendChild(document.createTextNode(H.slice(F,B)));let J=document.createElement("mark"),W=z.kinds[0]||"extract";J.className="kn-hl kn-hl-"+W+(z.indices.length>1?" is-multi":""),J.setAttribute("data-hl-indices",z.indices.join(",")),z.rpId&&J.setAttribute("data-rp-id",z.rpId),J.textContent=H.slice(B,K),N.appendChild(J),F=K}F<H.length&&N.appendChild(document.createTextNode(H.slice(F))),P.replaceChild(N,E.node)}})}function ac(){n.cardView&&Ic(A,".card-view-page",n.cardView)}function gc(){n.splitCard&&ie()&&Ic(k,".split-card-pane",n.splitCard)}function An(e,t="view"){let r=t==="split"?n.splitCard:n.cardView;if(!n.highlightJumpMode||!r||n.linkHighlightSelect)return;let s=e.getAttribute("data-hl-indices")||"",i=r.highlights||[],a=new Set,o=[];for(let l of s.split(",")){let c=Number(l),d=i[c];!d||!d.targetId||d.kind==="readingPoint"||a.has(d.targetId)||(a.add(d.targetId),o.push(d))}if(!o.length)return w("该高亮没有可跳转的目标卡片");if(o.length===1){t==="split"?(n.splitCardStack.push(r.id),Mn(o[0].targetId,{keepStack:!0})):ye(o[0].targetId,{pushFrom:r.id});return}n.hlDisambigSheet={items:o,mode:t},q()}function kr(e,t){let r=e==="review"?n.deckData?.decks||[]:n.systemData?.containers||[],s=new Map(r.map(c=>[c.id,c])),i=new Map;for(let c of r){let d=c.parentId&&s.has(c.parentId)?c.parentId:null;i.has(d)||i.set(d,[]),i.get(d).push(c)}let a=c=>{let d=[],u=new Set,b=c;for(;b&&!u.has(b.id);)u.add(b.id),d.push(b.title||"未命名"),b=b.parentId?s.get(b.parentId):null;return d.reverse().join(" / ")},o=[],l=c=>{for(let d of i.get(c)||[])d.id!==t&&o.push({id:d.id,title:d.title||"未命名",path:a(d)}),l(d.id)};return l(null),o}async function Ts(e,t,r){if(e!=="review"&&e!=="system")return;try{e==="review"?n.deckData=await v.decks():n.systemData=await v.systemTree()}catch(o){return w(o.message||String(o))}let i=(e==="review"?(n.deckData?.cards||[]).filter(o=>o.deckId===t):(n.systemData?.cards||[]).filter(o=>o.systemFolderId===t&&!o.systemParentId)).map(o=>o.id);if(!i.length)return w("该容器下没有直属卡片可遍历");let a=kr(e,t);n.triageSession={zone:e,containerId:t,containerTitle:r||(e==="review"?"默认牌组":"默认"),queue:i,index:0,card:null,editContent:"",editAnswer:"",dirty:!1,filter:"",selectedTargetId:a[0]?.id||null,busy:!1,createOpen:!1,createDraft:""},await Ln(0)}async function Ln(e){let t=n.triageSession;if(t){if(e<0||e>=t.queue.length){let r=t.containerTitle;n.triageSession=null,q(),w(`「${r}」遍历整理完成。`),t.zone==="review"?await Q():await oe();return}t.index=e,t.busy=!0,q();try{let{card:r}=await v.cardDetail(t.queue[e]);if(n.triageSession!==t)return;t.card=r,t.editContent=r.content||"",t.editAnswer=r.answer||"",t.dirty=!1}catch(r){w(r.message||String(r))}finally{t.busy=!1,q()}}}async function Tn(){let e=n.triageSession;if(!e||!e.card||!e.dirty)return!0;try{let t=await v.saveCard(e.card.id,{title:e.card.title,content:e.editContent,answer:e.card.kind==="cloze"?e.editAnswer:e.card.answer||"",tagsText:(e.card.tags||[]).map(r=>r.raw==="leech"?r.raw:r.label).join(" ")});return t?.card&&(e.card=t.card),e.dirty=!1,!0}catch(t){return w("保存修改失败："+(t.message||String(t))),!1}}async function Ss(e){let t=n.triageSession;if(!(!t||!t.card||t.busy||!e)&&await Tn()){t.busy=!0,q();try{await v.moveNode({zone:t.zone,id:t.card.id,folder:!1,target:e});let r=n.triageRecent[t.zone]||[];n.triageRecent[t.zone]=[e,...r.filter(s=>s!==e)].slice(0,3),t.queue.splice(t.index,1),t.busy=!1,t.index>=t.queue.length?await Ln(t.queue.length):await Ln(t.index)}catch(r){t.busy=!1,q(),w(r.message||String(r))}}}async function na(e){let t=n.triageSession;if(!t||!t.card||t.busy)return;let r=String(e||"").split(/\/|::/).map(s=>s.trim()).filter(Boolean);if(!r.length)return w("请输入目标名称");if(await Tn()){t.busy=!0,q();try{let s=null,i=()=>t.zone==="review"?n.deckData?.decks||[]:n.systemData?.containers||[];for(let a of r){let o=i().find(l=>(l.parentId||null)===(s||null)&&l.title===a);if(o)s=o.id;else{let l=await v.zoneCreate({zone:t.zone,parentId:s,title:a});if(t.zone==="review"?n.deckData=await v.decks():n.systemData=await v.systemTree(),s=typeof l=="string"?l:l?.id||l?.node?.id,!s)throw Error("未能确认新建位置，请刷新重试。")}}t.createOpen=!1,t.createDraft="",t.busy=!1,await Ss(s)}catch(s){t.busy=!1,q(),w(s.message||String(s))}}}async function ts(){let e=n.triageSession;if(!e)return;await Tn();let t=e.zone;n.triageSession=null,q(),t==="review"?await Q():await oe()}async function hc(e){try{let{card:t}=await v.cardDetail(e);Re(t)}catch(t){w(t.message)}}function Re(e){if(e.state?.hold)return w("请先取消留存判断");n.overflowOpen=!1,n.editOverflowOpen=!1,n.cardEdit={card:e,title:e.title,content:e.content||"",answer:e.answer||"",tagsText:(e.tags||[]).map(t=>t.raw==="leech"?t.raw:t.label).join(" "),previewMode:!1,previewHtml:{contentHtml:e.contentHtml,answerHtml:e.answerHtml},activeField:"content"},Xn(n.cardEdit),q()}async function Cs(){let e=n.cardEdit;if(!(!e||n.busy)){n.busy=!0;try{let t=await v.saveCard(e.card.id,{title:e.title,content:e.content,answer:e.card.kind==="cloze"?e.answer:"",tagsText:e.tagsText,sessionId:n.screen==="review"?n.snapshot?.sessionId:void 0});if(e.pendingOwner?.targetId&&(await v.moveNode({zone:e.pendingOwner.zone,id:e.card.id,folder:!1,target:e.pendingOwner.targetId}),e.pendingOwner.zone==="review"?n.deckData=await v.decks():e.pendingOwner.zone==="todo"?n.todoData=await v.todoTree():n.systemData=await v.systemTree()),t.snapshot&&(n.snapshot=t.snapshot),n.cardView?.id===e.card.id&&(n.cardView=t.card),n.splitCard?.id===e.card.id&&(n.splitCard=t.card),n.screen==="todo-study"&&n.todoSnapshot?.item?.id===e.card.id&&Object.assign(n.todoSnapshot.item,{title:t.card.title,content:t.card.content,contentHtml:t.card.contentHtml,answer:t.card.answer,answerHtml:t.card.answerHtml,revision:t.card.revision,tags:t.card.tags,priority:t.card.priority??n.todoSnapshot.item.priority}),n.screen==="todo"||n.screen==="system"){let s=(n.screen==="todo"?n.todoData:n.systemData).cards.find(i=>i.id===e.card.id);s&&(s.title=t.card.title,n.screen==="todo"&&t.card.contentUpdatedAt&&(s.contentUpdatedAt=t.card.contentUpdatedAt))}n.screen==="browse"&&await ee(),nr(e),n.cardEdit===e&&(n.cardEdit=null),x(),n.screen==="todo"?ae().catch(()=>{}):n.screen==="decks"&&Q().catch(()=>{})}catch(t){w(t.message)}finally{n.busy=!1}}}async function Ks(){n.screen==="browse"?await ee():n.screen==="todo"?n.todoData=await v.todoTree():n.screen==="system"?n.systemData=await v.systemTree():(n.screen==="decks"||n.screen==="overview")&&(n.deckData=await v.decks())}async function $t(e){if(e?.id){n.viewOverflowOpen=!1,n.overflowOpen=!1;try{let t=await v.cardDetail(e.id);n.cardInfoSheet=t.card||e}catch{n.cardInfoSheet=e}q()}}async function ra(e,t){if(!e?.id||n.busy)return;n.viewOverflowOpen=!1,n.busy=!0;let r=!e.state?.buried;try{let s=await v.setCardBuried(e.id,{buried:r,sessionId:t});n.cardView?.id===e.id&&(n.cardView=s.card),s.snapshot&&(n.snapshot=s.snapshot),await Ks(),w(r?"已搁置至下一学习日":"已取消搁置"),x()}catch(s){w(String(s?.message||s))}finally{n.busy=!1}}function sa(e,t){if(!e?.id)return;if(e.state?.hold)return w("请先取消留存判断");n.viewOverflowOpen=!1;let r=e.kind==="cloze",s=r&&e.state?.reviewEnabled?"review":"todo";n.dueSheet={cardId:e.id,cardTitle:e.title,isCloze:r,target:s,mode:"days",days:"0",date:"",sessionId:t,saving:!1},q()}async function Rl(){let e=n.dueSheet;if(!e||e.saving)return;let t={target:e.target,sessionId:e.sessionId};if(e.mode==="date"){if(!e.date||!/^\d{4}-\d{2}-\d{2}$/.test(e.date))return w("请选择有效日期");let[r,s,i]=e.date.split("-").map(Number),a=new Date(r,s-1,i,4,0,0,0);if(Number.isNaN(a.getTime()))return w("请选择有效日期");t.dueAt=a.getTime()}else{let r=Number(e.days);if(!Number.isFinite(r)||r<0||r>36500)return w("天数需在 0–36500 之间");t.days=Math.round(r)}e.saving=!0,q();try{let r=await v.setCardDue(e.cardId,t);n.cardView?.id===e.cardId&&(n.cardView=r.card),r.snapshot&&(n.snapshot=r.snapshot),n.dueSheet=null,await Ks(),w(e.target==="review"?"已设置复习到期日":"已设置待办到期日"),x()}catch(r){e.saving=!1,w(String(r?.message||r)),q()}}function Se(e,t,r,s,i){if(typeof document.createElement!="function"||!document.body?.append){i();return}let a=document.getElementById("confirm-card-action");a&&a.remove();let o=document.createElement("dialog");o.id="confirm-card-action",o.innerHTML=`<strong>${m(e)}</strong><p style="margin:10px 0 0;font-size:13px;color:var(--text-muted);line-height:1.5;">${m(t)}</p><div class="sheet-foot"><button type="button" class="btn-flat${s?" danger":""}">${m(r)}</button><button type="button" class="btn-flat" autofocus>取消</button></div>`;let[l,c]=o.querySelectorAll("button");c.onclick=()=>o.close(),l.onclick=()=>{o.close(),i()},o.onclose=()=>o.remove(),document.body.append(o),typeof o.showModal=="function"?o.showModal():(o.remove(),window.confirm(e+`
+`+t)&&i())}function Yt(e,t,r){if(!e?.id)return;if(e.state?.hold)return w("请先取消留存判断");n.viewOverflowOpen=!1,q();let s=async i=>{if(!n.busy){n.busy=!0;try{typeof i!="string"&&(i=void 0);let a;t==="todo"?a=await v.resetCardTodo(e.id,{sessionId:r,undoToken:i}):t==="review"?a=await v.resetCardReview(e.id,{sessionId:r,undoToken:i}):a=await v.clearCardAlgorithm(e.id,{sessionId:r,undoToken:i}),n.cardView?.id===e.id&&(n.cardView=a.card),a.snapshot&&(n.snapshot=a.snapshot),await Ks(),w(i?"已撤销":t==="todo"?"已重置待办数据":t==="review"?"已重置复习进度":"已清除算法数据",a.undoToken&&t!=="clear"?{actionLabel:"撤销",onAction:()=>{s(a.undoToken)}}:{}),x()}catch(a){w(String(a?.message||a))}finally{n.busy=!1}}};return t==="todo"?C.localPrefs.confirmTodoReset?Se("重置待办数据","将把此卡待办排程按新卡重新计算，保留优先度、待办历史和复习进度。","重置待办",!1,s):void s():t==="review"?Se("重置复习进度","将把此检测卡的 FSRS 状态归零为新卡，保留历史评分记录与待办状态。","重置复习",!1,s):Se("清除算法数据（不可逆）","将永久删除此卡的复习与待办历史记录、清空 leech 标签、重置两套排程并将优先度恢复默认值。此操作不可撤销。","确认永久清除",!0,s)}function Qe(e){return[...new Set(String(e||"").trim().split(/\s+/).filter(Boolean))]}async function hr(e){let t=n[e];if(!t)return;let r=[];try{if(v.allTags){let a=await v.allTags();r=Array.isArray(a?.tags)?a.tags.map(o=>o.name):[]}}catch{r=[]}let s=Qe(t.tagsText).filter(a=>a!=="hold"&&a!=="buried"),i=[...new Set([...s,...r])];n.tagPicker={targetKey:e,query:"",all:i,selected:new Set(s)},q(),requestAnimationFrame(()=>document.getElementById("tag-picker-search")?.focus())}async function Mn(e,t={}){if(!e){n.splitCard=null,n.splitCardId=null,n.splitCardLoading=!1,t.keepStack||(n.splitCardStack=[]);return}if(n.splitCard?.id===e&&!n.splitCardLoading)return;!t.keepStack&&!t.fromBack&&(n.splitCardStack=[]),n.splitCardId=e,n.splitCardLoading=!0,n.splitOverflowOpen=!1;let r=setTimeout(()=>{n.splitCardId===e&&n.splitCardLoading&&!Nn(e)&&x()},60);try{let{card:s}=await v.cardDetail(e);if(clearTimeout(r),n.splitCardId!==e)return;n.splitCard=s,n.splitCardLoading=!1,Nn(e)||x()}catch{if(clearTimeout(r),n.splitCardId!==e)return;n.splitCardLoading=!1,n.splitCard=null,Nn(null)||x()}}function tr(){return ie()?Lc():null}function Lc(){if(n.screen==="todo"){let e=n.selectedTodoId;return e&&(n.todoData?.cards||[]).some(t=>t.id===e)?e:null}if(n.screen==="decks"){let e=n.selectedDeckId;return e&&(n.deckData?.cards||[]).some(t=>t.id===e)?e:null}if(n.screen==="system"){let e=n.selectedSystemId;return e&&(n.systemData?.cards||[]).some(t=>t.id===e)?e:null}return null}async function ze(e=!1){if(!ie())return;let t=tr();if(t){await Mn(t);return}let r=!!(n.splitCard||n.splitCardId||n.splitCardLoading);n.splitCard=null,n.splitCardId=null,n.splitCardLoading=!1,!(e&&!r&&k.querySelector?.(".split-summary"))&&(dc(n.screen,n[re().selection])||x())}function Xt(e){e?.id&&(n.viewOverflowOpen=!1,n.todoOverflowOpen=!1,n.prioritySheet={cardId:e.id,cardTitle:e.title||"",priority:typeof e.priority=="number"?e.priority:e.info?.todo?.priority??5},q())}async function Nl(e,t){if(!(!v.setCardPriority||n.busy)){n.busy=!0;try{let r=await v.setCardPriority(e,{priority:t});n.cardView?.id===e&&(n.cardView=r.card),n.splitCard?.id===e&&(n.splitCard=r.card),n.todoSnapshot?.item?.id===e&&(n.todoSnapshot.item.priority=t),n.prioritySheet=null,await Ks(),w(t===0?"优先度已设为 0（未设置）":`优先度已设为 P${t}`),x()}catch(r){w(String(r?.message||r))}finally{n.busy=!1}}}async function Bl(){n.drawerOpen=!1,q();try{n.libraries?.activeId||await le();let e=await v.openDiary({});n.screen="todo",n.todoData=await v.todoTree(),e.folderId&&n.collapsedTodoFolders.delete(e.folderId),e.card?.id&&(n.selectedTodoId=e.card.id,n.revealNodeId=e.card.id,ie()&&(n.splitCard=e.card,n.splitCardId=e.card.id)),x(),e.card&&(e.created?Re(e.card):ie()||ye(e.card.id)),w(e.created?`已新建今日日记 ${e.card?.title||""}`:`已打开今日日记 ${e.card?.title||""}`)}catch(e){w(String(e?.message||e))}}async function Et(e,t,r,s){C.zoneRequest++,C.zoneFocus=null,n.libraries.activeId=e,n.libraries.unavailable=!1,Array.isArray(s)&&(n.libraries.items=s),n.todoData=r||await v.todoTree();let[i,a]=await Promise.allSettled([v.decks(),v.systemTree()]);i.status==="fulfilled"&&i.value&&(n.deckData=i.value),a.status==="fulfilled"&&a.value&&(n.systemData=a.value),n.collapsedTodoFolders=new Set,n.collapsedDecks=new Set,n.collapsedSystemFolders=new Set,n.selectedTodoId=null,n.selectedDeckId="__all__",n.selectedDeckTitle="全部牌组",n.selectedSystemId=null,n.splitCard=null,n.splitCardId=null,n.studySettings=null,n.sync=null,n.syncNewPeerName="",n.syncNewPeerAddr="",n.syncFullConfirm=!1,n.snapshot=null,n.todoSnapshot=null,n.cardView=null,n.cardEdit=null,n.screen="todo",n.librarySheetOpen=!1,w("已切换到 "+(t||"资料库")),x()}function va(e){if(!e||typeof e.querySelector!="function")return;let t=[];if(C.localPrefs.audioAutoplay&&t.push("audio.card-media, audio.card-audio-el"),C.localPrefs.videoAutoplay&&t.push("video.card-media, video.card-video-thumb"),!t.length)return;let r=e.querySelector(t.join(", "));if(r&&typeof r.play=="function")try{r.play().catch(()=>{})}catch{}}pe.loadDecks=Xu;function tp(e){let t=e.getAttribute("data-asset-kind")||(e.tagName==="IMG"?"image":"file"),r=e.getAttribute("data-asset-token")||"",s=e.getAttribute("data-asset-id")||"",i=e.getAttribute("data-asset-width")||e.getAttribute("width")||"",a=e.getAttribute("data-asset-name")||e.getAttribute("alt")||"附件",o=null;n.cardView?o=n.cardView:n.screen==="review"&&n.snapshot?.card?o=n.snapshot.card:n.screen==="todo-study"&&n.todoSnapshot?.item?o=n.todoSnapshot.item:n.splitCard&&(o=n.splitCard);let l=!!e.closest('.review-answer, .card-view-answer, .split-card-answer, [data-section="answer"]');return{el:e,img:e,kind:t,token:r,assetId:s,width:Number(i)||0,name:a,card:o,inAnswer:l}}async function Zs(e,t,r=null){if(!e?.card?.id||!e.token)return r&&window.CardImages?.releaseDraft?.(r),w("当前页面不支持直接修改附件");try{let s=await v.card(e.card.id),i=s?.card||s;if(!i)throw new Error("无法读取卡片");let a=String(i.content||""),o=String(i.answer||""),l=u=>{let b=u.indexOf(e.token);return b<0?{hit:!1,text:u}:{hit:!0,text:u.slice(0,b)+t+u.slice(b+e.token.length)}},c=!1;if(e.inAnswer){let u=l(o);u.hit&&(o=u.text,c=!0)}if(!c){let u=l(a);u.hit&&(a=u.text,c=!0)}if(!c&&!e.inAnswer){let u=l(o);u.hit&&(o=u.text,c=!0)}if(!c)throw new Error("未在卡片中找到该附件引用");let d=await v.saveCard(i.id,{title:i.title||"",content:a,answer:i.kind==="cloze"?o:"",sessionId:n.screen==="review"?n.snapshot?.sessionId:void 0});d.snapshot&&(n.snapshot=d.snapshot),n.cardView?.id===i.id&&(n.cardView=d.card),n.splitCard?.id===i.id&&(n.splitCard=d.card),n.screen==="todo-study"&&n.todoSnapshot?.item?.id===i.id&&Object.assign(n.todoSnapshot.item,{title:d.card.title,content:d.card.content,contentHtml:d.card.contentHtml}),x(),w(t?"已更新附件":"已移除附件引用")}catch(s){r&&window.CardImages?.releaseDraft?.(r),w(s?.message||"更新附件失败")}}function Cc(e){document.getElementById("kn-img-lightbox")?.remove();let t=e.getAttribute("data-asset-id")||"",r=t?"https://card-images.invalid/"+t:e.querySelector("video")?.src||"",s=e.getAttribute("data-asset-name")||"视频",i=document.createElement("div");i.id="kn-img-lightbox",i.className="img-lightbox",i.innerHTML=`
+    <div class="img-lightbox-top">
+<span class="img-lightbox-title">${m(s)}</span>
+<button type="button" class="img-lightbox-close" aria-label="关闭视频">✕</button>
+</div>
+<div class="img-lightbox-stage">
+      <video class="img-lightbox-video" src="${m(r)}" controls autoplay playsinline></video>
+</div>`,document.body.append(i);let a=i.querySelector("video"),o=()=>{try{a.pause()}catch{}i.remove()};i.querySelector(".img-lightbox-close").onclick=o,i.querySelector(".img-lightbox-stage").onclick=l=>{l.target===l.currentTarget&&o()}}function np(e){let t=e.querySelector("audio.card-audio-el"),r=e.querySelector(".card-audio-play");if(t){if(e.classList.contains("is-expanded"))if(t.paused){let s=t.play?.();s&&typeof s.catch=="function"&&s.catch(()=>{}),r&&(r.textContent="❚❚")}else t.pause(),r&&(r.textContent="▶");else{e.classList.add("is-expanded"),t.controls=!0;let s=t.play?.();s&&typeof s.catch=="function"&&s.catch(()=>{}),r&&(r.textContent="❚❚")}t.dataset.knBound||(t.dataset.knBound="1",t.addEventListener("play",()=>{r&&(r.textContent="❚❚")}),t.addEventListener("pause",()=>{r&&(r.textContent="▶")}),t.addEventListener("ended",()=>{r&&(r.textContent="▶")}))}}function As(e,t){document.getElementById("kn-img-lightbox")?.remove();let r=e.currentSrc||e.src,s=t||e.getAttribute("data-asset-name")||e.getAttribute("alt")||"图片",i=document.createElement("div");i.id="kn-img-lightbox",i.className="img-lightbox",i.innerHTML=`
+    <div class="img-lightbox-top">
+<span class="img-lightbox-title">${m(s)}</span>
+<span class="img-lightbox-dim"></span>
+<button type="button" class="img-lightbox-close" aria-label="关闭预览">✕</button>
+</div>
+<div class="img-lightbox-stage">
+      <img class="img-lightbox-img" src="${m(r)}" alt="${m(s)}" draggable="false">
+</div>
+<div class="img-lightbox-hint">双指缩放 · 双击放大/还原</div>`,document.body.append(i);let a=i.querySelector(".img-lightbox-stage"),o=i.querySelector(".img-lightbox-img"),l=i.querySelector(".img-lightbox-dim"),c=()=>{o.naturalWidth&&o.naturalHeight&&(l.textContent=`${o.naturalWidth} × ${o.naturalHeight}`)};o.complete?c():o.onload=c;let d=1,u=0,b=0,f=0,g=0,$=1,I=0,T=0,p=0,y=0,h=!1,S=()=>{d<=1.01&&(d=1,u=0,b=0),o.style.transform=`translate3d(${u}px, ${b}px, 0) scale(${d})`};a.addEventListener("touchstart",E=>{if(E.touches.length===2){E.preventDefault(),h=!1;let L=E.touches[0].clientX-E.touches[1].clientX,M=E.touches[0].clientY-E.touches[1].clientY;g=Math.hypot(L,M)||1,$=d}else if(E.touches.length===1){let L=Date.now();if(L-f<280){E.preventDefault(),d=d>1.2?1:2.5,u=0,b=0,S(),f=0;return}f=L,d>1.05&&(h=!0,I=E.touches[0].clientX,T=E.touches[0].clientY,p=u,y=b)}},{passive:!1}),a.addEventListener("touchmove",E=>{if(E.touches.length===2){E.preventDefault();let L=E.touches[0].clientX-E.touches[1].clientX,M=E.touches[0].clientY-E.touches[1].clientY,P=Math.hypot(L,M)||1;d=Math.max(1,Math.min(5,$*(P/g))),S()}else E.touches.length===1&&h&&d>1.05&&(E.preventDefault(),u=p+(E.touches[0].clientX-I),b=y+(E.touches[0].clientY-T),S())},{passive:!1}),a.addEventListener("touchend",()=>{h=!1}),a.addEventListener("click",E=>{E.target===a&&d<=1.05&&i.remove()}),o.addEventListener("dblclick",()=>{d=d>1.2?1:2.5,u=0,b=0,S()}),i.querySelector(".img-lightbox-close").onclick=()=>i.remove()}function Tc(e){let t=tp(e);if(!t.card||!t.token){t.kind==="image"?As(e):t.kind==="video"&&Cc(e);return}document.getElementById("kn-img-action-sheet")?.remove();let r=t.kind==="image"?"编辑图片":t.kind==="video"?"编辑视频":t.kind==="audio"?"编辑音频":"编辑附件",s=document.createElement("div");s.id="kn-img-action-sheet",s.className="img-action-backdrop",s.innerHTML=`
+    <div class="img-action-sheet" role="dialog" aria-label="附件操作">
+<div class="img-action-title">${m(t.name)}</div>
+      ${Te(C.localPrefs.menuLayouts,`asset.${t.kind}`,[{action:"edit",label:r},{action:"replace",label:"更换附件"}]).map(o=>`<button type="button" class="img-action-btn" data-img-act="${o.action}">${o.label}</button>`).join("")}
+      <button type="button" class="img-action-btn is-cancel" data-img-act="cancel">取消</button>
+</div>`,document.body.append(s),s.onclick=o=>{o.target===s&&s.remove()},s.querySelector('[data-img-act="cancel"]').onclick=()=>s.remove();let i=s.querySelector('[data-img-act="edit"]');i&&(i.onclick=()=>{s.remove(),rp(t)});let a=s.querySelector('[data-img-act="replace"]');a&&(a.onclick=()=>{if(s.remove(),!window.CardImages?.pick)return w("当前环境不支持选择本地附件");if(C.pendingAttachment)return w("正在选择附件");let o=String(Date.now());C.pendingAttachment={mode:"replace-asset",token:o,ctx:t,width:t.width,name:t.name};try{window.CardImages.pick(o)}catch{window.cardImageResult(o,"error")}})}function rp(e){document.getElementById("kn-img-live-editor")?.remove();let t=e.el,r=e.kind==="image"||e.kind==="video",s=t.style.width,i=t.getAttribute("width"),a=Math.round(t.getBoundingClientRect().width)||360,o=r&&e.width||0,l=e.name||"",c=e.kind==="image"?"编辑图片（实时预览）":e.kind==="video"?"编辑视频（实时预览）":e.kind==="audio"?"编辑音频":"编辑附件";t.classList.add("is-live-editing");try{t.scrollIntoView({behavior:"smooth",block:"center"})}catch{}let d=document.createElement("div");d.id="kn-img-live-editor",d.className="img-live-editor";let u=o||Math.min(1400,Math.max(120,a));d.innerHTML=`
+    <div class="img-live-head">
+      <strong>${c}</strong>
+      ${r?`<span class="img-live-readout">${o?o+" px":"满宽（自动）"}</span>`:""}
+    </div>
+    ${r?`
+    <div class="img-live-presets">
+<button type="button" class="img-preset-btn${o===240?" active":""}" data-w="240">小</button>
+<button type="button" class="img-preset-btn${o===400?" active":""}" data-w="400">中</button>
+<button type="button" class="img-preset-btn${o===640?" active":""}" data-w="640">大</button>
+<button type="button" class="img-preset-btn${o?"":" active"}" data-w="0">满宽</button>
+</div>
+<div class="img-live-slider-row">
+<span>宽度</span>
+      <input type="range" class="img-live-slider" min="120" max="1400" step="10" value="${u}">
+</div>`:""}
+    <div class="img-live-name-row">
+      <input type="text" class="text-input img-live-name" value="${m(l)}" placeholder="附件显示名称">
+<button type="button" class="btn-flat danger" data-img-remove>移除引用</button>
+</div>
+<div class="img-live-footer">
+<button type="button" class="btn-flat" data-img-cancel>取消</button>
+<button type="button" class="lib-create-btn" data-img-save>保存</button>
+</div>`,document.body.append(d);let b=d.querySelector(".img-live-readout"),f=d.querySelector(".img-live-slider"),g=d.querySelector(".img-live-name"),$=[...d.querySelectorAll(".img-preset-btn")],I=p=>{r&&(o=Number(p)||0,o>0?(t.style.width=o+"px",t.style.maxWidth="100%",e.kind==="image"&&(t.style.height="auto"),b&&(b.textContent=o+" px"),f&&(f.value=String(Math.min(1400,Math.max(120,o))))):(t.style.width="",t.removeAttribute("width"),b&&(b.textContent="满宽（自动）")),$.forEach(y=>y.classList.toggle("active",Number(y.getAttribute("data-w"))===o)))};r&&($.forEach(p=>{p.onclick=()=>I(Number(p.getAttribute("data-w")))}),f&&(f.oninput=()=>I(Number(f.value))));let T=()=>{t.classList.remove("is-live-editing"),r&&(t.style.width=s,i?t.setAttribute("width",i):t.removeAttribute("width")),d.remove()};d.querySelector("[data-img-cancel]").onclick=T,d.querySelector("[data-img-save]").onclick=()=>{t.classList.remove("is-live-editing");let p=(g.value||"").trim(),y=xa(e.assetId,r?o:0,p||e.name);d.remove(),Zs(e,y)},d.querySelector("[data-img-remove]").onclick=()=>{T(),Se("移除附件引用？","仅从当前卡片移除该附件引用，原件仍保留在资料库中。","移除",!0,()=>{Zs(e,"")})}}function $a(){if(typeof document<"u"&&typeof document.addEventListener=="function"){let e="[data-asset-token]",t=null,r=!1,s=0,i=0,a=null;document.addEventListener("touchstart",o=>{let l=o.target?.closest?.(e);!l||o.touches.length!==1||(a=l,r=!1,s=o.touches[0].clientX,i=o.touches[0].clientY,clearTimeout(t),t=setTimeout(()=>{r=!0,t=null,Tc(l)},450))},{passive:!0}),document.addEventListener("touchmove",o=>{!t||!o.touches.length||Math.hypot(o.touches[0].clientX-s,o.touches[0].clientY-i)>10&&(clearTimeout(t),t=null)},{passive:!0}),document.addEventListener("touchend",()=>{clearTimeout(t),t=null},{passive:!0}),document.addEventListener("contextmenu",o=>{let l=o.target?.closest?.(e);l&&(o.preventDefault(),Tc(l))}),document.addEventListener("click",o=>{let l=o.target?.closest?.(e);if(!l)return;if(r&&a===l){r=!1,a=null,o.preventDefault();return}let c=l.getAttribute("data-asset-kind")||(l.tagName==="IMG"?"image":"file");if(c==="image")o.preventDefault(),As(l);else if(c==="video")o.preventDefault(),Cc(l);else if(c==="audio"){if(o.target?.tagName==="AUDIO")return;o.preventDefault(),np(l)}})}}var k=document.getElementById("app"),A=document.getElementById("overlay-root"),Ct=document.getElementById("toast"),de=document.body.dataset.env==="android";function ip(){let e=document.body.dataset.theme==="dark"?"dark":"light";document.documentElement?.dataset&&(document.documentElement.dataset.theme=e);try{window.KasaneriNative?.setTheme?.(e)}catch{}}var Ea=null;function ap(e,t={}){let{actionLabel:r="",onAction:s=null,duration:i=0}=t;clearTimeout(Ea),Ct.textContent="";let a=document.createElement("span");if(a.className="toast-text",a.textContent=e,Ct.appendChild(a),r&&s){Ct.classList.add("has-action");let o=document.createElement("button");o.type="button",o.className="toast-action",o.textContent=r,o.addEventListener("click",()=>{clearTimeout(Ea),Ct.hidden=!0,s()}),Ct.appendChild(o)}else Ct.classList.remove("has-action");Ct.hidden=!1,Ea=setTimeout(()=>{Ct.hidden=!0},i||(r?6e3:2200))}var ns="kn.lastScreen.v1",Ac=new Set(["todo","decks","system","overview","browse","sync","settings"]),Mc="kn.localPrefs.v1",op={theme:"dark",darkGradeStyle:"s3",fontSize:16,letterSpacing:0,treeZoomMax:100,treeZoomMin:50,fontFamily:"",customCss:"",diaryFolderId:"",audioAutoplay:!0,videoAutoplay:!0,confirmDelete:!1,confirmZoneDelete:!0,confirmTodoReset:!0,showHardRating:!0,showEasyRating:!0};function lp(){let e={...op};if(typeof localStorage>"u")return e;let t=!1;try{let o=JSON.parse(localStorage.getItem(Mc)||"null");o&&typeof o=="object"&&!Array.isArray(o)&&(t=Object.prototype.hasOwnProperty.call(o,"videoAutoplay"),Object.assign(e,o))}catch{}["light","system"].includes(e.theme)||(e.theme="dark"),e.darkGradeStyle=Un(e.darkGradeStyle);let r=Number(e.fontSize);e.fontSize=Number.isFinite(r)?Math.min(48,Math.max(10,Math.round(r))):16;let s=Number(e.letterSpacing);e.letterSpacing=Number.isFinite(s)?Math.min(10,Math.max(-1,s)):0;let i=Number(e.treeZoomMax);e.treeZoomMax=Number.isFinite(i)?Math.min(120,Math.max(60,Math.round(i))):100;let a=Number(e.treeZoomMin);return e.treeZoomMin=Number.isFinite(a)?Math.min(e.treeZoomMax,Math.max(35,Math.round(a))):50,e.fontFamily=typeof e.fontFamily=="string"?e.fontFamily.slice(0,160):"",e.customCss=typeof e.customCss=="string"?e.customCss.slice(0,2e4):"",e.diaryFolderId="",e.showHardRating=e.showHardRating!==!1,e.showEasyRating=e.showEasyRating!==!1,e.audioAutoplay=t?e.audioAutoplay!==!1:!0,e.videoAutoplay=e.videoAutoplay!==!1,e.confirmDelete=!!e.confirmDelete,e.confirmZoneDelete=e.confirmZoneDelete!==!1,e.confirmTodoReset=e.confirmTodoReset!==!1,e}C.localPrefs=lp();var Si=window.matchMedia?.("(prefers-color-scheme: light)");function Pc(){let e=n.libraries?.activeId;try{return e&&localStorage.getItem("kn.diaryFolder.v1."+e)||""}catch{return""}}function ge(e){if(C.localPrefs={...C.localPrefs,...e},e&&("treeZoomMax"in e||"treeZoomMin"in e)&&(C.localPrefs.treeZoomMax=Math.min(120,Math.max(60,Math.round(Number(C.localPrefs.treeZoomMax)||100))),C.localPrefs.treeZoomMin=Math.min(C.localPrefs.treeZoomMax,Math.max(35,Math.round(Number(C.localPrefs.treeZoomMin)||50))),n.treeZoom=null),typeof localStorage<"u")try{let{diaryFolderId:t,...r}=C.localPrefs,s=n.libraries?.activeId;s&&"diaryFolderId"in e&&(t?localStorage.setItem("kn.diaryFolder.v1."+s,t):localStorage.removeItem("kn.diaryFolder.v1."+s)),localStorage.setItem(Mc,JSON.stringify(r))}catch{w("本机设置未能保存。")}yn()}function yn(){try{if(document.body?.dataset){let r=C.localPrefs.theme==="system"?window.KasaneriAppearance?.isLight()??Si?.matches:C.localPrefs.theme==="light";document.body.dataset.theme=r?"light":"dark",document.body.dataset.gradeStyle=Un(C.localPrefs.darkGradeStyle)}let e=document.documentElement?.style||document.body?.style;if(e?.setProperty&&(e.setProperty("--card-font-size",`${C.localPrefs.fontSize}px`),e.setProperty("--card-letter-spacing",`${C.localPrefs.letterSpacing}px`),e.setProperty("--card-font-family",C.localPrefs.fontFamily||"")),document.head&&typeof document.getElementById=="function"&&typeof document.createElement=="function"){let r=document.getElementById("kn-custom-css");C.localPrefs.customCss?(r||(r=document.createElement("style"),r.id="kn-custom-css",document.head.appendChild(r)),r.textContent=C.localPrefs.customCss):r&&(r.textContent="")}let t=typeof document.getElementById=="function"?document.getElementById("btn-dev-theme"):null;t&&(t.textContent=document.body.dataset.theme==="light"?"深色模式":"浅色模式"),ip()}catch{}}function ya(){if(!(typeof localStorage>"u"||!Ac.has(n.screen)))try{let e={screen:n.screen,libraryId:n.libraries?.activeId||"",deckId:n.selectedDeckId||"__all__",deckTitle:n.selectedDeckTitle||"全部牌组"};localStorage.setItem(ns,JSON.stringify(e))}catch{}}function fn(){if(typeof localStorage>"u")return{screen:"todo"};try{let e=JSON.parse(localStorage.getItem(ns)||"null");if(!e||!Ac.has(e.screen))return{screen:"todo"};let t=n.libraries?.activeId||"";if(e.libraryId&&t&&e.libraryId!==t)return{screen:"todo"};if(e.screen==="overview"){let r=e.deckId||"__all__",s=n.deckData?.decks||[];return r!=="__all__"&&!s.some(i=>i.id===r)?{screen:"todo"}:{screen:"overview",deckId:r,deckTitle:e.deckTitle||"全部牌组"}}return{screen:e.screen}}catch{return{screen:"todo"}}}var n={screen:"todo",deckData:{totals:{new:0,learning:0,review:0,total:0},decks:[]},collapsedDecks:new Set,todoData:{totals:{due:0,total:0,folders:0},folders:[],cards:[]},collapsedTodoFolders:new Set,todoSnapshot:null,todoFolderId:"__all__",selectedTodoId:null,selectedSystemId:null,systemRowLimit:300,librarySheetOpen:!1,libraryMenuOpen:!1,libraryTab:"list",selectedLibraryId:"",libraries:{activeId:"",items:[]},todoRowLimit:300,zoneMenuOpen:!1,systemData:{totals:{folders:0,cards:0},containers:[],cards:[]},collapsedSystemFolders:new Set,selectedDeckId:"__all__",selectedDeckTitle:"全部牌组",reviewReturnScreen:"decks",browseScope:"todo",browseContainerId:"__all__",browseDeckId:"__all__",browseReturnScreen:"decks",browseCards:[],browseTotal:0,browseHasMore:!1,browseNextCursor:null,browseLoadingMore:!1,browseServerFiltered:!1,browseError:"",browseSearchOpen:!1,browseQuery:"",browseCol1:"title",browseCol2:"due",browseSort:"default",browseFilter:"all",browseFilterState:{statuses:[],kinds:[],tags:[],tagMode:"and"},browsePopup:null,browseSelectMode:!1,browseSelected:new Set,browseSelectAll:!1,browseExcluded:new Set,browseSelectionKey:"",browseCollectProgress:"",browsePendingIds:null,browseBatchBusy:!1,sync:null,syncFullConfirm:!1,syncModal:null,syncPassVisible:!1,syncPeerProbe:{},syncLanState:"idle",syncLanPeers:[],syncExpanded:{lib:!0,local:!0,peers:{}},syncNewPeerName:"",syncNewPeerAddr:"",settingsTab:"appearance",settingsReturnScreen:"todo",syncReturnScreen:"todo",studySettings:null,studySettingsDefaults:null,studySettingsLoading:!1,studySettingsError:"",splitCard:null,splitCardId:null,splitCardLoading:!1,splitCardStack:[],splitOverflowOpen:!1,splitLeftPercent:(()=>{try{let e=Number(localStorage.getItem("kn.splitLeftPercent.v1"));if(Number.isFinite(e)&&e>=20&&e<=68)return e}catch{}return 34})(),splitLastLandscape:!1,snapshot:null,answerShown:!1,busy:!1,treeZoom:null,memZoom:1,drawerOpen:!1,overflowOpen:!1,todoOverflowOpen:!1,viewOverflowOpen:!1,editOverflowOpen:!1,memorySheet:null,outlineSheet:null,againSheet:null,createPlan:null,createSheet:null,movePlan:null,memAddPlan:null,zoneNodeMenu:null,treeBlankMenu:null,renameSheet:null,revealNodeId:null,childSheet:null,removeSheet:null,cardView:null,cardViewStack:[],highlightFilters:(()=>{let e={topic:!0,extract:!0,cloze:!0,related:!0,prerequisite:!0,readingPoint:!0};try{let t=JSON.parse(localStorage.getItem("kn.highlightFilters.v1")||"null");if(t&&typeof t=="object")for(let r of Object.keys(e))typeof t[r]=="boolean"&&(e[r]=t[r])}catch{}return e})(),hlFilterOpen:!1,highlightJumpMode:!1,hlDisambigSheet:null,linkHighlightPlan:null,linkHighlightSelect:null,triageSession:null,triageRecent:{review:[],system:[]},summaryView:null,cardNodeMenu:null,cardEdit:null,cardInfoSheet:null,dueSheet:null,prioritySheet:null,tagPicker:null,pinnedCreate:Pa()};function m(e){return String(e??"").replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;").replaceAll('"',"&quot;")}function et(e){return e==="topic"?"主题":e==="material"?"提取":"检测"}function Va(e){let t=Number(e?.new??e?.newCount??0),r=Number(e?.learning??e?.learningCount??0),s=Number(e?.review??e?.reviewCount??0);return`
+    <span class="anki-counts">
+<span class="${t?"c-new":"c-zero"}">${t}</span>
+<span class="${r?"c-learn":"c-zero"}">${r}</span>
+<span class="${s?"c-rev":"c-zero"}">${s}</span>
+</span>
+  `}function ie(){if(typeof window>"u")return!1;let e=Number(window.innerWidth||0),t=Number(window.innerHeight||0);return e>=840&&e>t}function vr(e,t,r=n.cardEdit){let s=document.getElementById("format-bar");if(!e||!s||!r)return;let i="kasaneri.markdown-tools",a=[];try{let S=JSON.parse(localStorage.getItem(i));Array.isArray(S)&&(a=S.filter(E=>Array.isArray(E)&&E.length===3&&E.every(L=>typeof L=="string")).slice(0,12))}catch{}let o=s.querySelector(".format-buttons"),l=s.querySelector(".format-options"),c=[e,t].filter(Boolean),d=r.activeField==="answer"&&t?t:e,u=[["bold","粗体","<b>B</b>","**","**"],["italic","斜体","<i>I</i>","*","*"],["strike","删除线","<s>S</s>","~~","~~"],["heading","标题","H"],["list","列表与引用","☷"],["code","行内代码","&lt;/&gt;","`","`"],["math","公式","∑","$","$"],["rule","分隔线","―"]];function b(){o.innerHTML=u.map(([S,E,L])=>'<button type="button" data-format="'+S+'" aria-label="'+E+'" title="'+E+'">'+L+"</button>").join("")+a.map(([S],E)=>'<button type="button" data-custom="'+E+'" title="长按编辑">'+m(S)+"</button>").join("")+'<button type="button" data-format="add" aria-label="自定义按钮">'+O("plus",18)+"</button>"}function f(){l.hidden=!0,l.replaceChildren()}function g(){return d.hidden&&(d=c.find(S=>!S.hidden)||e),d}function $(S,E,L=!1){f();let M=g();if(M.hidden)return;let P=M.value,H=M.selectionStart,N=M.selectionEnd,F=H===N,j,z;if(L){H=H?P.lastIndexOf(`
+`,H-1)+1:0;let B=P.indexOf(`
+`,N>H&&P[N-1]===`
+`?N-1:N);N=B===-1?P.length:B;let K=P.slice(H,N).split(`
+`),J=S&&K.every(W=>W.startsWith(S));j=K.map(W=>(J?"":S)+W.replace(/^(?:#{1,6} |- \[[ xX]\] |[-*+] |\d+\. |> )/,"")).join(`
+`),z=Math.max(H,M.selectionStart+j.length-(N-H))}else j=S+P.slice(H,N)+E,z=H+S.length;M.focus({preventScroll:!0}),M.setSelectionRange(H,N),document.execCommand("insertText",!1,j)||(M.setRangeText(j,H,N,"end"),M.dispatchEvent(new Event("input",{bubbles:!0}))),M.setSelectionRange(F?z:H,F?z:H+j.length)}function I(S,E){if(!l.hidden&&l.dataset.type===S)return f();l.dataset.type=S,l.replaceChildren();for(let[L,M,P,H]of E){let N=document.createElement("button");N.type="button",N.textContent=L,N.onclick=()=>$(M,P,H),l.append(N)}l.hidden=!1}function T(S){if(f(),S<0&&a.length>=12)return w("最多 12 个按钮，长按已有按钮可修改");let E=document.createElement("dialog");E.id="format-dialog",E.innerHTML="<form><strong>自定义格式按钮</strong>"+["按钮名称","选区前","选区后"].map((P,H)=>"<label>"+P+'<input class="text-input" maxlength="'+(H?120:8)+'"></label>').join("")+"<div>"+(S>=0?'<button type="button" data-remove>移除</button>':"")+'<button type="button" data-cancel>取消</button><button type="submit">保存</button></div></form>';let L=[...E.querySelectorAll("input")];L.forEach((P,H)=>P.value=a[S]?.[H]||"");function M(P){try{localStorage.setItem(i,JSON.stringify(P))}catch{return w("无法保存工具栏设置")}a=P,b(),E.close(),o.scrollLeft=o.scrollWidth}E.querySelector("[data-cancel]").onclick=()=>E.close(),E.querySelector("[data-remove]")?.addEventListener("click",()=>M(a.filter((P,H)=>H!==S))),E.querySelector("form").onsubmit=P=>{P.preventDefault();let H=L.map(F=>F.value);if(H[0]=H[0].trim(),!H[0]||!(H[1]||H[2])){let F=H[0]?L[1]:L[0];F.setCustomValidity("请填写名称和至少一侧标记"),F.reportValidity();return}let N=a.slice();N[S<0?N.length:S]=H,M(N)},E.oninput=()=>L.forEach(P=>P.setCustomValidity("")),E.onclose=()=>E.remove(),A.append(E),E.showModal()}for(let S of c){S.addEventListener("focus",()=>{d=S,s.hidden=!1}),S.addEventListener("input",f);let E=document.querySelector('[aria-controls="'+S.id+'"]');if(window.CardImages?.pick){let L=document.createElement("button");L.type="button",L.className="image-picker",L.setAttribute("aria-label",S===e?"正文添加附件":"答案添加附件"),L.innerHTML='<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M21 11 12 20a6 6 0 0 1-8.5-8.5L13 2a4 4 0 0 1 5.7 5.7L9 17.4a2 2 0 0 1-2.8-2.8L15 5.8"/></svg>',L.onclick=()=>cp(S,E,r),E.before(L)}E.onclick=()=>{f(),S.hidden=!S.hidden,E.setAttribute("aria-expanded",String(!S.hidden)),s.hidden=c.every(L=>L.hidden)}}for(let S of["edit-title","edit-tags"])document.getElementById(S)?.addEventListener("focus",()=>{f(),s.hidden=!0});s.onmousedown=S=>S.preventDefault();let p,y;function h(){clearTimeout(p)}o.onpointerdown=S=>{y=null;let E=S.target?.closest('[data-custom],[data-format="math"]');E&&(p=setTimeout(()=>{y=E,E.dataset.custom!=null?T(Number(E.dataset.custom)):I("math",[["行内公式","$","$"],["独立公式",`
+$$
+`,`
+$$
+`]])},550))},o.onpointerup=o.onpointercancel=o.onscroll=h,o.oncontextmenu=S=>S.preventDefault(),o.onclick=S=>{let E=S.target?.closest("button");if(!E||y===E)return;if(E.dataset.custom!=null){let[,P,H]=a[Number(E.dataset.custom)];return $(P,H)}let L=E.dataset.format;if(L==="add")return T(-1);if(L==="heading")return I(L,[["正文","","",!0],...[1,2,3,4,5,6].map(P=>["H"+P,"#".repeat(P)+" ","",!0])]);if(L==="list")return I(L,[["无序","- ","",!0],["有序","1. ","",!0],["引用","> ","",!0],["任务","- [ ] ","",!0]]);if(L==="rule")return $(`
 
-  overlayRoot.innerHTML = parts.join('');
-  bindOverlayEvents();
-  bindEditorPaths();
-}
+---
 
-// 浮层交互绑定：关闭、库切换、抽屉项、筛选弹层、记忆树与编辑页操作
-
-// 旧版 WebView 没有 field-sizing。只在宽度改变或内容变化时重算高度。
-let editSizeObserver;
-function fitEditFields(fields) {
-  editSizeObserver?.disconnect();
-  if (!fields.length || CSS.supports('field-sizing', 'content')) return;
-  const widths = new WeakMap();
-  function fit(field) {
-    const area = field.closest('.scroll-area');
-    const top = area.scrollTop;
-    field.style.height = 'auto';
-    field.style.height = (field.scrollHeight + field.offsetHeight - field.clientHeight) + 'px';
-    area.scrollTop = top;
-  }
-  editSizeObserver = new ResizeObserver(entries => {
-    for (const { target, contentRect } of entries) {
-      if (widths.get(target) === contentRect.width) continue;
-      widths.set(target, contentRect.width);
-      fit(target);
-    }
-  });
-  for (const field of fields) {
-    fit(field);
-    field.addEventListener('input', () => fit(field));
-    editSizeObserver.observe(field);
-  }
-}
-
-function bindOverlayEvents() {
-  overlayRoot.querySelectorAll('[data-close-overlay]').forEach((el) => {
-    el.addEventListener('click', () => {
-      const target = el.getAttribute('data-close-overlay');
-      if (target === 'createPlan') state.createPlan = null;
-      if (target === 'drawer') state.drawerOpen = false;
-      if (target === 'browsePopup') state.browsePopup = null;
-      if (target === 'overflow') state.overflowOpen = false;
-      if (target === 'viewOverflow') state.viewOverflowOpen = false;
-      if (target === 'editOverflow') state.editOverflowOpen = false;
-      if (target === 'again') state.againSheet = null;
-      if (target === 'memory') state.memorySheet = null;
-      if (target === 'library') state.librarySheetOpen = false;
-      if (target === 'createSheet' || target === 'cardEdit') return closeDraft(target);
-      if (target === 'zoneNodeMenu') state.zoneNodeMenu = null;
-      if (target === 'renameSheet') state.renameSheet = null;
-      if (target === 'childSheet') state.childSheet = null;
-      if (target === 'removeSheet') state.removeSheet = null;
-      if (target === 'cardView') { state.cardView = null; state.viewOverflowOpen = false; }
-      renderOverlays();
-    });
-  });
-
-  overlayRoot.querySelector('#btn-library-switch')?.addEventListener('click', () => {
-    state.librarySheetOpen = true;
-    void loadLibraries();
-    renderOverlays();
-  });
-
-  overlayRoot.querySelectorAll('[data-library-id]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      const id = btn.getAttribute('data-library-id');
-      if (!id || id === state.libraries.activeId) {
-        state.librarySheetOpen = false;
-        renderOverlays();
-        return;
-      }
-      try {
-        const res = await fetch('/api/libraries/switch', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ id }),
-        });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || '切换失败');
-        state.libraries.activeId = id;
-        state.todoData = data.tree;
-        state.collapsedTodoFolders = new Set();
-        state.selectedTodoId = null;
-        state.todoRowLimit = 300;
-        state.librarySheetOpen = false;
-        showToast('已切换到 ' + (data.name || '资料库'));
-        renderOverlays();
-        render();
-      } catch (err) {
-        showToast(String(err.message || err));
-      }
-    });
-  });
-
-  overlayRoot.querySelector('#drawer-decks')?.addEventListener('click', async () => {
-    state.drawerOpen = false;
-    state.screen = 'decks';
-    await loadDecks();
-  });
-
-  overlayRoot.querySelector('#drawer-browse')?.addEventListener('click', () => {
-    openBrowse('__all__', 'decks');
-  });
-
-  overlayRoot.querySelector('#drawer-sync')?.addEventListener('click', () => {
-    openSyncScreen();
-  });
-
-  overlayRoot.querySelector('#drawer-settings')?.addEventListener('click', () => {
-    state.drawerOpen = false;
-    state.screen = 'settings';
-    render();
-  });
-
-  overlayRoot.querySelector('#drawer-stats')?.addEventListener('click', () => {
-    state.drawerOpen = false;
-    void loadZoneStats(null, '全部牌组');
-  });
-
-  overlayRoot.querySelectorAll('[data-set-cb-deck]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      state.browseDeckId = btn.getAttribute('data-set-cb-deck');
-      state.browsePopup = null;
-      await reloadBrowseCards();
-      render();
-    });
-  });
-
-  overlayRoot.querySelectorAll('[data-set-col1]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      state.browseCol1 = btn.getAttribute('data-set-col1');
-      state.browsePopup = null;
-      render();
-    });
-  });
-
-  overlayRoot.querySelectorAll('[data-set-col2]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      state.browseCol2 = btn.getAttribute('data-set-col2');
-      state.browsePopup = null;
-      render();
-    });
-  });
-
-  overlayRoot.querySelectorAll('[data-set-sort]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      state.browseSort = btn.getAttribute('data-set-sort');
-      state.browsePopup = null;
-      render();
-    });
-  });
-
-  overlayRoot.querySelectorAll('[data-set-filter]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      state.browseFilter = btn.getAttribute('data-set-filter');
-      state.browsePopup = null;
-      render();
-    });
-  });
-
-  overlayRoot.querySelector('#menu-edit-current')?.addEventListener('click', () => {
-    if (state.snapshot?.item?.card) openCardEdit(state.snapshot.item.card);
-  });
-  overlayRoot.querySelector('#menu-pause-active')?.addEventListener('click', () => handleReviewAction('pause'));
-  overlayRoot.querySelector('#menu-hold-active')?.addEventListener('click', () => handleReviewAction('hold'));
-  overlayRoot.querySelector('#menu-bury-active')?.addEventListener('click', () => handleReviewAction('bury'));
-
-  overlayRoot.querySelectorAll('[data-again-check]').forEach((box) => {
-    box.addEventListener('change', () => {
-      const id = box.getAttribute('data-again-check');
-      if (box.checked) state.againSheet.selected.add(id);
-      else state.againSheet.selected.delete(id);
-      renderOverlays();
-    });
-  });
-
-  overlayRoot.querySelector('#btn-confirm-again')?.addEventListener('click', () => {
-    const selected = state.againSheet.choices
-      .filter((c) => state.againSheet.selected.has(c.id))
-      .map(({ id, revision }) => ({ id, revision }));
-    handleGrade(1, selected);
-  });
-
-  overlayRoot.querySelectorAll('[data-mem-branch]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const branch = btn.getAttribute('data-mem-branch');
-      if (state.memorySheet) openMemoryTree(state.memorySheet.cardId, state.memorySheet.cardTitle, branch);
-    });
-  });
-
-  overlayRoot.querySelectorAll('[data-inspect-card]').forEach((el) => {
-    el.addEventListener('click', () => openCardView(el.getAttribute('data-inspect-card')));
-  });
-
-  const createTitle = overlayRoot.querySelector('#create-title');
-  createTitle?.addEventListener('input', () => {
-    if (state.createSheet) state.createSheet.title = createTitle.value;
-  });
-  const createContent = overlayRoot.querySelector('#create-content');
-  createContent?.addEventListener('input', () => {
-    if (state.createSheet) state.createSheet.content = createContent.value;
-  });
-  const createAnswer = overlayRoot.querySelector('#create-answer');
-  createAnswer?.addEventListener('input', () => {
-    if (state.createSheet) state.createSheet.answer = createAnswer.value;
-  });
-  for (const key of ['mode', 'kind']) {
-    const attr = 'data-plan-' + key;
-    overlayRoot.querySelectorAll('[' + attr + ']').forEach(btn => {
-      btn.onclick = () => {
-        state.createPlan[key] = btn.getAttribute(attr);
-        renderOverlays();
-      };
-    });
-  }
-  overlayRoot.querySelectorAll('[data-pick]').forEach(btn => {
-    btn.onclick = () => pickOwner(btn.dataset.pick === 'deck');
-  });
-  overlayRoot.querySelector('[data-plan-ok]')?.addEventListener('click', () => {
-    const plan = state.createPlan;
-    state.createPlan = null;
-    openCreateSheet(plan);
-  });
-  overlayRoot.querySelectorAll('[data-focus-relation]').forEach(row => {
-    row.onclick = () => {
-      const sheet = state.memorySheet;
-      const card = sheet.tree.rows.find(c => c.id === row.dataset.focusRelation);
-      if (card && card.id !== sheet.cardId) void openMemoryTree(card.id, card.title, sheet.branch);
-    };
-  });
-  overlayRoot.querySelectorAll('[data-create-kind]').forEach((btn) => {
-    btn.addEventListener('click', () => void submitCreateSheet(btn.getAttribute('data-create-kind')));
-  });
-
-  overlayRoot.querySelectorAll('[data-zone-node]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const menu = state.zoneNodeMenu;
-      if (!menu) return;
-      const action = btn.getAttribute('data-zone-node');
-      state.zoneNodeMenu = null;
-      if (action === 'create')
-        return handleQuickCreateCard(menu.zone, { ...menu, folder: true });
-      if (action === 'newChild') {
-        state.childSheet = { zone: menu.zone, parentId: menu.id, parentTitle: menu.title, draft: '', saving: false };
-        renderOverlays();
-        requestAnimationFrame(() => document.getElementById('child-title')?.focus());
-        return;
-      }
-      if (action === 'browse') return void openBrowse(menu.id, 'decks');
-      if (action === 'study')
-        return menu.zone === 'review' ? void startReview(menu.id) : void startTodoStudy(menu.id);
-      if (action === 'graph') return void openGraph(null, menu.id);
-      if (action === 'rename') {
-        state.renameSheet = { zone: menu.zone, id: menu.id, title: menu.title, draft: menu.title, saving: false };
-        renderOverlays();
-        requestAnimationFrame(() => document.getElementById('rename-title')?.focus());
-        return;
-      }
-      if (action === 'remove') {
-        state.removeSheet = { zone: menu.zone, id: menu.id, title: menu.title, busy: false };
-        renderOverlays();
-        return;
-      }
-      if (action === 'stats') return void loadZoneStats(menu.id, menu.title);
-      return void loadZoneSettings(menu.zone, menu.id, menu.title);
-    });
-  });
-
-  overlayRoot.querySelector('#rename-title')?.addEventListener('input', (ev) => {
-    if (state.renameSheet) state.renameSheet.draft = ev.target.value;
-  });
-  overlayRoot.querySelector('#rename-title')?.addEventListener('keydown', (ev) => {
-    if (ev.key === 'Enter') void submitZoneRename();
-  });
-  overlayRoot.querySelector('#btn-rename-save')?.addEventListener('click', () => void submitZoneRename());
-  overlayRoot.querySelector('#child-title')?.addEventListener('input', (ev) => {
-    if (state.childSheet) state.childSheet.draft = ev.target.value;
-  });
-  overlayRoot.querySelector('#child-title')?.addEventListener('keydown', (ev) => {
-    if (ev.key === 'Enter') void submitZoneChild();
-  });
-  overlayRoot.querySelector('#btn-child-create')?.addEventListener('click', () => void submitZoneChild());
-  overlayRoot.querySelector('#btn-remove-confirm')?.addEventListener('click', () => void submitZoneRemove());
-
-  // 卡片长按菜单的动作
-  overlayRoot.querySelectorAll('[data-card-node]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const menu = state.cardNodeMenu;
-      if (!menu) return;
-      const action = btn.getAttribute('data-card-node');
-      const card = menu.card || {};
-      if (action !== 'pause' && action !== 'hold' && action !== 'relate') state.cardNodeMenu = null;
-      if (action === 'view') return void openCardView(menu.id);
-      if (action === 'edit') return openCardEdit(card);
-      if (action === 'memory') return void openMemoryTree(menu.id, menu.title, 'prerequisite');
-      if (action === 'relate') {
-        state.cardNodeMenu = null;
-        const system = menu.zone === 'system';
-        const data = system ? state.systemData : state.todoData;
-        const folders = system ? data.containers : data.folders;
-        const folderId = (system ? card.systemFolderId : card.folderId) || data.cards.find((c) => c.id === menu.id)?.folderId;
-        const containerTitle = folders.find((f) => f.id === folderId)?.title;
-        return openCreateSheet({ related: true, zone: menu.zone, refId: menu.id, refTitle: menu.title, containerTitle });
-      }
-      if (action === 'pause') return void toggleCardPauseFromMenu(menu, !card.state?.reviewEnabled);
-      if (action === 'hold') return void toggleCardHoldFromMenu(menu, !card.state?.hold);
-      if (action === 'move') {
-        state[treeZone().selection] = menu.id;
-        return beginMove();
-      }
-      if (action === 'remove') return void removeCardFromMenu();
-    });
-  });
-
-  overlayRoot.querySelector('#btn-view-edit')?.addEventListener('click', () => {
-    if (state.cardView) openCardEdit(state.cardView);
-  });
-
-  // 记忆树只是压在卡片页上的抽屉，关掉要回到卡片，不能把卡片页一起丢掉
-  overlayRoot.querySelector('#btn-view-memory')?.addEventListener('click', () => {
-    if (!state.cardView) return;
-    const { id, title } = state.cardView;
-    openMemoryTree(id, title, 'memory');
-  });
-
-  overlayRoot.querySelector('#btn-view-overflow')?.addEventListener('click', () => {
-    state.viewOverflowOpen = true;
-    renderOverlays();
-  });
-
-  overlayRoot.querySelector('#btn-view-pause')?.addEventListener('click', async () => {
-    if (!state.cardView) return;
-    state.viewOverflowOpen = false;
-    const nextEnabled = !state.cardView.state?.reviewEnabled;
-    try {
-      const res = await api.setCardPaused(state.cardView.id, {
-        enabled: nextEnabled,
-        sessionId: state.screen === 'review' ? state.snapshot?.sessionId : undefined,
-      });
-      state.cardView = res.card;
-      if (res.snapshot) state.snapshot = res.snapshot;
-      if (state.screen === 'browse') await reloadBrowseCards();
-      showToast(nextEnabled ? '已恢复复习' : '已待办暂停');
-      render();
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
-
-  overlayRoot.querySelector('#btn-view-hold')?.addEventListener('click', async () => {
-    if (!state.cardView) return;
-    state.viewOverflowOpen = false;
-    const nextHold = !state.cardView.state?.hold;
-    try {
-      const res = await api.setHold({
-        id: state.cardView.id,
-        hold: nextHold,
-        sessionId: state.screen === 'review' ? state.snapshot?.sessionId : undefined,
-      });
-      state.cardView = res.card;
-      if (res.snapshot) state.snapshot = res.snapshot;
-      if (state.screen === 'browse') await reloadBrowseCards();
-      showToast(nextHold ? '已标记留存判断' : '已取消留存判断');
-      render();
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
-
-  const titleInput = overlayRoot.querySelector('#edit-title');
-  const contentInput = overlayRoot.querySelector('#edit-content');
-  const answerInput = overlayRoot.querySelector('#edit-answer');
-  const tagsInput = overlayRoot.querySelector('#edit-tags');
-  fitEditFields([contentInput, answerInput].filter(Boolean));
-
-  titleInput?.addEventListener('input', () => { state.cardEdit.title = titleInput.value; });
-  contentInput?.addEventListener('input', () => { state.cardEdit.content = contentInput.value; });
-  contentInput?.addEventListener('focus', () => { state.cardEdit.activeField = 'content'; });
-  answerInput?.addEventListener('input', () => { state.cardEdit.answer = answerInput.value; });
-  answerInput?.addEventListener('focus', () => { state.cardEdit.activeField = 'answer'; });
-  tagsInput?.addEventListener('input', () => { state.cardEdit.tagsText = tagsInput.value; });
-
-  bindMarkdownTools(contentInput, answerInput);
-
-  overlayRoot.querySelector('#btn-toggle-preview')?.addEventListener('click', async () => {
-    const e = state.cardEdit;
-    if (!e) return;
-    if (!e.previewMode) {
-      try {
-        e.previewHtml = await api.renderMd(e.content, e.answer);
-        e.previewMode = true;
-      } catch (err) {
-        showToast(err.message);
-        return;
-      }
-    } else {
-      e.previewMode = false;
-    }
-    renderOverlays();
-  });
-
-  overlayRoot.querySelector('#btn-save-edit')?.addEventListener('click', saveCardEdit);
-
-  overlayRoot.querySelector('#btn-edit-overflow')?.addEventListener('click', () => {
-    state.editOverflowOpen = true;
-    renderOverlays();
-  });
-
-  overlayRoot.querySelector('#edit-menu-pause')?.addEventListener('click', async () => {
-    const e = state.cardEdit;
-    if (!e) return;
-    state.editOverflowOpen = false;
-    const nextEnabled = !e.card.state?.reviewEnabled;
-    try {
-      const res = await api.setCardPaused(e.card.id, {
-        enabled: nextEnabled,
-        sessionId: state.screen === 'review' ? state.snapshot?.sessionId : undefined,
-      });
-      e.card = res.card;
-      if (state.cardView?.id === e.card.id) state.cardView = res.card;
-      if (res.snapshot) state.snapshot = res.snapshot;
-      if (state.screen === 'browse') await reloadBrowseCards();
-      showToast(nextEnabled ? '已恢复复习' : '已待办暂停');
-      render();
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
-
-  overlayRoot.querySelector('#edit-menu-hold')?.addEventListener('click', async () => {
-    const e = state.cardEdit;
-    if (!e) return;
-    state.editOverflowOpen = false;
-    if (draftValues(e) !== initialDrafts.get(e)) {
-      renderOverlays();
-      return showToast('请先保存修改再切换留存判断');
-    }
-    const nextHold = !e.card.state?.hold;
-    try {
-      const res = await api.setHold({
-        id: e.card.id,
-        hold: nextHold,
-        sessionId: state.screen === 'review' ? state.snapshot?.sessionId : undefined,
-      });
-      e.card = res.card;
-      e.tagsText = (res.card.tags || []).map((t) => t.raw === 'leech' ? t.raw : t.label).join(' ');
-      if (nextHold && state.cardEdit === e) state.cardEdit = null;
-      if (state.cardView?.id === e.card.id) state.cardView = res.card;
-      if (res.snapshot) state.snapshot = res.snapshot;
-      if (state.screen === 'browse') await reloadBrowseCards();
-      showToast(nextHold ? '已标记留存判断' : '已取消留存判断');
-      render();
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
-
-  overlayRoot.querySelector('#btn-edit-memory')?.addEventListener('click', () => {
-    const e = state.cardEdit;
-    if (!e) return;
-    state.editOverflowOpen = false;
-    const { id } = e.card;
-    const title = e.title;
-    // 保留编辑页，关掉记忆树后回来还能接着改，未保存的内容不丢
-    openMemoryTree(id, title, 'memory');
-  });
-}
-
-// 手机端页面路由：按当前页渲染外壳，再逐区绑定交互
-
-function render() {
-  if (state.screen === 'todo') appEl.innerHTML = renderTodoScreen();
-  else if (state.screen === 'todo-study') appEl.innerHTML = renderTodoStudyScreen();
-  else if (state.screen === 'system') appEl.innerHTML = renderSystemScreen();
-  else if (state.screen === 'graph') appEl.innerHTML = renderGraphScreen();
-  else if (state.screen === 'decks') appEl.innerHTML = renderDecksScreen();
-  else if (state.screen === 'overview') appEl.innerHTML = renderOverviewScreen();
-  else if (state.screen === 'browse') appEl.innerHTML = renderBrowseScreen();
-  else if (state.screen === 'sync') appEl.innerHTML = renderSyncScreen();
-  else if (state.screen === 'settings') appEl.innerHTML = renderSettingsScreen();
-  else if (state.screen === 'nodeStats') appEl.innerHTML = renderNodeStatsScreen();
-  else if (state.screen === 'nodeSettings') appEl.innerHTML = renderNodeSettingsScreen();
-  else appEl.innerHTML = renderReviewScreen();
-
-  if (treePicker) bindPicker();
-  appEl.querySelector('#btn-relation-tree')?.addEventListener('click', () => {
-    const card = selectedNode();
-    if (!card || card.folder) return showToast('请先选中一张卡片');
-    void openMemoryTree(card.id, card.title, 'memory');
-  });
-  bindTreeRows();
-  bindTodoEvents();
-  bindSystemEvents();
-  bindGraphEvents();
-  bindDeckEvents();
-  bindBrowseEvents();
-  bindSyncEvents();
-  bindReviewEvents();
-  bindSettingsEvents();
-  bindZoneNodeEvents();
-  bindShellEvents();
-  renderOverlays();
-}
-
-/** 顶栏切区键、切区浮层与左侧抽屉的绑定。 */
-function bindShellEvents() {
-  appEl.querySelector('#btn-zone-switch')?.addEventListener('click', () => {
-    state.zoneMenuOpen = true;
-    render();
-  });
-  appEl.querySelectorAll('[data-sheet-close]').forEach((el) => {
-    el.addEventListener('click', () => {
-      state.zoneMenuOpen = false;
-      render();
-    });
-  });
-  appEl.querySelectorAll('.zone-switch-sheet [data-zone]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const zone = btn.getAttribute('data-zone');
-      state.zoneMenuOpen = false;
-      if (zone && zone !== state.screen) void switchZone(zone);
-      else render();
-    });
-  });
-
-  appEl.querySelector('#btn-drawer')?.addEventListener('click', () => {
-    state.drawerOpen = true;
-    renderOverlays();
-  });
-}
-
-// 手机端启动：预览工具条、返回键逐层退回与首屏数据预取
-
-document.getElementById('btn-toggle-frame')?.addEventListener('click', (ev) => {
-  const next = document.body.dataset.frame === 'phone' ? 'full' : 'phone';
-  document.body.dataset.frame = next;
-  ev.target.textContent = next === 'phone' ? '满屏视图' : '手机框视图';
-});
-
-document.getElementById('btn-dev-theme')?.addEventListener('click', (ev) => {
-  const next = document.body.dataset.theme === 'light' ? 'dark' : 'light';
-  document.body.dataset.theme = next;
-  syncSystemBars();
-  ev.target.textContent = next === 'light' ? '深色模式' : '浅色模式';
-});
-
-document.getElementById('btn-reset-db')?.addEventListener('click', async () => {
-  try {
-    await api.resetDemo();
-    state.screen = 'decks';
-    state.snapshot = null;
-    state.memorySheet = null;
-    state.againSheet = null;
-    state.cardView = null;
-    state.cardEdit = null;
-    state.drawerOpen = false;
-    state.overflowOpen = false;
-    state.browsePopup = null;
-    state.browseFilter = 'all';
-    state.browseQuery = '';
-    await loadDecks();
-    showToast('隔离测试库已重置');
-  } catch (err) {
-    showToast(err.message);
-  }
-});
-
-// 安卓系统返回键逐层退回浮层与页面，回到首页后返回 false 交由系统退出
-// 返回时只比较可保存的草稿内容，预览与输入焦点变化不算编辑。
-const initialDrafts = new WeakMap();
-
-function draftValues(draft) {
-  return JSON.stringify([draft.title, draft.content, draft.answer, draft.tagsText, draft.kind, draft.mode]);
-}
-
-function rememberDraft(draft) {
-  initialDrafts.set(draft, draftValues(draft));
-}
-
-function closeDraft(key) {
-  const draft = state[key];
-  if (!draft || draft.saving || state.busy || document.getElementById('discard-edit')) return;
-  const shown = draftValues(draft);
-  const discard = () => {
-    if (state[key] !== draft || draft.saving || state.busy || draftValues(draft) !== shown) return;
-    state[key] = null;
-    if (key === 'cardEdit') {
-      releaseAttachments(draft);
-      state.editOverflowOpen = false;
-    }
-    renderOverlays();
-  };
-  if (shown === initialDrafts.get(draft)) return discard();
-  const dialog = document.createElement('dialog');
-  dialog.id = 'discard-edit';
-  dialog.setAttribute('aria-labelledby', 'discard-heading');
-  dialog.innerHTML = '<strong id="discard-heading">放弃未保存的修改？</strong>' +
-    '<div class="sheet-foot"><button class="btn-flat danger">确认</button>' +
-    '<button class="btn-flat" autofocus>取消</button></div>';
-  const [leave, stay] = dialog.querySelectorAll('button');
-  stay.onclick = () => dialog.close();
-  leave.onclick = () => { dialog.close(); discard(); };
-  dialog.onclose = () => dialog.remove();
-  document.body.append(dialog);
-  dialog.showModal();
-}
-
-const backLayers = [
-  'memorySheet', 'createPlan', 'removeSheet', 'createSheet', 'childSheet', 'cardNodeMenu', 'renameSheet', 'zoneNodeMenu',
-  'editOverflowOpen', 'cardEdit', 'viewOverflowOpen', 'cardView', 'againSheet',
-  'overflowOpen', 'browsePopup', 'drawerOpen', 'librarySheetOpen',
-];
-
-function navigateBack() {
-  if (treePicker) { leavePicker(); return true; }
-  const prompt = document.getElementById('format-dialog') || document.getElementById('discard-edit');
-  if (prompt) { prompt.close(); return true; }
-  const key = backLayers.find(name => state[name]);
-  if (key) {
-    if (key === 'cardEdit' || key === 'createSheet') closeDraft(key);
-    else {
-      state[key] = typeof state[key] === 'boolean' ? false : null;
-      renderOverlays();
-    }
-    return true;
-  }
-
-  if (state.screen === 'todo-study') { void switchZone('todo'); return true; }
-  if (state.screen === 'graph') { void switchZone('system'); return true; }
-  if (state.screen === 'nodeStats' || state.screen === 'nodeSettings') { void switchZone('decks'); return true; }
-  if (state.screen === 'review') { openOverview(state.selectedDeckId, state.selectedDeckTitle); return true; }
-  if (state.screen === 'browse') {
-    if (state.browseReturnScreen === 'overview') openOverview(state.selectedDeckId, state.selectedDeckTitle);
-    else { state.screen = 'decks'; loadDecks(); }
-    return true;
-  }
-  if (state.screen === 'overview' || state.screen === 'sync' || state.screen === 'settings' || state.screen === 'todo' || state.screen === 'system') {
-    state.screen = 'decks';
-    loadDecks();
-    return true;
-  }
-  return false;
-}
-window.__kasaneriHandleBack = navigateBack;
-
-syncSystemBars();
-
-Promise.allSettled([api.decks(), api.todoTree(), api.systemTree()]).then(([d, tRes, sRes]) => {
-  if (d.status === 'fulfilled' && d.value) state.deckData = d.value;
-  if (tRes.status === 'fulfilled' && tRes.value) state.todoData = tRes.value;
-  if (sRes.status === 'fulfilled' && sRes.value) state.systemData = sRes.value;
-  render();
-});
+`,"");let M=u.find(P=>P[0]===L);M&&$(M[3],M[4])},b()}var Mr=new WeakMap;function nr(e){for(let t of Mr.get(e)||[])window.CardImages?.releaseDraft?.(t);Mr.delete(e)}function cp(e,t,r=n.cardEdit){if(C.pendingAttachment)return w("正在添加附件");let s=String(Date.now());C.pendingAttachment={field:e,fold:t,token:s,draft:r,value:e.value,start:e.selectionStart,end:e.selectionEnd};try{window.CardImages.pick(s)}catch{window.cardImageResult(s,"error")}}function qc(e){if(!e)return"";let t=String(e||"附件").replace(/[\u0000-\u001f\u007f/\\]/g,"").trim(),r="";for(let s of t){let i=encodeURIComponent(/^[\ud800-\udfff]$/.test(s)?"_":s);if(r.length+i.length>255)break;r+=i}return r||"file"}function xa(e,t,r){let s=Number(t),i=Number.isFinite(s)&&s>=64&&s<=4096?"|"+Math.round(s):"",a=r?"|ir-name="+qc(r):"";return"![[asset:"+e+i+a+"]]"}window.cardImageResult=(e,t,r)=>{if(!C.pendingAttachment||C.pendingAttachment.token!==e)return;let s=C.pendingAttachment;if(C.pendingAttachment=null,t==="cancel")return;if(!/^[a-f0-9]{64}$/.test(t))return w("无法添加附件，请检查文件类型和大小（最多 200 MB）");if(s.mode==="replace-asset"){let b=window.CardImages?.kind?.(t)||"file",f=b==="image"||b==="video"?s.width:0,g=xa(t,f,r||s.name||"附件");Zs(s.ctx,g,e);return}let{draft:i,field:a,fold:o,value:l,start:c,end:d}=s;if(!i||n.cardEdit!==i&&n.createSheet!==i||!a.isConnected||a.value!==l)return window.CardImages?.releaseDraft?.(e),w("编辑内容已变化，未插入附件");Mr.has(i)||Mr.set(i,[]),Mr.get(i).push(e);let u=r?"|ir-name="+qc(r):"";a.hidden&&o.click(),a.focus(),a.setRangeText("![[asset:"+t+u+"]]",c,d,"end"),a.dispatchEvent(new Event("input",{bubbles:!0})),w("保存卡片后可在同步时核对附件")};pe.showToast=ap;window.showToast=w;fo();typeof window<"u"&&typeof window.requestAnimationFrame=="function"&&typeof setTimeout=="function"?window.requestAnimationFrame(()=>setTimeout($a,0)):$a();return Zc(dp);})();

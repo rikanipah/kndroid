@@ -123,7 +123,10 @@ internal data class SourceAnchor(
                 if (!nullValue(source)) check(source is String && source.isNotBlank()) { conflict }
                 return null
             }
-            check(kind in setOf("topic", "material", "cloze") && source is String && source.isNotBlank()) { conflict }
+            // 桌面允许来源已清空但保留锚点的版本（sourceId 为 null）：锚点照常解析以保持版本摘要一致，
+            // 但调用方按“无来源即无锚点”参与比对，不再当作不一致拒绝同步。
+            if (!nullValue(source)) check(source is String && source.isNotBlank()) { conflict }
+            check(kind in setOf("topic", "material", "cloze")) { conflict }
             check(keys(raw).all { it in anchorKeys }) { conflict }
             val quote = stringField(raw, "quote")
             val prefix = stringField(raw, "prefix")
@@ -180,7 +183,7 @@ internal data class SourceAnchor(
                 }
                 val anchor = value["anchor"] as? SourceAnchor
                 if (source == null) {
-                    check(anchor == null) { conflict }
+                    // 来源已清空时残留的锚点不参与核对（桌面允许这种历史版本）。
                     continue
                 }
                 val original = byId[source]?.value ?: error(conflict)
@@ -198,7 +201,6 @@ internal data class SourceAnchor(
                 if (anchor == null) continue
                 val key = if (anchor.section == "answer") "answer" else "content"
                 val text = original[key] as? String ?: error(conflict)
-                check(!text.contains("asset:")) { conflict }
                 val cacheKey = source to key
                 val stamp = stamps.getOrPut(cacheKey) { RelationAnchor.documentStamp(text) }
                 check(anchor.matches(text, stamp)) { conflict }

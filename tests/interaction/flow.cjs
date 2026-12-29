@@ -34,6 +34,7 @@ function driver(browser, forward) {
             loadSnapshot: () => call('loadSnapshot'), saveSnapshot: value => call('saveSnapshot',value),
             queueOp: op => call('queueOp',op), syncStatus: () => call('syncStatus'),
             syncRun: full => call('syncRun',full), setTheme() {},
+            syncInspectForce: () => JSON.stringify({targets: [], conflict: null, history: []}),
           }
           window.KasaneriInvitations = {request: () => flow.requests.push('invite')}
           window.KasaneriRecovery = {request: () => flow.requests.push('restore')}
@@ -60,6 +61,7 @@ function driver(browser, forward) {
         break
       case 'draft':
         await page.locator('#btn-review-restore').waitFor()
+        assert.match(await page.locator('#btn-review-restore').textContent(), /前往确认/)
         await click('#btn-sync-back')
         await click('#btn-deck-add')
         await click('[data-plan-ok]')
@@ -76,7 +78,12 @@ function driver(browser, forward) {
         assert.deepEqual(errors, [])
         break
       case 'restore':
+        // 设备请求只提醒：前往确认打开活动库强制同步页，草稿保护仍阻止确认；由「以对端为准」触发原生核对。
         await click('#btn-review-restore')
+        await page.locator('.sync-modal-tab.is-active[data-sync-lib-tab="force"]').waitFor()
+        assert.equal(await page.evaluate(() => flow.requests.length), 0)
+        await page.locator('#btn-review-restore-adv').waitFor()
+        await page.locator('#btn-review-restore-adv').click()
         return page.evaluate(() => flow.requests.shift())
       case 'returned':
         await settings()

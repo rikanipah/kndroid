@@ -33,7 +33,7 @@ async function fixture(t,mode) {
   const verify = createSyncRequestVerifier(':memory:');
   const secret = 'synthetic-attachment';
   const errors = [],seen=[];
-  const server = createSyncHttpServer({
+  const server = createSyncHttpServer({appCategory:'test',
     contentSync:true,requirePriorityScale:true,passphrase:()=>secret,verify,
     waitForDatabase:async()=>{},getVersion:()=>'test',deviceId:'desktop',
     onError:e=>errors.push(String(e)),peerSeen:p=>seen.push(p.deviceId),call

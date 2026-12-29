@@ -147,7 +147,7 @@ internal class DesktopQueueHistory(private val kinds: HeldKinds = HeldKinds()) {
         val state = card.getJSONObject("state")
         check(review.length() == 6 && review.get("enabled") == (if (held == true || !card.getBoolean("enabled")) 0 else 1) && review.get("stage") == card.get("stage") &&
             review.get("due_at") == card.get("dueAt") && review.get("day_learning") == state.optInt("dayLearning", 0) &&
-            review.get("algorithm_version") == "ts-fsrs/6.0.0:FSRS-6" &&
+            review.get("algorithm_version") == card.optString("algorithmVersion", "ts-fsrs/6.0.0:FSRS-6") &&
             JSONObject(review.get("state") as String).toString() == state.toString()) { if (held != null) "留存与复习排程不一致。" else "搁置与复习排程不一致。" }
     }
 }

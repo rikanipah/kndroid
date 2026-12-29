@@ -6,7 +6,7 @@ const vm = require('node:vm');
 const source = readFileSync(join(__dirname, '../app/src/main/assets/mobile/offline-engine.js'), 'utf8');
 const app = readFileSync(join(__dirname, '../app/src/main/assets/mobile/app.js'), 'utf8');
 
-function selection() {
+function selection(key = 'cardEdit') {
   const pending = () => new Promise(() => {});
   const tokens = [], messages = [], released = [];
   const window = {
@@ -27,13 +27,14 @@ function selection() {
   let clock = 1000;
   const ctx = vm.createContext({ window, document, requestAnimationFrame() {}, console, Event });
   vm.runInContext(app, ctx);
-  ctx.showToast = text => messages.push(text);
+  const appApi = ctx.KasaneriMobileApp;
+  appApi.uiHooks.showToast = text => messages.push(text);
   ctx.Date = { now: () => ++clock };
-  const state = vm.runInContext('state', ctx);
+  const state = appApi.state;
   const prior = '![[asset:' + 'a'.repeat(64) + ']]';
-  const draft = state.cardEdit = { card: {id: 'example', kind: 'cloze'}, content: prior, answer: '选中答案' };
-  ctx.rememberDraft(draft);
-  ctx.render = ctx.renderOverlays = () => {};
+  const draft = state[key] = { card: {id: 'example', kind: 'cloze'}, content: prior, answer: '选中答案' };
+  appApi.rememberDraft(draft);
+  appApi.uiHooks.render = appApi.uiHooks.renderOverlays = () => {};
   const field = {
     value: draft.answer, isConnected: true, selectionStart: 0, selectionEnd: 2, edits: 0,
     focus() {},
@@ -44,9 +45,17 @@ function selection() {
       draft.answer = this.value;
     },
   };
+  // 走页面实际绑定的回形针，防止新建页误取 cardEdit。
+  const clips = [];
+  const get = document.getElementById;
+  document.getElementById = id => id === 'format-bar' ? { querySelector: () => ({}) } : get(id);
+  document.querySelector = () => ({ before: clip => clips.push(clip) });
+  field.addEventListener = () => {};
+  appApi.bindMarkdownTools({ addEventListener() {} }, field, draft);
+  assert.equal(clips.length, 2);
   return { state, draft, field, prior, messages, released,
     close(leave) {
-      ctx.closeDraft('cardEdit');
+      appApi.closeDraft(key);
       dialog?.buttons[leave ? 0 : 1].onclick();
     },
     save(success) {
@@ -54,9 +63,14 @@ function selection() {
         if (!success) throw Error('保存失败');
         return { card: draft.card };
       };
-      return ctx.saveCardEdit();
+      return appApi.saveCardEdit();
     },
-    pick() { ctx.chooseAttachment(field); return tokens.at(-1); },
+    async create(success) {
+      ctx.fetch = async () => ({ ok: success, json: async () => ({}) });
+      appApi.uiHooks.loadDecks = async () => {};
+      return appApi.submitCreateSheet('plain');
+    },
+    pick() { clips[1].onclick(); return tokens.at(-1); },
     reply: window.cardImageResult };
 }
 
@@ -96,7 +110,9 @@ test('保存失败保留手选附件，成功后释放本次编辑的所有临�
   assert.equal(f.messages.at(-1), '保存失败');
   assert.deepEqual(f.released, []);
   assert.equal(f.state.cardEdit, f.draft);
+  const beforeSave = f.messages.length;
   await f.save(true);
+  assert.equal(f.messages.length, beforeSave, '编辑保存成功不弹提示');
   assert.equal(f.state.cardEdit, null);
   assert.deepEqual(f.released, [first, second]);
 });
@@ -116,6 +132,45 @@ test('附件选择期间切卡、离开编辑页或修改答案不覆盖草稿',
   }
 });
 
+test('新建检测卡选择附件使用当前草稿，保存失败可重试，成功后释放临时文件', async () => {
+  const f = selection('createSheet');
+  Object.assign(f.draft, { zone: 'review', kind: 'cloze' });
+  const token = f.pick();
+  f.reply(token, 'c'.repeat(64), 'a.pdf');
+  assert.equal(f.draft.answer, '![[asset:' + 'c'.repeat(64) + '|ir-name=a.pdf]]答案');
+  assert.equal(f.draft.content, f.prior);
+  await f.create(false);
+  assert.equal(f.state.createSheet, f.draft);
+  assert.deepEqual(f.released, []);
+  await f.create(true);
+  assert.equal(f.state.createSheet, null);
+  assert.deepEqual(f.released, [token]);
+});
+
+test('新建时取消或拒读不改草稿，取消放弃保留附件，确认放弃释放附件', () => {
+  const f = selection('createSheet');
+  for (const result of ['error', 'cancel']) f.reply(f.pick(), result);
+  assert.equal(f.draft.answer, '选中答案');
+  assert.equal(f.draft.content, f.prior);
+  const token = f.pick();
+  f.reply(token, 'b'.repeat(64), 'a.wav');
+  f.close(false);
+  assert.equal(f.state.createSheet, f.draft);
+  assert.deepEqual(f.released, []);
+  f.close(true);
+  assert.equal(f.state.createSheet, null);
+  assert.deepEqual(f.released, [token]);
+});
+
+test('选择附件后更换新建草稿，旧回调不能改写新卡', () => {
+  const f = selection('createSheet'), token = f.pick();
+  f.state.createSheet = { ...f.draft };
+  f.reply(token, 'd'.repeat(64), 'a.png');
+  assert.equal(f.field.edits, 0);
+  assert.equal(f.state.createSheet.answer, '选中答案');
+  assert.deepEqual(f.released, [token]);
+});
+
 test('同一附件语法按本地内容渲染，文件名只作为文字，遮挡标记不泄露原图', async () => {
   const ids = ['a','b','c','d'].map(c => c.repeat(64));
   const window = {
@@ -127,11 +182,32 @@ test('同一附件语法按本地内容渲染，文件名只作为文字，遮�
     TextEncoder, TextDecoder, setTimeout, clearTimeout, crypto: globalThis.crypto });
   const token = (id, name) => '![[asset:' + id + '|ir-name=' + encodeURIComponent(name) + ']]';
   const front = ids.map(id => token(id, '资料 <img src=x>.pdf')).join('\n');
-  const answer = '![[asset:' + ids[0] + '|ir-mask=box]]\n' + token('e'.repeat(64), '待补.pdf');
+  const answer = '![[asset:' + ids[0] + '|ir-mask=rect_v1]]\n' + token('e'.repeat(64), '待补.pdf');
   const {contentHtml,answerHtml} = await window.KasaneriOfflineApi.renderMd(front, answer);
   for (const tag of ['img','audio','video']) assert.match(contentHtml, new RegExp('<' + tag + ' '));
   assert.equal(contentHtml.match(/controls=/g).length, 2);
   assert.match(contentHtml, /文件 · 资料 &lt;img src=x&gt;.pdf/);
   assert.doesNotMatch(answerHtml, /<img /);
+  assert.match(answerHtml, /data-asset-mask="rect_v1"/);
   assert.match(answerHtml, /本机缺少附件 · 待补.pdf/);
+});
+
+test('离线渲染支持 \\(...\\)、\\[...\\]、$$...$$ 与 $...$ 公式分隔符', async () => {
+  const window = {
+    fetch: () => { throw Error('offline'); },
+    KasaneriNative: { loadSnapshot: () => '{"cards":[],"priorityScale":"ascending-v1"}', saveSnapshot() {} },
+  };
+  vm.runInNewContext(source, { window, document: { body: { dataset: {} } }, Response, URL, URLSearchParams,
+    TextEncoder, TextDecoder, setTimeout, clearTimeout, crypto: globalThis.crypto });
+  const { contentHtml, answerHtml } = await window.KasaneriOfflineApi.renderMd(
+    '行内 \\(a^2+b^2=c^2\\) 与 $x+y$',
+    '块 \\[\\frac{1}{2}\\] 与 $$z^2$$',
+  );
+  for (const html of [contentHtml, answerHtml]) {
+    assert.match(html, /class="katex"/);
+    assert.doesNotMatch(html, /\\\(|\\\)|\\\[|\\\]/);
+  }
+  assert.match(contentHtml, /<span class="katex"><span class="katex-mathml">/);
+  assert.doesNotMatch(contentHtml, /katex-display/);
+  assert.match(answerHtml, /katex-display/);
 });

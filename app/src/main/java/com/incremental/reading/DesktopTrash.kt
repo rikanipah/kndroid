@@ -5,30 +5,55 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /** 换库时先按删除前的状态核对正文和排程，再将回收站内容与学习快照分开保存。 */
-internal class DesktopTrash(private val db: SQLiteDatabase) {
+internal class DesktopTrash(private val db: SQLiteDatabase, independent: Boolean = false) {
     val rows = JSONObject()
+    val defaultAt: Long?
+
+    // 桌面清空默认目录后会立即重建同编号的空目录，旧批次仅在 trash 中留痕。
+    private val defaultMarker = if (independent) """t.node_id='folder:unfiled' AND t.kind='folder'
+        AND t.parent_id IS NULL AND n.parent_id IS NULL AND n.deleted_at IS NULL AND t.restored_at IS NULL""" else "0"
 
     init {
+        // 整枝删除时 trash.parent_id 记录删除根，nodes.parent_id 仍指向直接父节点。
+        // 只有父节点与删除根均属于同批删除时才允许不同。真实父链另由 restorePlans 校验。
         db.rawQuery("""SELECT 1 FROM trash t LEFT JOIN nodes n ON n.id=t.node_id
             WHERE t.purged_at IS NOT NULL OR typeof(t.deleted_at)<>'integer'
             OR t.deleted_at NOT BETWEEN 0 AND 9007199254740991
-            OR (t.restored_at IS NULL)<>(n.deleted_at IS NOT NULL)
+            OR ((t.restored_at IS NULL)<>(n.deleted_at IS NOT NULL) AND NOT ($defaultMarker))
             OR (t.restored_at IS NOT NULL AND (typeof(t.restored_at)<>'integer'
                 OR t.restored_at NOT BETWEEN t.deleted_at AND 9007199254740991))
-            OR n.id IS NULL OR n.kind IS NOT t.kind OR n.parent_id IS NOT t.parent_id OR n.title IS NOT t.title
+            OR n.id IS NULL OR n.kind IS NOT t.kind OR n.title IS NOT t.title
+            OR (n.parent_id IS NOT t.parent_id
+                AND NOT (${if (independent) 1 else 0}=1 AND t.restored_at IS NOT NULL
+                    AND n.parent_id IS 'folder:unfiled' AND EXISTS (
+                        SELECT 1 FROM trash root WHERE root.node_id=t.parent_id
+                        AND root.deleted_at=t.deleted_at AND root.restored_at IS NULL))
+                AND NOT EXISTS (
+                SELECT 1 FROM trash p JOIN trash root ON root.node_id=t.parent_id
+                WHERE p.node_id=n.parent_id AND p.parent_id=root.node_id
+                AND p.deleted_at=t.deleted_at AND (root.deleted_at=t.deleted_at
+                    OR (${if (independent) 1 else 0}=1 AND root.node_id='folder:unfiled'
+                        AND root.restored_at IS NULL AND root.deleted_at>t.deleted_at))
+                AND ((p.restored_at IS NULL)=(t.restored_at IS NULL)
+                    OR (${if (independent) 1 else 0}=1 AND t.restored_at IS NULL AND p.restored_at IS NOT NULL AND root.deleted_at=t.deleted_at))
+                AND (root.restored_at IS NULL)=(t.restored_at IS NULL)))
             UNION ALL SELECT 1 FROM sync_content_deleted_schedule d
                 LEFT JOIN nodes n ON n.id=d.node_id WHERE n.deleted_at IS NULL
             UNION ALL SELECT 1 FROM nodes n LEFT JOIN trash t ON t.node_id=n.id
                 LEFT JOIN sync_content_deleted_schedule d ON d.node_id=n.id
                 WHERE n.deleted_at IS NOT NULL AND (t.node_id IS NULL OR d.node_id IS NULL)
             LIMIT 1""", null).use { check(!it.moveToFirst()) { invalid } }
+        defaultAt = if (!independent) null else db.rawQuery(
+            "SELECT t.deleted_at FROM trash t JOIN nodes n ON n.id=t.node_id WHERE $defaultMarker", null
+        ).use { if (it.moveToFirst()) it.getString(0).toLong() else null }
     }
 
     fun version(id: String): String? = rows.optJSONObject(id)?.getString("version")
     fun reading(id: String): String? = rows.getJSONObject(id).opt("reading") as? String
     fun unregistered(id: String) = rows.has(id) && reading(id) == null && rows.getJSONObject(id).get("kind") != "folder"
 
-    fun beforeDeletion(versions: List<ContentChecks.Version>, expand: (String, JSONArray) -> String): List<ContentChecks.Version> {
+    fun beforeDeletion(versions: List<ContentChecks.Version>, expand: (String, JSONArray) -> String,
+                       offline: Set<String>? = null): List<ContentChecks.Version> {
         if (versions.none { it.value == null }) {
             db.rawQuery("SELECT 1 FROM nodes WHERE deleted_at IS NOT NULL LIMIT 1", null).use {
                 check(!it.moveToFirst()) { invalid }
@@ -50,7 +75,9 @@ internal class DesktopTrash(private val db: SQLiteDatabase) {
                 val head = checkNotNull(deleted.remove(id)) { invalid }
                 val kind = r.getString(2)
                 check(kind in setOf("topic", "folder", "cloze", "material") && head.parents.size <= 1 &&
-                    head.id == r.getString(13) && head.id == r.getString(14)) { invalid }
+                    (if (offline?.contains(id) == true) head.id == "offline-delete:$id"
+                     else head.id == r.getString(13) &&
+                         ((offline != null && r.isNull(14)) || head.id == r.getString(14)))) { invalid }
                 val row = JSONObject().put("version", head.id).put("deletedAt", r.getString(1).toLong())
                     .put("kind", kind).put("parentId", if (r.isNull(3)) JSONObject.NULL else r.getString(3))
                 check(r.isNull(11) == r.isNull(12) && (kind != "folder" || r.isNull(11))) { invalid }
@@ -60,6 +87,7 @@ internal class DesktopTrash(private val db: SQLiteDatabase) {
                 }
                 check((kind == "cloze") == !r.isNull(15)) { invalid }
                 if (!r.isNull(15)) row.put("review", r.getString(15))
+                if (head.parents.isEmpty()) row.put("hasLiveParent", false)
                 rows.put(id, row)
                 if (head.parents.isNotEmpty()) {
                     check(known.getValue(head.parents.single()).value != null) { invalid }
@@ -79,6 +107,24 @@ internal class DesktopTrash(private val db: SQLiteDatabase) {
             }
         }
         check(deleted.isEmpty()) { invalid }
+        if (offline == null) db.rawQuery("""SELECT t.node_id,t.parent_id FROM trash t
+            JOIN trash p ON p.node_id=t.parent_id AND p.deleted_at=t.deleted_at
+            WHERE t.restored_at IS NULL AND p.restored_at IS NULL AND t.node_id<>t.parent_id""", null).use { r ->
+            while (r.moveToNext()) rows.getJSONObject(r.getString(0)).put("trashBatchRoot", r.getString(1))
+        }
+        if (offline != null) db.rawQuery("""SELECT t.node_id,t.parent_id FROM trash t
+            JOIN nodes n ON n.id=t.node_id JOIN trash p ON p.node_id=n.parent_id
+            WHERE t.restored_at IS NULL AND p.restored_at IS NOT NULL
+            AND t.parent_id<>n.parent_id""", null).use { r ->
+            while (r.moveToNext()) rows.getJSONObject(r.getString(0)).put("trashBatchRoot", r.getString(1))
+        }
+        // 默认目录复用同一行，多次清空会改写根的时间。用同批子级指向默认目录的事实识别旧枝。
+        if (defaultAt != null) db.rawQuery("""SELECT DISTINCT n.parent_id FROM trash t
+            JOIN nodes n ON n.id=t.node_id JOIN nodes parent ON n.parent_id=parent.id
+            WHERE t.restored_at IS NULL AND t.parent_id='folder:unfiled' AND parent.deleted_at IS NOT NULL
+            AND parent.parent_id='folder:unfiled'""", null).use { r ->
+            while (r.moveToNext()) rows.getJSONObject(r.getString(0)).put("trashDefaultBranch", true)
+        }
         for (head in ContentChecks.heads(visible)) {
             val value = checkNotNull(head.value)
             if (!rows.has(head.node)) {
@@ -162,12 +208,17 @@ internal class DesktopTrash(private val db: SQLiteDatabase) {
             return active
         }
 
-        fun recover(head: ContentChecks.Version, row: JSONObject, folder: String?): ContentChecks.Plan {
+        fun recover(head: ContentChecks.Version, row: JSONObject, folder: String?, stillDeleted: Set<String>): ContentChecks.Plan {
             val value = checkNotNull(head.value)
             val card = row.getJSONObject("card")
             val directory = row.get("kind") == "folder"
             val keys = if (directory) listOf("title", "position") else listOf("title", "position", "content", "answer", "priority")
-            check(value["parentId"] == row.contentFields()["parentId"] && value["kind"] == row.get("kind") &&
+            // 桌面单独还原子项时，原父级仍是换库时核对过的删除版本，子项只能回到默认目录。
+            val previous = row.contentFields()["parentId"]
+            val home = "folder:unfiled"
+            val savedParent = card.opt("parentId") as? String ?: if (directory) null else card.opt("folderId") as? String
+            val fallback = previous == savedParent && previous is String && previous in stillDeleted && value["parentId"] == home
+            check((value["parentId"] == previous || fallback) && value["kind"] == row.get("kind") &&
                 value["sourceId"] == null && value["anchor"] == null && card.get("id") == head.node &&
                 keys.all { card.get(it).toString() == value[it].toString() }) { invalid }
             if (directory) {
@@ -175,10 +226,14 @@ internal class DesktopTrash(private val db: SQLiteDatabase) {
             } else {
                 val start = value["todoStart"] as Map<*, *>
                 val seed = row.getJSONObject("seed")
-                check(card.get("folderId") == folder && start["due"] == seed.get("due") &&
+                check((if (fallback) folder == home else card.get("folderId") == folder) && start["due"] == seed.get("due") &&
                     start["origin"] == seed.getJSONObject("origin").contentFields()) { invalid }
             }
-            return ContentChecks.Plan(head, false, true, folder, card.toString())
+            val restored = if (fallback) JSONObject(card.toString()).apply {
+                if (directory) put("parentId", home)
+                else put("parentId", JSONObject.NULL).put("folderId", home)
+            } else card
+            return ContentChecks.Plan(head, false, true, folder, restored.toString())
         }
     }
 }

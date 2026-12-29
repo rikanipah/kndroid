@@ -11,6 +11,7 @@ try {
  ;({createShareBook}=require(root+'/src/sync/runtime/share-book.ts'))
  ;({signedSyncHeaders}=require(root+'/src/sync/auth-transport/request-auth.ts'))
  ;({syncPeerPost}=require(root+'/src/sync/auth-transport'))
+ require(root+'/src/sync/auth-transport').configureSyncCategory('test')
  ;({createDeviceBook,verifyDevice}=require(root+'/src/sync/runtime/device-pairing.ts'))
  ;({canTransfer,receiveShare}=require(root+'/src/sync/runtime/library-sharing.ts'))
 } finally {
@@ -50,7 +51,7 @@ module.exports = (dir,mobile=false,ids={})=>{
   const body=JSON.stringify({challenge:randomUUID()})
   const headers=signedSyncHeaders('fixture','POST',path,body)
   const probe=async h=>{
-   const result=await fetch('http://'+peer+path,{method:'POST',headers:h,body,signal,redirect:'error'})
+   const result=await fetch('http://'+peer+path,{method:'POST',headers:{...h,'x-kasaneri-category':'test'},body,signal,redirect:'error'})
    await result.text()
    return result.status
   }

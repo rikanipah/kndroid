@@ -10,8 +10,13 @@ const {verifyOffline,offlineApi} = require('./restore-offline.cjs')
 async function stackedReviews(service, regrade, retainFirst) {
  const wait = () => new Promise(resolve => setTimeout(resolve, 8))
  const grade = (snap,rating) => service.grade({sessionId:snap.sessionId,token:snap.item.token,revision:snap.item.revision,rating})
+ const mixed = process.env.KN_TEST_MIXED_FSRS === '1'
  const next = grade(service.start(),3)
  await wait()
+ if(mixed){
+  const config=service.config()
+  await service.saveConfig({...config,settings:{...config.settings,fsrsVersion:'FSRS-7',fsrsWeights:[]}})
+ }
  grade(next,4)
  await wait()
  let restored = service.undo()
@@ -132,10 +137,11 @@ for (const {mode, name, gap, hierarchy, interaction} of cases) test(name, async 
     const data=randomBytes(3200),asset=createHash('sha256').update(data).digest('hex')
     fs.writeFileSync(join(dir,'assets',asset),data)
     db.registerAsset({id:asset,filename:'trash.bin',mime:'application/octet-stream',size:data.length,relativePath:asset})
-    const folder=mode.endsWith('子树')?db.create({kind:'folder',title:'已删目录'}).node.id:null
+    const folder=mode.includes('子树')?db.create({kind:'folder',title:'已删目录'}).node.id:null
+    const inner=mode.includes('单独目录')?db.create({kind:'folder',title:'恢复内层',parentId:folder}).node.id:null
     const kind=mode.includes('复习')?'cloze':mode.includes('提取')?'material':'topic'
-    const other=db.create({kind,title:'仍在回收站',content:'原文😀![[asset:'+asset+']]',answer:'保留答案',parentId:folder??card.parentId}).node
-    trashedId=other.id
+    const other=db.create({kind,title:'仍在回收站',content:'原文😀![[asset:'+asset+']]',answer:'保留答案',parentId:inner??folder??card.parentId}).node
+    trashedId=mode.includes('子树单独')?(inner??other.id):folder??other.id
     const journal=new api.ContentJournal(db)
     if(mode!=='回收站未还原')service.register(other.id)
     if(mode.endsWith('重连还原') || folder)journal.captureDirty()
@@ -218,6 +224,10 @@ for (const {mode, name, gap, hierarchy, interaction} of cases) test(name, async 
     if(resetBefore)await service.saveDeckConfig({folderId:leaf,overrides:null})
     beforeConfig=service.deckConfig(leaf)
    }
+   if(process.env.KN_TEST_FSRS7==='1'){
+    const config=service.config()
+    await service.saveConfig({...config,settings:{...config.settings,fsrsVersion:'FSRS-7',fsrsWeights:[]}})
+   }
    let clock=Date.now()
    if(automatic){
     service=await api.StudyService.create(db,()=>clock)
@@ -278,6 +288,14 @@ for (const {mode, name, gap, hierarchy, interaction} of cases) test(name, async 
     await new Promise(resolve=>setTimeout(resolve,5))
     if(!stopped)grade(next,4)
     service.stop('review')
+   }
+   if(process.env.KN_TEST_MIXED_FSRS==='1' && stacked && !reconnect && !priorGrades){
+    const rows=db.query('SELECT DISTINCT algorithm_version FROM review_log WHERE node_id=?').all(rev.id)
+    assert.deepEqual(rows.map(r=>r.algorithm_version).sort(),['ts-fsrs/6.0.0:FSRS-6','ts-fsrs/6.0.0:FSRS-7'])
+   }
+   if(process.env.KN_TEST_FSRS7==='1'){
+    const versions=db.query('SELECT DISTINCT algorithm_version FROM review_log WHERE node_id=?').all(rev.id)
+    assert.deepEqual(versions.map(row=>row.algorithm_version),['ts-fsrs/6.0.0:FSRS-7'])
    }
    if(stacked){
     reviewId=rev.id
@@ -515,7 +533,23 @@ for (const {mode, name, gap, hierarchy, interaction} of cases) test(name, async 
   }
   if (hierarchy && !gap) afterTree = await hierarchy.extend(updated, fixture, api.StudyService)
   if(!settingsOnly && !addOnly && !holdTopic)updated.save({id:nodeId,revision:updated.getNode(nodeId).revision,content:'重连新文 '+content,answer})
-  if(mode.endsWith('重连还原'))updated.trashRestore(trashedId)
+  if(mode.endsWith('重连还原')){
+   const restored=updated.trashRestore(trashedId)
+   if(mode.includes('子树单独')){
+    assert.equal(restored.parentId,'folder:unfiled')
+    if(mode.includes('单独目录')){
+     const child=updated.query("SELECT parent_id,deleted_at FROM nodes WHERE title='仍在回收站'").get()
+     assert.equal(child.parent_id,trashedId)
+     assert.notEqual(child.deleted_at,null)
+    }else assert.equal(updated.query("SELECT folder_id FROM nodes WHERE id=?").get(trashedId).folder_id,'folder:unfiled')
+    assert.equal(updated.query("SELECT count(*) AS n FROM nodes WHERE title='已删目录' AND deleted_at IS NOT NULL").get().n,1)
+    if(mode.includes('拒绝移位'))updated.move(trashedId,updated.create({kind:'folder',title:'另一个目录'}).node.id)
+    if(mode.includes('拒绝编辑')){
+     const node=updated.getNode(trashedId)
+     updated.save({id:trashedId,revision:node.revision,content:'额外编辑',answer:node.answer})
+    }
+   }
+  }
   new api.ContentJournal(updated).captureDirty()
  } finally {updated.close()}
  const channel=api.createRestoreChannel(()=>dir,async()=>assert.fail(),e=>assert.fail(String(e)))
@@ -524,7 +558,7 @@ for (const {mode, name, gap, hierarchy, interaction} of cases) test(name, async 
   join(process.env.KASANERI_DESKTOP,'dist/worker.cjs'),
   {workerData:{libraryDir:dir,contentSync:true,expectedSchema:48}}),()=>{})
  await client.ready
- const server=api.createSyncHttpServer({
+ const server=api.createSyncHttpServer({appCategory:'test',
   onError:e=>assert.fail(String(e)),contentSync:true,requirePriorityScale:true,passphrase:()=>'fixture',verify,
   waitForDatabase:async()=>{},getVersion:()=>'test',deviceId:route.targetId,
   sharing:{allow:r=>grant.allow(r),receive:m=>grant.receive(m)},
@@ -1052,6 +1086,10 @@ for (const {mode, name, gap, hierarchy, interaction} of cases) test(name, async 
    if(linked && phase==='install')await verifyOffline(mobile)
    if((stacked || hierarchy || tags || config || linked || tree || removed || revived) && phase==='restart')assert.ok(checkedMerge)
    if(review){
+    if(process.env.KN_TEST_FSRS7==='1' && review && phase==='install'){
+     const versions=mobile.prepare('SELECT DISTINCT algorithm_version FROM review_log').all()
+     assert.deepEqual(versions.map(row=>row.algorithm_version),['ts-fsrs/6.0.0:FSRS-7'])
+    }
     const rows=mobile.prepare('SELECT rating,undone_at FROM review_log ORDER BY reviewed_at').all()
     if(phase==='install'){
      if(removed || revived)assert.deepEqual(mobile.prepare('SELECT details FROM review_log').all().map(row=>JSON.parse(row.details).deckId),[leaf,leaf])

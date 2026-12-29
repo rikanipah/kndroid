@@ -21,7 +21,7 @@ const shared = buildSync({
 });
 new Function('module', shared.outputFiles[0].text)(desktop);
 const { evaluateTodo, todoOrigin, actualTodoDue, normalizeSettings } = desktop.exports;
-const date = (day, hour, minute = 0) => new Date(2026, 2, day, hour, minute).getTime();
+const date = (day, hour, minute = 0) => Date.UTC(2026, 2, day, hour, minute);
 const card = (id, priority, extra = {}) => ({
   id, priority, kind: 'material', revision: 1, tags: [], title: id, content: '', answer: '', ...extra,
 });
@@ -129,7 +129,7 @@ test('出卡按优先度与卡型，失效令牌和写入失败不推进，撤�
   assert.equal((await api.startTodo(null)).snapshot.item.pushPreview.later, date(8, 6));
 });
 
-test('跨学习日按本地日历落日，错峰仅移动实际日期，不改变算法周期', async () => {
+test('跨学习日按 UTC 日历落日，错峰仅移动实际日期，不改变算法周期', async () => {
   const settings = { dayStartHour: 6, readingFuzz: true, readingInitialDays: 3 };
   const state = engine([
     card('target', 5),
@@ -196,14 +196,19 @@ test('读完和稍后按桌面事件协议原子保存，拒绝后可重试，�
   }
 });
 
-test('暂停和搁置的保存与撤销仍只写本地快照', async () => {
+test('暂停按完成入队和撤销，搁置仅写本地快照', async () => {
   for (const action of ['pause','bury']) {
     const state = engine([card('a', 5)]), api = state.open(), {snapshot} = await api.startTodo(null);
-    state.rejectCommit = state.rejectUndo = true;
+    state.rejectCommit = state.rejectUndo = action === 'bury';
     await grade(api,snapshot,action);
     assert.equal(state.read().readingLogs.length,action==='pause'?1:0);
-    assert.deepEqual(state.ops,[]);
+    if(action==='pause') {
+      assert.equal(state.ops.length,1);
+      assert.equal(state.ops[0].action,'dismiss');
+      assert.equal(JSON.parse(state.ops[0].afterState).enabled,0);
+    } else assert.deepEqual(state.ops,[]);
     assert.equal((await api.todoUndo(snapshot.sessionId)).snapshot.item.id,'a');
+    assert.deepEqual(state.ops,[]);
     assert.deepEqual(state.read().readingLogs,[]);
   }
 });

@@ -5,11 +5,11 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /** 只转换能从首次排程完整重放的普通待办。任何无法表示的业务数据均中止整批换入。 */
-internal class DesktopImport(main: SQLiteDatabase, logs: SQLiteDatabase) {
+internal class DesktopImport(main: SQLiteDatabase, logs: SQLiteDatabase, private val independent: Boolean = false) {
     val snapshot = JSONObject().put("priorityScale", SyncProtocol.ASCENDING)
         .put("relations", JSONArray()).put("prerequisites", JSONArray())
     val heads = JSONObject()
-    val trash = DesktopTrash(main)
+    val trash = DesktopTrash(main, independent)
     val files = linkedMapOf<String, String>()
     val counts = JSONObject()
     val scheduleIds = linkedSetOf<String>()
@@ -20,6 +20,7 @@ internal class DesktopImport(main: SQLiteDatabase, logs: SQLiteDatabase) {
     val deckProfiles: JSONObject
     val deckHistory: DesktopDecks
     val reviews = DesktopReviews(cards)
+    private val restoredOrigins = mutableMapOf<String, DesktopPromotions.Origin>()
     private val kinds = HeldKinds()
     private val links = hashSetOf<Pair<String, String>>()
     private val embed = Regex("""!\[\[asset:([0-9a-f]{64})(?:\|ir-name=([^\]\r\n|]+))?\]\]""")
@@ -40,7 +41,10 @@ internal class DesktopImport(main: SQLiteDatabase, logs: SQLiteDatabase) {
 
     private fun SQLiteDatabase.empty(sql: String) {
         rawQuery("SELECT 1 FROM $sql LIMIT 1", null).use {
-            check(!it.moveToFirst()) { "回溯库包含尚不能完整转换的记录，已停止换库。" }
+            check(!it.moveToFirst()) {
+                if (independent) "桌面资料库包含暂不能完整转换的记录，未导入。"
+                else "回溯库包含尚不能完整转换的记录，已停止换库。"
+            }
         }
     }
 
@@ -61,8 +65,21 @@ internal class DesktopImport(main: SQLiteDatabase, logs: SQLiteDatabase) {
         append(raw, next, raw.length)
     }
 
+    // 历史也要双向核对占位、名称和附件对象，不允许转换时丢失遮挡或裁剪信息。
+    fun historyBody(id: String, raw: String, objects: JSONArray): String {
+        check(independent && links.isEmpty())
+        val expanded = expand(raw, objects)
+        text(id, expanded, raw, objects)
+        links.clear()
+        return expanded
+    }
+
     private fun text(id: String, source: String, raw: String?, objects: JSONArray) {
         check('\uFFFC' !in source)
+        if (objects.length() == 0 && "![[asset:" !in source) {
+            check(raw == source) { "正文与附件对象不一致。" }
+            return
+        }
         var index = 0
         var removed = 0
         val stored = embed.replace(source) { match ->
@@ -90,14 +107,21 @@ internal class DesktopImport(main: SQLiteDatabase, logs: SQLiteDatabase) {
             versions.add(ContentChecks.decode(JSONObject().put("id", r[0]).put("nodeId", r[1])
                 .put("parents", JSONArray(r[2]!!)).put("value", if (r[3] == "null") JSONObject.NULL else JSONObject(r[3]!!)).contentFields()))
         }
-        val plans = ContentChecks.restorePlans(trash.beforeDeletion(versions, ::expand), kinds.previous, trash::unregistered) { check(it in files) }
+        val restored = if (independent) OfflineRestored.read(db) else emptyMap()
+        val dirty = if (independent) offlineNodes(db, versions, restored.keys, ::expand) else emptySet()
+        val verified = OfflineRestored.verify(db, versions, restored, restoredOrigins)
+        val visible = trash.beforeDeletion(versions, ::expand, if (independent) dirty else null)
+        val promoted = if (independent) DesktopPromotions.read(db, trash.rows, visible) + verified else emptySet()
+        val plans = ContentChecks.restorePlans(visible, kinds.previous, trash::unregistered, promoted, independent) { check(it in files) }
         val pending = plans.associateBy { it.head.node }.toMutableMap()
         db.empty("nodes WHERE metadata IS NOT '{}'")
         db.empty("sync_content_local WHERE node_id NOT IN (SELECT id FROM nodes)")
-        db.each(14, """SELECT n.id,n.parent_id,n.kind,n.title,n.position,n.priority,n.content,n.content_objects,
-            n.answer,n.answer_objects,l.version_id,n.folder_id,n.source_id,n.anchor FROM nodes n LEFT JOIN sync_content_local l
-            ON l.node_id=n.id AND l.version_id=l.applied_version_id""") { r ->
+        val created = mutableMapOf<String, String>()
+        db.each(16, """SELECT n.id,n.parent_id,n.kind,n.title,n.position,n.priority,n.content,n.content_objects,
+            n.answer,n.answer_objects,l.version_id,n.folder_id,n.source_id,n.anchor,l.applied_version_id,n.created_at FROM nodes n
+            LEFT JOIN sync_content_local l ON l.node_id=n.id""") { r ->
             val id = r[0]!!
+            r[15]?.let { created[id] = it }
             val plan = checkNotNull(pending.remove(id))
             check(plan.folderId == r[11]) { "待办卡所属文件夹与父链不一致。" }
             val h = plan.head
@@ -105,11 +129,13 @@ internal class DesktopImport(main: SQLiteDatabase, logs: SQLiteDatabase) {
             SourceAnchor.checkRow(v, r[12], r[13])
             // 桌面新建文件夹可不存优先度，升序内容版本按默认值 5 序列化。
             val priority = if (r[2] == "folder" && r[5] == null) "5" else r[5]
-            check((trash.version(id) ?: h.id) == r[10] && v["parentId"] == r[1] && v["kind"] == r[2] && v["title"] == r[3] &&
+            // 离线存档可能尚未发布本地编辑。仍须唯一头、版本编号及当前行全部字段相符。
+            val applied = r[10] == r[14] || (r[14] == null && (independent || trash.version(id) != null || h.id in promoted))
+            check((id in dirty || (applied && (trash.version(id) ?: h.id) == r[10])) && v["parentId"] == r[1] && v["kind"] == r[2] && v["title"] == r[3] &&
                 v["position"].toString() == r[4] && v["priority"].toString() == priority)
             text(id, v["content"] as String, r[6], JSONArray(r[7]!!))
             text(id, v["answer"] as String, r[8], JSONArray(r[9]!!))
-            if (trash.version(id) == null) heads.put(id, h.id)
+            if (!independent && trash.version(id) == null) heads.put(id, h.id)
         }
         check(pending.isEmpty())
         val seeds = plans.mapNotNull { p -> p.head.value?.get("todoStart")?.let { p.head.node to it } }
@@ -127,11 +153,12 @@ internal class DesktopImport(main: SQLiteDatabase, logs: SQLiteDatabase) {
             usedAssets.add(it[1]!!)
         }
         check(links.isEmpty())
-        // 单文件历史只留本机；仅被它引用的附件不进入安卓缓存。
+        // 当前正文清单单独校验。整库历史的引用由独立导入另行核对。
         files.keys.retainAll(usedAssets)
         NewCards.add(snapshot, cards, plans.filterNot { trash.unregistered(it.head.node) }.sortedWith(compareBy<ContentChecks.Plan> {
             (it.head.value!!.get("position") as Number).toLong()
         }.thenBy { it.head.node }))
+        for ((id,card) in cards) created[id]?.let { card.put("createdAt",it) }
         snapshot.put("cards", JSONArray(cards.values.toList()))
     }
 
@@ -150,7 +177,7 @@ internal class DesktopImport(main: SQLiteDatabase, logs: SQLiteDatabase) {
         }
     }
 
-    private fun history(db: SQLiteDatabase): Set<String> {
+    private fun history(db: SQLiteDatabase, main: SQLiteDatabase): Set<String> {
         db.empty("study_operations s WHERE kind='fsrs' AND NOT EXISTS " +
             "(SELECT 1 FROM review_log r WHERE r.event_id=s.event_id)")
         db.empty("anki_review_log")
@@ -158,19 +185,28 @@ internal class DesktopImport(main: SQLiteDatabase, logs: SQLiteDatabase) {
         db.empty("study_operations s LEFT JOIN reading_log r USING(event_id) WHERE s.kind='reading' AND " +
             "(r.event_id IS NULL OR s.node_id IS NOT r.node_id OR s.reviewed_at IS NOT r.reviewed_at OR " +
             "s.undone_at IS NOT r.undone_at)")
-        db.empty("reading_log r WHERE NOT EXISTS (SELECT 1 FROM study_operations s " +
-            "WHERE s.kind='reading' AND r.event_id=s.event_id)")
+        val unpaired = "reading_log r WHERE NOT EXISTS (SELECT 1 FROM study_operations s " +
+            "WHERE s.kind='reading' AND r.event_id=s.event_id)"
+        val extras = if (independent) DesktopReadingExtras(main, cards) else null
+        if (extras == null) db.empty(unpaired)
+        else db.each(7, "SELECT event_id,node_id,reviewed_at,action,before_state,after_state,undone_at FROM " +
+            "$unpaired ORDER BY reviewed_at") { extras.mobile(it) }
         val ops = mutableListOf<JSONObject>()
-        reviews.load(db, ops, deckHistory)
+        val promoted = DesktopPromotions.history(cards, trash.rows)
+        check(restoredOrigins.keys.none { it in promoted }) { "回收站还原目录记录重复。" }
+        val folders = promoted + restoredOrigins
+        reviews.load(db, ops, deckHistory, folders)
         val pausedCards = mutableSetOf<String>()
-        db.each(9, """SELECT r.event_id,r.node_id,r.reviewed_at,r.action,r.before_state,r.after_state,
-            r.undone_at,s.before_state,s.after_state FROM reading_log r JOIN study_operations s USING(event_id)""") { r ->
+        db.each(10, """SELECT r.event_id,r.node_id,r.reviewed_at,r.action,r.before_state,r.after_state,
+            r.undone_at,s.before_state,s.after_state,s.session_id FROM reading_log r JOIN study_operations s USING(event_id)""") { r ->
             val paused = reviews.leeches.pausedBefore(r[1]!!, r[2]!!.toLong())
             if (paused) {
                 check(r[6] == null && cards.getValue(r[1]!!).get("kind") == "cloze")
                 pausedCards.add(r[1]!!)
             }
-            matchReading(r[4]!!, r[7]!!, paused)
+            val prior = JSONObject(r[7]!!)
+            extras?.reading(r, prior)
+            matchReading(r[4]!!, prior.toString(), paused)
             matchReading(r[5]!!, r[8]!!, paused)
             val op = JSONObject().put("id", r[0]).put("kind", "reading").put("nodeId", r[1])
                 .put("reviewedAt", r[2]!!.toLong()).put("action", r[3]).put("beforeState", r[4])
@@ -179,9 +215,18 @@ internal class DesktopImport(main: SQLiteDatabase, logs: SQLiteDatabase) {
             check(r[0]!!.isNotBlank() && !r[0]!!.startsWith("schedule:"))
             ops.add(op)
         }
+        extras?.let { source ->
+            db.each(2, "SELECT node_id,after_state FROM study_operations WHERE session_id='sync-schedule-v1' AND kind='schedule'") {
+                source.findExcerpt(it[0]!!, it[1]!!)
+            }
+        }
         val queueHistory = DesktopQueueHistory(kinds)
         db.each(7, """SELECT event_id,node_id,reviewed_at,before_state,after_state,session_id,undone_at
             FROM study_operations WHERE kind='schedule'""") { r ->
+            if (extras?.consume(r) == true) {
+                if (r[5] == "sync-schedule-v1") check(scheduleIds.add(r[0]!!))
+                return@each
+            }
             check(r[5] == "sync-schedule-v1" && r[6] == null && scheduleIds.add(r[0]!!))
             val payload = JSONObject(r[4]!!)
             val info = JSONObject(payload.get("details") as String)
@@ -203,6 +248,8 @@ internal class DesktopImport(main: SQLiteDatabase, logs: SQLiteDatabase) {
                 reviews.enroll(r[1]!!, r[2]!!.toLong(), before, after, payload, info)
                 return@each
             }
+            if (info.has("todoShift")) checkNotNull(extras).undo(r,payload,info)
+            else extras?.laterUndo(r,info)
             check(payload.length() == 4 && payload.get("compensation") == true &&
                 payload.get("localClear") === JSONObject.NULL)
             val target = info.getJSONObject("target")
@@ -217,14 +264,18 @@ internal class DesktopImport(main: SQLiteDatabase, logs: SQLiteDatabase) {
                 .put("undoneAt", JSONObject.NULL))
         }
         reviews.leeches.prepare(ops, cards, queueHistory)
-        val batch = ReviewChanges.prepare(ops, pausedCards)
+        val batch = ReviewChanges.prepare(ops, pausedCards, reviews.previousModels)
         val events = batch.readings
         check(events.all { it.node in pausedCards || cards.getValue(it.node).get("kind") != "cloze" })
-        reviews.replay(snapshot, batch, queueHistory)
+        reviews.replay(snapshot, batch, queueHistory, if (independent) main else null)
         // 先重建暂停时的待办队列，再从该排程逐条核对读完记录。
         val automatic = reviews.leeches.restore(cards)
         for (event in events) check(receipts.put(event.id, ReadingChanges.fingerprint(event.op)) == null)
-        ReadingChanges.restore(snapshot, cards, events, queueHistory)
+        ReadingChanges.restore(snapshot, cards, events, queueHistory) { event ->
+            folders[event.node]?.takeIf { event.time <= it.deletedAt }?.folder
+        }
+        extras?.verify()
+        extras?.finishReplay(snapshot)
         queueHistory.verify(cards)
         return automatic
     }
@@ -256,15 +307,20 @@ internal class DesktopImport(main: SQLiteDatabase, logs: SQLiteDatabase) {
 
     init {
         main.empty("review_cards WHERE algorithm IS NOT 'fsrs' OR enabled NOT IN (0,1) OR typeof(buried_until)<>'integer'")
-        for (table in listOf("external_links","sync_content_dirty",
+        if (!independent) main.empty("sync_content_dirty")
+        for (table in listOf("external_links",
             "sync_content_pending","anki_sources","sync_discarded_events","relation_upgrade_v48")) main.empty(table)
-        main.empty("""settings WHERE key NOT IN ('syncOpIndexId','ankiTrainingContextV1','holdUpgradeV1',
+        // 普通导出包可能携带设备配置，只允许忽略已知本机键，不读取其值。
+        val ignored = if (independent) """key NOT IN ('localArchiveHead','archiveDayStartMinutes','localBackupAt','localBackupHistory','syncSettings',
+            'syncSecret','syncDeviceName','backupSettings','localRestoreGeneration')
+            AND key NOT GLOB 'readingPendingGrade:*' AND key NOT GLOB 'creationUndoReading:*' AND key NOT GLOB 'cardReadingPoints:*' AND key NOT GLOB 'syncPointHistoryV1:*' AND key NOT GLOB 'syncContentAck:*' AND key NOT GLOB 'trashPromotedChildren:*' AND """ else ""
+        main.empty("""settings WHERE ${ignored}key NOT IN ('syncOpIndexId','ankiTrainingContextV1','holdUpgradeV1',
             'todoAlgorithmV1','convertedRelationEventsV48','temporaryRelationRemovalsV48','libraryUpgradeV48',
             'studySettings','fontSize','theme','shortcuts',
             'studySeededV3','dailyLimitValuesV1','syncContentIndexId','syncContentSequence')
             AND key <> 'settingsLocalDeviceId' AND key NOT GLOB 'deckSyncMeta:*' AND key NOT GLOB 'deckSyncReset:*'
             AND key NOT GLOB 'todoOrigin:*' AND key NOT GLOB 'todoStart:*'""")
-        main.each(2, "SELECT source,uses FROM local_restore_counts") { r ->
+        if (!independent) main.each(2, "SELECT source,uses FROM local_restore_counts") { r ->
             check(Regex("[0-9a-f]{64}").matches(r[0]!!) && r[1]!!.toLong() in 1L..9007199254740991L)
             counts.put(r[0]!!, r[1]!!.toLong())
         }
@@ -272,12 +328,16 @@ internal class DesktopImport(main: SQLiteDatabase, logs: SQLiteDatabase) {
         nodes(main)
         deckHistory = DesktopDecks(main, snapshot, cards)
         studyProfiles = StudyProfiles.restore(main, snapshot)
+        if (independent) main.each(1, "SELECT value FROM settings WHERE key='studySettings'") { r ->
+            val local = JSONObject(r[0]!!)
+            if (local.has("trashRetentionDays")) OfflineCleanup.setDays(snapshot, local.get("trashRetentionDays"))
+        }
         deckProfiles = DeckProfiles.restore(main, snapshot)
         val memory = MemoryReceipts(deckHistory.events)
         main.each(1, "SELECT event_id FROM retired_memory_events ORDER BY event_id") { memory.add(it[0]) }
         retiredMemory = memory.ids
         kinds.stage(main, cards, trash)
-        val automatic = history(logs)
+        val automatic = history(logs, main)
         reviews.verify(main, kinds.reviewIds, trash)
         val reviewed = reviews.grades.keys.toMutableSet()
         val indexed = receipts.keys.toMutableSet()
@@ -296,6 +356,11 @@ internal class DesktopImport(main: SQLiteDatabase, logs: SQLiteDatabase) {
         schedules(main)
         // 当前标签不能代替历史评分时的状态。核对两种排程后再还原。
         DesktopTags.restore(main, cards, automatic)
-        trash.separate(snapshot, deckHistory.systemProof)
+        if (independent) {
+            // 手动导入在确认后还原整批。缺少首次排程时不能擅自造卡或遗漏卡片。
+            check(trash.rows.keys().asSequence().none { trash.unregistered(it as String) }) {
+                "回收站含未建立排程的卡片，请先在桌面还原后再导入。"
+            }
+        } else trash.separate(snapshot, deckHistory.systemProof)
     }
 }

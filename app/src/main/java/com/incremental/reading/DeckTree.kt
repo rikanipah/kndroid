@@ -6,6 +6,61 @@ import org.json.JSONObject
 internal object DeckTree {
     const val standard = "review-deck:default"
 
+    // 普通同步没有回溯凭据。只确认已存在且摘要、上级、名称、顺序、卡片归属全部一致的记录。
+    fun verifiedContainers(ops: List<JSONObject>, snapshot: String?): List<JSONObject> {
+        val root by lazy { JSONObject(checkNotNull(snapshot)) }
+        fun index(key: String): Map<String, JSONObject> {
+            val rows = root.getJSONArray(key)
+            return (0 until rows.length()).map { rows.getJSONObject(it) }.associateBy { it.getString("id") }
+                .also { check(it.size == rows.length()) }
+        }
+        val cards by lazy { index("cards") }
+        val decks by lazy { index("decks").also { validate(it) } }
+        val systems by lazy { index("systemFolders") }
+        val confirmed = mutableSetOf<String>()
+        val memberships = mutableSetOf<String>()
+        val remaining = ops.filterNot { op ->
+            if (op.opt("kind") != "memory") return@filterNot false
+            val id = op.getString("nodeId")
+            when (op.opt("action")) {
+                "review_deck_card" -> {
+                    val target = DeckMembership.verifiedTarget(op)
+                    val card = cards.getValue(id)
+                    check(card.get("deckId") == target && (card.get("kind") == "cloze" ||
+                        (card.optJSONObject("state")?.length() ?: 0) > 0)) {
+                        "两端卡片的牌组归属不同，已保留本机内容。"
+                    }
+                    memberships.add(target)
+                    return@filterNot true
+                }
+                "review_deck" -> confirmed.add(id)
+                "system_folder" -> check(id == SystemTree.standard)
+                else -> return@filterNot false
+            }
+            val edge = JSONObject(op.get("afterState") as String)
+            val payload = edge.getJSONObject("payload")
+            check(edge.get("a") == id && edge.get("state") == "on" && edge.get("b") == "__container__" &&
+                edge.length() == 5 && edge.get("scope") == op.get("action") &&
+                op.get("beforeState") == "{}" && op.get("details") == "{}" && op.get("undoneAt") === JSONObject.NULL)
+            if (op.get("action") == "review_deck") DeckRename.decode(JSONObject(op.toString()), null)
+            else {
+                check(op.get("action") == "system_folder" && op.get("reviewedAt") is Number)
+                SystemTree().record("system_folder", id, "__container__", "on", payload,
+                    ReviewReplay.millis(op.get("reviewedAt")), op.getString("id"))
+            }
+            val local = if (id == SystemTree.standard) systems.getValue(id) else decks.getValue(id)
+            check(listOf("title", "parentId", "position").all { local.get(it) == payload.get(it) }) {
+                "两端目录不一致，已保留本机内容。"
+            }
+            true
+        }
+        check(confirmed.containsAll(memberships) && confirmed.all { id ->
+            val parent = decks.getValue(id).opt("parentId")
+            parent === JSONObject.NULL || parent is String && parent in confirmed
+        }) { "缺少完整的牌组归属或上级记录。" }
+        return remaining
+    }
+
     fun deletedHead(id: String, prior: JSONObject?, time: Long, event: String): JSONObject {
         check(id != standard && prior != null && !prior.optBoolean("deleted")) { "缺少删除前的牌组凭据。" }
         return JSONObject(prior.toString()).put("time", time).put("event", event).put("deleted", true)

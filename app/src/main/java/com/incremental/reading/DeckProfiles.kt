@@ -7,7 +7,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
 
-/** 仅接收可用现有复习日志重放的 FSRS-6 牌组覆盖。保持桌面字段顺序和显式空额度。 */
+/** 牌组覆盖按模型核对参数数量。保持桌面字段顺序和显式空额度。 */
 internal object DeckProfiles {
     private const val key = "deckOverrides:"
     private val fields = listOf("desiredRetention", "maximumInterval", "enableShortTerm", "fsrsVersion",
@@ -32,9 +32,9 @@ internal object DeckProfiles {
         "leechAction" -> v in setOf("tag", "suspend")
         "learningSteps", "relearningSteps" -> array(v, 0..20) { it is String && step.matches(it) }
         "easyDays" -> array(v, 7..7) { number(it, 0.0001, 1.0) }
-        "fsrsVersion" -> v == "FSRS-6"
-        "fsrsWeights" -> v is JSONArray && v.length() in setOf(0,17,19,21) &&
-            array(v, 0..21) { it is Number && it.toDouble().isFinite() }
+        "fsrsVersion" -> v == "FSRS-6" || v == "FSRS-7"
+        "fsrsWeights" -> v is JSONArray && v.length() in setOf(0,17,19,21,34) &&
+            array(v, 0..34) { it is Number && it.toDouble().isFinite() }
         "ignoreRevlogsBefore" -> v == "" || v is String && Regex("[0-9]{4}-[0-9]{2}-[0-9]{2}").matches(v) &&
             runCatching { java.time.LocalDate.parse(v).year > 0 }.getOrDefault(false)
         else -> false
@@ -45,16 +45,35 @@ internal object DeckProfiles {
         is Number -> {
             val n = v.toDouble()
             check(n.isFinite() && kotlin.math.abs(n) <= 9007199254740991.0)
-            val value = BigDecimal.valueOf(n).stripTrailingZeros()
-            if (n != 0.0 && kotlin.math.abs(n) < 1e-6) value.toString().lowercase() else value.toPlainString()
+            if (n == 0.0) "0"
+            else if (kotlin.math.abs(n) < 1e-6) BigDecimal.valueOf(n).stripTrailingZeros().toString().lowercase()
+            else rustShortest(n)
         }
         is JSONArray -> (0 until v.length()).joinToString(",", "[", "]") { encode(v.get(it)) }
         else -> v.toString()
     }
 
+    fun checkModel(value: JSONObject, defaultModel: String? = null) {
+        val model = if (value.has("fsrsVersion")) value.getString("fsrsVersion") else defaultModel ?: return
+        val count = value.optJSONArray("fsrsWeights")?.length() ?: 0
+        check(count == 0 || (model == "FSRS-7" && count == 34) ||
+            (model == "FSRS-6" && count in setOf(17,19,21))) { "模型和参数数量不一致。" }
+    }
+
+    // 与桌面 Rust f64 最短表示一致：相同的最短位数下按 HALF_UP 取尾数，避免 1.8722000122070312/313 这类并列尾差。
+    private fun rustShortest(n: Double): String {
+        val exact = BigDecimal(n)
+        for (digits in 1..17) {
+            val cand = exact.round(java.math.MathContext(digits, java.math.RoundingMode.HALF_UP)).stripTrailingZeros()
+            if (cand.toDouble() == n) return cand.toPlainString()
+        }
+        return BigDecimal.valueOf(n).stripTrailingZeros().toPlainString()
+    }
+
     internal fun valueHash(value: Any): String {
         if (value === JSONObject.NULL) return hash("null")
         check(value is JSONObject && value.length() > 0)
+        checkModel(value)
         val names = fields.filter { value.has(it) }
         check(names.size == value.length()) { "牌组含未支持的排程字段。" }
         return hash(names.joinToString(",", "{", "}") { name ->
@@ -64,7 +83,7 @@ internal object DeckProfiles {
         })
     }
 
-    private fun head(id: String, snap: JSONObject): JSONObject {
+    internal fun head(id: String, snap: JSONObject): JSONObject {
         val name = key + id
         val dev = snap.get("deviceId") as String
         val at = snap.get("updatedAt")

@@ -20,7 +20,7 @@ internal fun stageAttachment(
         val hash = MessageDigest.getInstance("SHA-256")
         checkNotNull(open()).use { input ->
             FileOutputStream(tmp).use { out ->
-                val buffer = ByteArray(65536)
+                val buffer = ByteArray(524288)
                 var size = 0L
                 while (true) {
                     val n = input.read(buffer)
@@ -34,7 +34,7 @@ internal fun stageAttachment(
                 out.fd.sync()
             }
         }
-        val id = hash.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
+        val id = AssetPaths.hexDigest(hash.digest())
         publish(tmp, id)
         return id
     } finally {

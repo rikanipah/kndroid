@@ -17,7 +17,7 @@ internal object RelationAnchor {
         val source = row.get("sourceId") as String
         check(source == a || source == b)
         val prefix = ""","sourceId":""" + ContentChecks.quote(source) + ""","anchor":"""
-        if (row.get("anchor") === JSONObject.NULL) return prefix + "null"
+        if (row.isNull("anchor")) return prefix + "null"
         return prefix + encode(row.getJSONObject("anchor"), "related")
     }
 

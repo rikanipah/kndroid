@@ -31,15 +31,17 @@ internal class InvitationReceiver(
         val until = System.nanoTime() + 120_000_000_000L
         while (current() && !server.isClosed && System.nanoTime() < until) {
             val accepted = try { server.accept() } catch (_: java.net.SocketTimeoutException) { continue }
+                catch (e: java.net.SocketException) { if (server.isClosed) return null else throw e }
             accepted.use { peer ->
                 socket = peer
                 if (!current() || server.isClosed) return null
                 peer.soTimeout = 3000
-                val result = try { handle(peer.getInputStream(), minOf(until, System.nanoTime() + 4_000_000_000L)) }
+                var earlyStatus: String? = null
+                val result = try { handle(peer.getInputStream(), minOf(until, System.nanoTime() + 4_000_000_000L)) { earlyStatus = it } }
                     catch (_: Exception) { null }
-                val body = (result?.first ?: "{}").toByteArray()
-                val status = if (result == null) "403 Forbidden" else "200 OK"
-                val headers = "HTTP/1.1 $status\r\nX-Sync-Protocol: 2\r\nContent-Type: application/json\r\n" +
+                val body = if (earlyStatus != null) byteArrayOf() else (result?.first ?: "{}").toByteArray()
+                val status = earlyStatus ?: if (result == null) "403 Forbidden" else "200 OK"
+                val headers = "HTTP/1.1 $status\r\n${SyncCategory.responseHeader}X-Sync-Protocol: 2\r\nContent-Type: application/json\r\n" +
                     "Connection: close\r\nContent-Length: ${body.size}\r\n\r\n"
                 runCatching { peer.getOutputStream().apply { write(headers.toByteArray()); write(body); flush() } }
                 socket = null
@@ -49,7 +51,7 @@ internal class InvitationReceiver(
         return null
     }
 
-    private fun handle(raw: InputStream, deadline: Long): Pair<String, JSONObject?> {
+    private fun handle(raw: InputStream, deadline: Long, respond: (String) -> Unit): Pair<String, JSONObject?>? {
         val input = raw.buffered()
         var quota = 8192
         fun line(): String {
@@ -66,6 +68,7 @@ internal class InvitationReceiver(
             }
         }
         val path = when (line()) {
+            "OPTIONS ${SyncCategory.PATH} HTTP/1.1" -> SyncCategory.PATH
             "POST /sync/health HTTP/1.1" -> "/sync/health"
             "POST /sync/share HTTP/1.1" -> "/sync/share"
             else -> error("未知请求")
@@ -77,6 +80,8 @@ internal class InvitationReceiver(
             val key = item.substringBefore(':').lowercase()
             check(':' in item && key.matches(Regex("[a-z0-9-]+")) && headers.put(key, item.substringAfter(':').trim()) == null)
         }
+        val method = if (path == SyncCategory.PATH) "OPTIONS" else "POST"
+        SyncCategory.earlyStatus(headers, method, path)?.let { respond(it); return null }
         check("transfer-encoding" !in headers && "content-encoding" !in headers && headers["x-sync-protocol"] == "2")
         val length = headers.getValue("content-length").toInt()
         check(length in 1..4096)

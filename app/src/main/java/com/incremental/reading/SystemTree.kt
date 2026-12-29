@@ -65,6 +65,11 @@ internal class SystemTree(private val proof: JSONObject = emptyProof()) {
         }
     }
 
+    fun verifiedProof(root: JSONObject): JSONObject {
+        project(root, false)
+        return proof
+    }
+
     private val dirs = proof.getJSONObject(folders)
     private val owners = proof.getJSONObject(members)
     private val links = proof.getJSONObject(parents)
@@ -190,6 +195,34 @@ internal class SystemTree(private val proof: JSONObject = emptyProof()) {
             }
         }
         project(root, false)
+        return proof
+    }
+
+    /** 供流式大库恢复构造体系树绑定凭据（不依赖整库 cards 内存对象）。 */
+    fun restoreProofOnly(db: SQLiteDatabase): JSONObject {
+        db.rawQuery("SELECT id,title,parent_id,position,deleted_at FROM system_folders ORDER BY position,id", null).use { r ->
+            while (r.moveToNext()) {
+                val id = r.getString(0)
+                val title = r.getString(1)
+                val parent = if (r.isNull(2)) JSONObject.NULL else r.getString(2)
+                val pos = r.getLong(3)
+                if (!dirs.has(id)) {
+                    val row = prior(JSONObject().put("title", title).put("parentId", parent).put("position", pos))
+                    if (!r.isNull(4)) row.put("deleted", true)
+                    dirs.put(id, row)
+                }
+            }
+        }
+        db.rawQuery("SELECT node_id,folder_id,parent_card_id,position FROM system_cards", null).use { r ->
+            while (r.moveToNext()) {
+                val id = r.getString(0)
+                val owner = r.getString(1)
+                val pos = r.getLong(3)
+                if (!owners.has(id)) {
+                    owners.put(id, prior(JSONObject().put("containerId", owner).put("position", pos)))
+                }
+            }
+        }
         return proof
     }
 

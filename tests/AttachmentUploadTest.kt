@@ -27,6 +27,16 @@ fun main(args: Array<String>) {
         val item = AttachmentUpload.pending(rows, local, bases).single()
         check(item.ids == setOf(id))
         check(AttachmentUpload.pending(rows, local, emptyMap<String,String>()).isEmpty())
+        // 桌面共同基线不带后缀，旧库本地同附件带 |ir-mask=null：同标识同顺序不算删除或替换。
+        val suffixed = original + mapOf("content" to "原文 ![[asset:$id|ir-mask=null]]", "answer" to "![[asset:$id|ir-mask=null]]")
+        val withAssetBase = listOf(ContentChecks.Version("v2", "c", emptyList(),
+            original + mapOf("content" to "原文 ![[asset:$id]]", "answer" to "![[asset:$id]]")))
+        val suffixedBases = mapOf(base.node to "v2")
+        check(AttachmentUpload.pending(withAssetBase, mapOf(base.node to suffixed), suffixedBases).isEmpty())
+        val other = "f".repeat(64)
+        check(runCatching {
+            AttachmentUpload.pending(withAssetBase, mapOf(base.node to (suffixed + ("content" to "原文 ![[asset:$other]]"))), suffixedBases)
+        }.isFailure)
         check(runCatching {
             AttachmentUpload.pending(rows, mapOf(base.node to card + ("readingPointsProtected" to true)), bases)
         }.isFailure)
@@ -53,7 +63,7 @@ fun main(args: Array<String>) {
             check(confirmed.id == receipt && confirmed.value!!["content"] == text)
             check(AttachmentUpload.pending(pulled,local,bases).isEmpty())
             val all = rows.associate { it.node to checkNotNull(it.value) } + local
-            check(ContentChecks.plan(pulled,all,rows.associate { it.node to it.id }) { check(it == id) }.none { it.update })
+            check(ContentChecks.plan(pulled, all, rows.associate { it.node to it.id }, ensureAsset = { check(it == id) }).none { it.update })
         }
         println("PASS attachment upload, interrupted resume and duplicate reference")
     } finally {

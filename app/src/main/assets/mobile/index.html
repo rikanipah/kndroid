@@ -1,13 +1,16 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="dark">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1" />
-  <title>Kasaneri 手机端预览</title>
-  <link rel="stylesheet" href="./katex/katex.min.css" />
+  <title>Kasaneri</title>
+  <link rel="icon" href="data:," />
   <link rel="stylesheet" href="./styles.css" />
+  <link rel="stylesheet" href="./katex/katex.min.css" media="print" onload="this.media='all'" />
+  <link rel="stylesheet" href="./statistics.css" media="print" onload="this.media='all'" />
 </head>
-<body data-theme="light" data-frame="phone">
+<body data-theme="dark" data-frame="full" data-env="android">
+  <script src="./startup.js"></script>
   <div class="dev-bar" id="dev-bar">
     <div class="dev-bar-left">
       <span class="dev-dot"></span>
@@ -16,7 +19,7 @@
     </div>
     <div class="dev-bar-right">
       <button type="button" class="dev-btn" id="btn-toggle-frame">满屏视图</button>
-      <button type="button" class="dev-btn" id="btn-dev-theme">深色模式</button>
+      <button type="button" class="dev-btn" id="btn-dev-theme">浅色模式</button>
       <button type="button" class="dev-btn dev-btn-warn" id="btn-reset-db">重置测试库</button>
     </div>
   </div>
@@ -29,7 +32,7 @@
     </div>
   </div>
 
-  <script src="./offline-engine.js"></script>
-  <script src="./app.js"></script>
+  <script defer src="./offline-engine.js"></script>
+  <script defer src="./app.js"></script>
 </body>
 </html>

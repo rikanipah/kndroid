@@ -21,6 +21,7 @@ async function run(mode, version, scale) {
   const history = mode==='undo' ? require('./review-undo.json') : require('./reading-undo.json')[mode]
   let round = 0
   const server = createSyncHttpServer({
+    appCategory: 'test',
     contentSync:true, requirePriorityScale:true, verify, passphrase:()=> '合成/口令',
     getVersion:()=>version, deviceId:'test-desktop', waitForDatabase:async()=>{},
     onError:e=>errors.push(e), call:async (action,input)=>{

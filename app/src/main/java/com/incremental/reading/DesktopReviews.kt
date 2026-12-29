@@ -8,7 +8,7 @@ internal class DesktopReviews(private val cards: Map<String, JSONObject>) {
     val leeches = DesktopLeeches()
     val grades = linkedMapOf<String, JSONObject>()
     private val starts = hashMapOf<String, Long>()
-    private val version = "ts-fsrs/6.0.0:FSRS-6"
+
 
     fun enroll(id: String, at: Long, before: JSONObject, after: JSONObject, payload: JSONObject, info: JSONObject) {
         val card = cards.getValue(id)
@@ -36,16 +36,21 @@ internal class DesktopReviews(private val cards: Map<String, JSONObject>) {
                 reading.get("enabled") == 1 - enabled && reading.get("due_at") == card.get("readingDueAt") &&
                 reading.get("interval_ms") == 0 && reading.get("reps") == 0 && reading.get("last_read_at") === JSONObject.NULL &&
                 review.get("enabled") == enabled && review.get("stage") == 0 && review.get("day_learning") == 0 &&
-                review.get("algorithm_version") == version && review.getLong("due_at") == due &&
+                ReviewReplay.supports(review.get("algorithm_version")) && review.getLong("due_at") == due &&
                 state.get("cardId") == id && state.get("state") == 0 && state.get("reps") == 0 &&
                 state.get("lapses") == 0 && state.get("lastReviewAt") === JSONObject.NULL &&
                 ReviewReplay.millis(state.get("dueAt")) == due)
         }
         card.put("enabled", true).put("readingEnabled", false).put("dueAt", at)
+            .put("algorithmVersion", after.getJSONObject("review").getString("algorithm_version"))
             .put("state", JSONObject(after.getJSONObject("review").getString("state")))
     }
 
-    fun load(db: SQLiteDatabase, ops: MutableList<JSONObject>, decks: DesktopDecks) {
+    // 操作前的模型来自桌面评价快照，不能用本次评分采用的模型替代。
+    val previousModels = mutableMapOf<String, String>()
+
+    fun load(db: SQLiteDatabase, ops: MutableList<JSONObject>, decks: DesktopDecks,
+             folders: Map<String, DesktopPromotions.Origin>) {
         db.rawQuery("""SELECT r.event_id,r.node_id,r.reviewed_at,r.rating,r.algorithm_version,r.before_state,
             r.after_state,r.details,r.undone_at,s.before_state,s.after_state,r.before_stage FROM review_log r
             LEFT JOIN study_operations s ON s.event_id=r.event_id AND s.kind='fsrs' AND r.node_id=s.node_id
@@ -55,7 +60,8 @@ internal class DesktopReviews(private val cards: Map<String, JSONObject>) {
                 val id = r.getString(1)
                 val time = r.getString(2).toLong()
                 val rating = r.getString(3).toInt()
-                check(event.isNotBlank() && !event.startsWith("schedule:") && r.getString(4) == version)
+                val version = r.getString(4)
+                check(event.isNotBlank() && !event.startsWith("schedule:") && ReviewReplay.supports(version))
                 val card = cards.getValue(id)
                 val details = JSONObject(r.getString(7))
                 val clear = details.getJSONObject("clearObservation")
@@ -63,11 +69,17 @@ internal class DesktopReviews(private val cards: Map<String, JSONObject>) {
                     clear.get("clearId") === JSONObject.NULL)
                 val log = details.getJSONObject("revlog")
                 val deck = decks.deckAt(id, time)
+                val original = folders[id]
+                val folder = if (original != null && time <= original.deletedAt) original.folder else card.get("folderId")
                 check(details.get("deckId") == deck) { "复习日志与当时的牌组归属不一致。" }
                 check(log.get("rating") == rating &&
                     log.get("cardId") == id && ReviewReplay.millis(log.get("reviewTime")) == time)
                 check(!r.isNull(9) && !r.isNull(10)) { "复习操作快照缺失。" }
                 val steps = listOf(JSONObject(r.getString(9)), JSONObject(r.getString(10)))
+                val priorModel = steps[0].getString("algorithm_version")
+                check(ReviewReplay.supports(priorModel) && previousModels.put(event, priorModel) == null)
+                if (priorModel != version) check(details.getJSONObject("settings").get("fsrsVersion") ==
+                    version.substringAfter(':')) { "切换模型的评价与参数不一致。" }
                 val alreadyMarked = leeches.markedBefore(id, time)
                 val triggered = details.has("leechEffect")
                 check(!alreadyMarked || r.isNull(8)) { "难记后的复习撤销仍需核对。" }
@@ -80,11 +92,11 @@ internal class DesktopReviews(private val cards: Map<String, JSONObject>) {
                     val push = step.getJSONObject("_push")
                     check(step.get("_leech") == marked) { "复习难记标签与历史不一致。" }
                     check(step.isNull("_localClear") &&
-                        step.get("buried_until") == 0 && step.get("folder_id") == card.get("folderId") &&
+                        step.get("buried_until") == 0 && step.get("folder_id") == folder &&
                         push.get("node_id") == id && push.get("enabled") == reading && push.get("eligible") == reading &&
                         (paused || push.get("due_at") == card.get("readingDueAt")) && push.get("reps") == 0 &&
                         push.get("interval_ms") == 0 && push.get("last_read_at") === JSONObject.NULL)
-                    check(step.get("node_id") == id && step.get("algorithm_version") == version &&
+                    check(step.get("node_id") == id && step.get("algorithm_version") == (if (i == 0) priorModel else version) &&
                         step.get("review_deck_id") == deck && step.get("enabled") == 1 - reading &&
                         step.get("state") == r.getString(5 + i) && state.get("cardId") == id &&
                         step.get("stage") == state.get("state") && step.get("reps") == state.get("reps") &&
@@ -102,11 +114,34 @@ internal class DesktopReviews(private val cards: Map<String, JSONObject>) {
         }
     }
 
-    fun replay(root: JSONObject, batch: ReviewChanges.Batch, history: DesktopQueueHistory) {
-        check(starts.keys == cards.filterValues { it.get("kind") == "cloze" }.keys)
+    // 桌面上从未加入复习的检测卡仍留在待办。不得伪造启用事件或接受已有评分的卡。
+    private fun initialReviews(db: SQLiteDatabase): Set<String> {
+        val initial = mutableSetOf<String>()
+        db.rawQuery("""SELECT node_id,state FROM review_cards WHERE enabled=0 AND stage=0
+            AND day_learning=0 AND reps=0 AND lapses=0 AND last_review_at IS NULL""", null).use { rows ->
+            while (rows.moveToNext()) {
+                val id = rows.getString(0)
+                val card = cards.getValue(id)
+                if (id in starts || card.getString("kind") != "cloze") continue
+                val state = JSONObject(rows.getString(1))
+                check(state.get("cardId") == id && state.get("scheduleStatus") == "new" &&
+                    state.isNull("lastReviewAt") && ReviewReplay.millis(state.get("dueAt")) == card.getLong("dueAt") &&
+                    listOf("state", "reps", "lapses", "stability", "difficulty", "learningStep", "scheduledDays")
+                        .all { state.get(it) == 0 }) { "未启用的检测卡与初始排程不一致。" }
+                card.put("state", state)
+                initial.add(id)
+            }
+        }
+        return initial
+    }
+
+    fun replay(root: JSONObject, batch: ReviewChanges.Batch, history: DesktopQueueHistory,
+               independent: SQLiteDatabase? = null) {
+        val initial = independent?.let(::initialReviews) ?: emptySet()
+        check(starts.keys + initial == cards.filterValues { it.get("kind") == "cloze" }.keys)
         check(batch.undos.size + batch.grades.size == grades.size)
         for (grade in grades.values) check(grade.getLong("reviewedAt") >= starts.getValue(grade.getString("nodeId")))
-        ReviewChanges.replayRestored(root, cards, batch, history)
+        ReviewChanges.replayRestored(root, cards, batch, history, previousModels)
     }
 
     fun verify(db: SQLiteDatabase, reviewIds: Set<String>, trash: DesktopTrash) {
@@ -134,7 +169,7 @@ internal class DesktopReviews(private val cards: Map<String, JSONObject>) {
                     r.getString(6) == card.get("deckId") && r.getString(7) == card.get("folderId") &&
                     r.getString(8).toInt() == state.getInt("learningStep") &&
                     r.getString(9).toInt() == state.optInt("dayLearning", 0) &&
-                    (if (r.isNull(10)) null else r.getString(10).toLong()) == last && r.getString(11) == version) {
+                    (if (r.isNull(10)) null else r.getString(10).toLong()) == last && r.getString(11) == card.optString("algorithmVersion", "ts-fsrs/6.0.0:FSRS-6")) {
                     "重放结果与桌面复习排程不一致。"
                 }
             }

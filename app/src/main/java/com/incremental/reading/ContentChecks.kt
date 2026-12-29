@@ -7,12 +7,18 @@ internal object ContentChecks {
     private val digest = Regex("[0-9a-f]{64}")
     private val keys = listOf("kind", "parentId", "sourceId", "title", "content", "answer",
         "position", "priority", "priorityScale", "anchor")
+    private val keysSet = keys.toSet()
+    private val keysWithTodoStartSet = keysSet + "todoStart"
+    private val validKinds = setOf("folder", "topic", "material", "cloze")
+    private val versionFields = setOf("id", "nodeId", "parents", "value", "createdAt", "originDeviceName")
     private val textKeys = listOf("title", "content", "answer")
     private val hex = "0123456789abcdef"
+    private val sha256Local = ThreadLocal.withInitial { MessageDigest.getInstance("SHA-256") }
 
-    data class Version(val id: String, val node: String, val parents: List<String>, val value: Map<*, *>?)
+    data class Version(val id: String, val node: String, val parents: List<String>, val value: Map<*, *>?,
+                       val originDeviceName: String? = null, val createdAt: Long? = null)
     data class Plan(val head: Version, val update: Boolean, val insert: Boolean = false, val folderId: String? = null,
-                    val recovered: String? = null)
+                    val recovered: String? = null, val converted: Boolean = false)
 
     private fun integer(n: Any?): Long {
         check(n is Int || n is Long)
@@ -20,47 +26,58 @@ internal object ContentChecks {
     }
 
     // 与 JSON.stringify 一致，保留斜线和非 ASCII 字符，转义孤立代理项。
-    internal fun quote(s: String) = buildString {
-        append('"')
-        for ((i, c) in s.withIndex()) {
+    internal fun quote(s: String): String {
+        val len = s.length
+        val sb = StringBuilder(len + 16)
+        sb.append('"')
+        for (i in 0 until len) {
+            val c = s[i]
             when (c) {
-                '"', '\\' -> append('\\').append(c)
-                '\b' -> append("\\b")
-                '\u000c' -> append("\\f")
-                '\n' -> append("\\n")
-                '\r' -> append("\\r")
-                '\t' -> append("\\t")
+                '"', '\\' -> sb.append('\\').append(c)
+                '\b' -> sb.append("\\b")
+                '\u000c' -> sb.append("\\f")
+                '\n' -> sb.append("\\n")
+                '\r' -> sb.append("\\r")
+                '\t' -> sb.append("\\t")
                 else -> if (c < ' ' ||
-                    (c.isHighSurrogate() && s.getOrNull(i + 1)?.isLowSurrogate() != true) ||
-                    (c.isLowSurrogate() && s.getOrNull(i - 1)?.isHighSurrogate() != true)
-                ) append("\\u").append(c.code.toString(16).padStart(4, '0')) else append(c)
+                    (c.isHighSurrogate() && (i + 1 >= len || !s[i + 1].isLowSurrogate())) ||
+                    (c.isLowSurrogate() && (i == 0 || !s[i - 1].isHighSurrogate()))
+                ) sb.append("\\u").append(c.code.toString(16).padStart(4, '0')) else sb.append(c)
             }
         }
-        append('"')
+        sb.append('"')
+        return sb.toString()
     }
 
     private fun canonical(v: Map<*, *>, withRanges: Boolean = true): String {
-        check((v.keys == keys.toSet() || v.keys == keys.toSet() + "todoStart")) {
+        check((v.keys == keysSet || v.keys == keysWithTodoStartSet)) {
             "卡片含暂不支持的扩展字段。"
         }
-        check(v["kind"] in setOf("folder", "topic", "material", "cloze"))
+        check(v["kind"] in validKinds)
         val parent = v["parentId"]
         check(parent == null || parent is String && parent.isNotBlank())
         check(textKeys.all { v[it] is String })
         integer(v["position"])
         check(v["priorityScale"] == "ascending-v1" && integer(v["priority"]) in 0L..10L)
-        return keys.joinToString(",", "{", "}") { key ->
+        val sb = StringBuilder(128)
+        sb.append('{')
+        for (idx in keys.indices) {
+            if (idx > 0) sb.append(',')
+            val key = keys[idx]
             val field = v[key]
-            quote(key) + ":" + when (field) {
-                is String -> quote(field)
-                is SourceAnchor -> field.versionJson(withRanges)
-                else -> field.toString()
+            sb.append(quote(key)).append(':')
+            when (field) {
+                is String -> sb.append(quote(field))
+                is SourceAnchor -> sb.append(field.versionJson(withRanges))
+                else -> sb.append(field.toString())
             }
         }
+        sb.append('}')
+        return sb.toString()
     }
 
     fun decode(data: Map<*, *>): Version {
-        check(data.keys.all { it in listOf("id", "nodeId", "parents", "value", "createdAt") })
+        check(data.keys.all { it in versionFields })
         val id = data["id"]
         val node = data["nodeId"]
         val raw = data["parents"]
@@ -74,11 +91,14 @@ internal object ContentChecks {
         val ids = parents.joinToString(",", "[", "]", transform = ::quote)
         val json = """["ir-card-content-v1",${quote(node)},$ids,${fields?.let { canonical(it) }}]"""
         fun matches(value: String): Boolean {
-            val hash = MessageDigest.getInstance("SHA-256").digest(value.toByteArray())
-            return hash.indices.all {
-                val b = hash[it].toInt() and 255
-                id[2 * it] == hex[b shr 4] && id[2 * it + 1] == hex[b and 15]
+            val md = sha256Local.get()!!
+            md.reset()
+            val hash = md.digest(value.toByteArray())
+            for (i in hash.indices) {
+                val b = hash[i].toInt() and 255
+                if (id[2 * i] != hex[b shr 4] || id[2 * i + 1] != hex[b and 15]) return false
             }
+            return true
         }
         if (!matches(json)) {
             val legacy = fields?.let { canonical(it, withRanges = false) }
@@ -87,7 +107,10 @@ internal object ContentChecks {
             check(legacyJson != json && matches(legacyJson)) { "卡片版本与正文校验值不符。" }
         }
         if (fields != null) TodoStartChecks.validate(id, fields)
-        return Version(id, node, parents, fields)
+        val origin = (data["originDeviceName"] as? String)?.trim()?.takeIf { name ->
+            name.length in 1..80 && name.none { it.isISOControl() || it == '/' || it == '\\' }
+        }
+        return Version(id, node, parents, fields, origin, (data["createdAt"] as? Number)?.toLong())
     }
 
     fun heads(versions: List<Version>): List<Version> {
@@ -138,7 +161,8 @@ internal object ContentChecks {
     }
 
     // 同一张新卡只建一次。沿父版本回查，避免把删除后重建、移动或更换排程误当成改写正文。
-    private fun checkNewHistory(head: Version, known: Map<String, Version>, previous: MutableMap<String, String>? = null) {
+    private fun checkNewHistory(head: Version, known: Map<String, Version>, previous: MutableMap<String, String>? = null,
+                                independent: Boolean = false) {
         val latest = checkNotNull(head.value)
         val seed = latest["todoStart"] as Map<*, *>
         var row = head
@@ -152,10 +176,12 @@ internal object ContentChecks {
                 }
                 previous[head.node] = old["kind"] as String
             }
+            // 独立导入仅采用当前正文和另行核验的单文件快照。旧同步版本只检查引用语法。
+            if (independent) collectAssets(old, mutableSetOf())
             val start = old["todoStart"] as? Map<*, *>
             check(start != null && start["due"] == seed["due"] && start["origin"] == seed["origin"] &&
                 keys.all { it in textKeys || (it == "kind" && previous != null) || old[it] == latest[it] } &&
-                textKeys.none { (old[it] as String).contains("asset:") }) {
+                (independent || textKeys.none { (old[it] as String).contains("asset:") })) {
                 "新增卡片历史中存在排程、属性变化或附件，已停止同步。"
             }
         }
@@ -240,7 +266,9 @@ internal object ContentChecks {
     private fun collectAssets(value: Map<*, *>, ids: MutableSet<String>) {
         check(!(value["title"] as String).contains("asset:")) { "标题中含附件，请在桌面核对。" }
         for (key in listOf("content", "answer")) {
-            val rest = embed.replace(value[key] as String) {
+            val text = value[key] as String
+            if ("asset:" !in text) continue
+            val rest = embed.replace(text) {
                 ids.add(it.groupValues[1])
                 ""
             }
@@ -250,7 +278,8 @@ internal object ContentChecks {
 
     // 换库不使用普通增量同步的本机共同版本，单独核对完整树和首次排程。
     fun restorePlans(versions: List<Version>, previous: MutableMap<String, String>? = null,
-                     unregistered: (String) -> Boolean = { false }, verify: (String) -> Unit): List<Plan> {
+                     unregistered: (String) -> Boolean = { false }, promoted: Set<String> = emptySet(),
+                     independent: Boolean = false, verify: (String) -> Unit): List<Plan> {
         val known = versions.associateBy { it.id }
         val all = heads(versions)
         SourceAnchor.validate(all)
@@ -260,13 +289,14 @@ internal object ContentChecks {
         val required = linkedSetOf<String>()
         val plans = all.map { head ->
             val v = checkNotNull(head.value)
-            if (head.node in folders) checkFolderHistory(head, known)
+            val history = if (head.id in promoted) known.getValue(head.parents.single()) else head
+            if (head.node in folders) checkFolderHistory(history, known)
             else {
                 if (unregistered(head.node)) {
                     check(head.parents.isEmpty() && v["kind"] == "topic" && "todoStart" !in v)
                 } else {
                     check(v["kind"] in setOf("topic", "material", "cloze") && v["todoStart"] is Map<*, *>)
-                    checkNewHistory(head, known, previous)
+                    checkNewHistory(history, known, previous, independent)
                 }
                 collectAssets(v, required)
             }
@@ -278,11 +308,23 @@ internal object ContentChecks {
 
     fun plan(
         versions: List<Version>, local: Map<String, Map<*, *>>, bases: Map<*, *>,
-        restored: Boolean = false, trash: org.json.JSONObject? = null, ensureAsset: ((String) -> Unit)? = null
+        restored: Boolean = false, trash: org.json.JSONObject? = null, ensureAsset: ((String) -> Unit)? = null,
+        scaleRestore: Boolean = false, scaleDeleted: org.json.JSONObject? = null,
+        localTrash: Set<String> = emptySet(),
     ): List<Plan> {
         val required = linkedSetOf<String>()
         val known = versions.associateBy { it.id }
-        val heads = DesktopTrash.active(heads(versions), trash, local.keys, known)
+        val latest = heads(versions)
+        val heads = DesktopTrash.active(latest, trash, local.keys, known).filter { head ->
+            // 手机发起整库同步后，桌面重建的无父删除版本与本机回收站对应，不是待办树的活动节点。
+            // 有活动节点、共同版本或后续删除历史时，仍走原来的校验与裁决。
+            if (restored && trash == null && !scaleRestore && head.value == null && head.parents.isEmpty() &&
+                head.node in localTrash && head.node !in local && head.node !in bases) false
+            else if (!scaleRestore || head.value != null || head.node in local || head.node in bases) true
+            else if (scaleDeleted != null) scaleDeleted.optString(head.node) != head.id
+            else false
+        }
+        val stillDeleted = latest.filter { it.value == null && trash?.has(it.node) == true }.mapTo(hashSetOf()) { it.node }
         if (restored) SourceAnchor.validate(heads)
         else check(versions.none { it.value?.get("sourceId") != null }) { "普通同步暂不支持来源选区。" }
         check(heads.map { it.node }.toSet().containsAll(local.keys) && bases.keys.all { it is String && it in local }) {
@@ -292,7 +334,10 @@ internal object ContentChecks {
         checkFolders(folders)
         val owners = if (restored) cardFolders(heads, folders.keys) else emptyMap()
         if (heads.size > local.size) {
-            check(local.keys == bases.keys && local.values.any { it["kind"] != "folder" }) {
+            // 最后一张卡也可凭已核对的删除版本恢复。真正新增的卡片仍须有共同活卡。
+            val onlyRestores = restored && trash != null &&
+                heads.all { it.node in local || trash.has(it.node) }
+            check(local.keys == bases.keys && (onlyRestores || local.values.any { it["kind"] != "folder" })) {
                 "缺少共同卡片版本，无法确认新增内容。"
             }
         }
@@ -303,7 +348,7 @@ internal object ContentChecks {
                 collectAssets(v, required)
             }
             if (trash != null && trash.has(head.node)) {
-                return@map DesktopTrash.recover(head, trash.getJSONObject(head.node), owners[head.node])
+                return@map DesktopTrash.recover(head, trash.getJSONObject(head.node), owners[head.node], stillDeleted)
             }
             if (head.node !in local) {
                 if (v["kind"] == "folder") {
@@ -330,9 +375,36 @@ internal object ContentChecks {
                 old.value ?: error("本机版本已删除。")
             }
             val parent = card["parentId"] ?: if (folder) null else card["folderId"]
-            val localAnchor = if (folder) null else SourceAnchor.parse(card["kind"], card["sourceId"], card["anchor"])
-            val anchorChanged = !folder && localAnchor != v["anchor"]
-            check(!anchorChanged || (baseId != null && localAnchor == before["anchor"])) {
+            // 首次留存与改型同批时，还须在发送前和提交时核对留存操作。仅合并原问答，拒绝夹带编辑、移位或来源变更。
+            if (!folder && card["kind"] == "cloze" && v["kind"] in setOf("topic", "material")) {
+                val front = before["content"] as String
+                val back = before["answer"] as String
+                val merged = if (back.isEmpty()) front else front + "\n\n---\n\n" + back
+                val tags = card["tags"] as? List<*> ?: error("缺少本机标签。")
+                val held = card["retentionSource"] == "review" && tags.count { it == "hold" } == 1 && card["enabled"] == false
+                val entering = "retentionSource" !in card && "hold" !in tags && card["enabled"] == true
+                check(baseId != null && head.parents == listOf(baseId) && before["kind"] == "cloze" &&
+                    before["parentId"] == parent && before["sourceId"] == null && card["sourceId"] == null &&
+                    before["anchor"] == null && card["anchor"] == null &&
+                    integer(card["priority"] ?: 5) == integer(before["priority"]) &&
+                    (card["position"] == null || integer(card["position"]) == integer(before["position"])) &&
+                    keys.all { it in listOf("kind", "content", "answer") || before[it] == v[it] } &&
+                    textKeys.all { card[it] == before[it] } && v["answer"] == "" && v["content"] == merged &&
+                    (held || entering) && card["readingEnabled"] == false &&
+                    card["readingPointsProtected"] != true && "readingPointLedger" !in card &&
+                    (card["readingPoints"] == null || card["readingPoints"] == emptyList<Any>() || back.isEmpty()) &&
+                    local.values.none { it["sourceId"] == head.node }) {
+                    "留存改型缺少共同版本或卡片另有改动，已保留原状。"
+                }
+                return@map Plan(head, true, converted = true)
+            }
+            // 来源已清空（sourceId 为 null）的版本即使残留锚点也按“无锚点”比对，与桌面语义一致。
+            fun effectiveAnchor(version: Map<*, *>): Any? = if (version["sourceId"] == null) null else version["anchor"]
+            val localAnchor = if (folder || card["sourceId"] == null) null
+                else SourceAnchor.parse(card["kind"], card["sourceId"], card["anchor"])
+            val remoteAnchor = if (folder) null else effectiveAnchor(v)
+            val anchorChanged = !folder && localAnchor != remoteAnchor
+            check(!anchorChanged || (baseId != null && localAnchor == effectiveAnchor(before))) {
                 "卡片来源选区有改动或缺少共同版本，已保留双方内容。"
             }
             // 只有已确认的普通文件夹允许变更上级。整批目标路径已经过缺失与循环校验。
@@ -345,6 +417,7 @@ internal object ContentChecks {
                 (folder || integer(card["priority"] ?: 5) == integer(v["priority"])) &&
                 (sorting || card["position"] == null && !folder || integer(card["position"]) == integer(v["position"])) &&
                 keys.all { it in textKeys || (anchorChanged && it == "anchor") ||
+                    (it == "anchor" && !folder && effectiveAnchor(before) == effectiveAnchor(v)) ||
                     (moving && it == "parentId") || (sorting && it == "position") || before[it] == v[it] }) {
                 "卡片位置、类型或属性有差异，已保留本机数据。"
             }

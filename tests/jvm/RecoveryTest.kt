@@ -21,12 +21,13 @@ fun main(args: Array<String>) {
     val saved = root.resolve("originals").resolve(id(original))
     val cache = root.resolve("attachments").resolve(id(download))
     fun snapshot(key: String): String {
-        val card = JSONObject().put("id", "topic").put("content", key + "\n中文😀")
+        val card = JSONObject().put("id", "topic").put("content", key + "\n中文😀".repeat(230000))
             .put("answer", if (key == "A") "![[asset:${saved.name}]] ![[asset:${cache.name}]]" else "")
         return JSONObject().put("cards", JSONArray().put(card)).put("settings", JSONObject().put("value", key))
             .put("readingLogs", JSONArray().put(JSONObject().put("eventId", key))).toString()
     }
     fun seed(key: String) {
+        check(db.getKv("missing-key") == null)
         db.saveSnapshot(snapshot(key))
         db.setKv("content_heads", JSONObject().put("topic", key).toString())
         db.setKv("readingFact:" + key, key)

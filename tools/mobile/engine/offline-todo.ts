@@ -1,7 +1,7 @@
 /** 将安卓快照的阅读状态与评价历史投影给桌面待办队列和排程器。 */
 import { normalizeSettings } from '../src/core/settings';
 import { offsetStudyDayStart, dayStartMs, nextDayStartMs, studyDayInterval } from '../src/core/study-day';
-import { todoOrigin, type TodoAction, type TodoEvaluation, type TodoOrigin } from '../src/core/todo-cycle';
+import { todoOrigin, type TodoAction, type TodoCycle, type TodoEvaluation, type TodoOrigin } from '../src/core/todo-cycle';
 import { rankedTodo } from '../src/reading/queue';
 import { readTodoSchedule } from '../src/reading/schedule';
 
@@ -20,9 +20,11 @@ export interface OfflineReading {
   readingIntervalMs?: number;
   readingReps?: number;
   readingBuriedUntil?: number;
+  buriedUntil?: number;
   readingLastAt?: number;
   readingOrigin?: TodoOrigin;
   readingPendingGrade?: boolean;
+  todoAdjustment?: { event: string; cycle: TodoCycle } | null;
 }
 
 export interface OfflineReadingLog {
@@ -53,9 +55,12 @@ function eligible(card: OfflineReading) {
   return !card.tags.includes('hold') && (card.readingEnabled ?? card.kind !== 'cloze') && card.readingEligible !== false;
 }
 
+export function canEvaluateTodo(card: OfflineReading, now: number) {
+  return eligible(card) && !(card.kind === 'cloze' && card.enabled) && (card.readingBuriedUntil ?? 0) <= now;
+}
+
 export function dueForReading(card: OfflineReading, now: number) {
-  return eligible(card) && !(card.kind === 'cloze' && card.enabled) &&
-    (card.readingBuriedUntil ?? 0) <= now && (card.readingDueAt ?? now) <= now;
+  return canEvaluateTodo(card, now) && (card.readingDueAt ?? now) <= now;
 }
 
 // 与桌面 reading_log 的 JSON 对应。离线端没有阅读点证据，不用 0 覆盖另一端的位置。
@@ -71,12 +76,12 @@ function readingState(card: OfflineReading & { revision: number }) {
 export function readingOp(
   before: OfflineReading & { revision: number }, after: OfflineReading & { revision: number }, event: OfflineReadingLog,
 ) {
-  if (!event.todo || (event.action !== 'read' && event.action !== 'later')) throw Error('缺少待办评价。');
+  if (event.action !== 'dismiss' && (!event.todo || (event.action !== 'read' && event.action !== 'later'))) throw Error('缺少待办评价。');
   return {
     id: event.eventId, kind: 'reading', nodeId: event.nodeId, reviewedAt: event.reviewedAt,
     action: event.action, rating: null, algorithmVersion: null, details: '{}', undoneAt: null,
     beforeState: JSON.stringify(readingState(before)),
-    afterState: JSON.stringify({ ...readingState(after), todo: event.todo, source: 'push' }),
+    afterState: JSON.stringify({ ...readingState(after), todo: event.todo, source: event.source || 'push' }),
   };
 }
 
@@ -132,7 +137,13 @@ export function offlineTodo(db: Library, now: number) {
       },
     };
     const repository = {
-      reading, getSetting: (key: string) => key === 'todoOrigin:' + card.id ? card.readingOrigin : null,
+      reading,
+      getSetting: (key: string) =>
+        key === 'todoOrigin:' + card.id
+          ? card.readingOrigin
+          : key === 'todoAdjustment:' + card.id
+            ? (card.todoAdjustment ?? null)
+            : null,
     };
     return readTodoSchedule({ settings, repository }, card.id, {
       last_read_at: card.readingLastAt, reps: card.readingReps ?? 0,
@@ -144,13 +155,16 @@ export function offlineTodo(db: Library, now: number) {
     return { read, later, readDays: studyDayInterval(now, read, settings.dayStartHour),
       laterDays: studyDayInterval(now, later, settings.dayStartHour) };
   }
-  function apply(card: OfflineReading, action: string, eventId: string): OfflineReadingLog | null {
+  function apply(card: OfflineReading, action: string, eventId: string, source: 'push' | 'tree' = 'push'): OfflineReadingLog | null {
     if (action === 'bury') {
-      card.readingBuriedUntil = nextDayStartMs(now, settings.dayStartHour);
+      const until = nextDayStartMs(now, settings.dayStartHour);
+      card.readingBuriedUntil = until;
+      card.buriedUntil = until;
+      if (!card.tags.includes('buried')) card.tags = [...card.tags, 'buried'];
       return null;
     }
-    const base = { eventId, nodeId: card.id, reviewedAt: now };
-    if (action === 'pause') {
+    const base = { eventId, nodeId: card.id, reviewedAt: now, source };
+    if (action === 'pause' || action === 'dismiss') {
       card.readingEnabled = false;
       card.readingLastAt = now;
       card.readingPendingGrade = false;
@@ -164,7 +178,10 @@ export function offlineTodo(db: Library, now: number) {
     card.readingLastAt = now;
     card.readingEnabled = true;
     card.readingPendingGrade = false;
+    card.todoAdjustment = null;
     card.readingBuriedUntil = 0;
+    card.buriedUntil = 0;
+    if (card.tags.includes('buried')) card.tags = card.tags.filter((t) => t !== 'buried');
     return { ...base, action, todo: result.todo };
   }
   return { queue, preview, apply };

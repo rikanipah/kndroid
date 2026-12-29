@@ -16,7 +16,7 @@ function fixture(key, tags = []) {
     },
   };
   const document = {
-    getElementById: id => id === 'overlay-root' ? root : id === 'discard-edit' ? dialog : null,
+    getElementById: id => (id === 'overlay-root' || id === 'app') ? root : id === 'discard-edit' ? dialog : null,
     body: { dataset: {}, append(el) { dialog = el; } },
     createElement(type) {
       assert.equal(type, 'dialog');
@@ -30,10 +30,11 @@ function fixture(key, tags = []) {
   const window = { KasaneriOfflineApi: { decks: pending, todoTree: pending, systemTree: pending } };
   const ctx = vm.createContext({ window, document, requestAnimationFrame() {}, console });
   vm.runInContext(source, ctx);
-  const state = vm.runInContext('state', ctx);
+  const app = ctx.KasaneriMobileApp;
+  const state = app.state;
   const open = () => key === 'cardEdit'
-    ? ctx.openCardEdit({id:'a', title:'卡', kind:'cloze', content:'原文', answer:'答案', tags})
-    : ctx.openCreateSheet({zone:'todo'});
+    ? app.openCardEdit({id:'a', title:'卡', kind:'cloze', content:'原文', answer:'答案', tags})
+    : app.openCreateSheet({zone:'todo'});
   open();
   return { state, open, toolbar: () => toolbar(), back: window.__kasaneriHandleBack, prompt: () => dialog };
 }

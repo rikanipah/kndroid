@@ -8,13 +8,18 @@ fun main() {
     fun reject(block: () -> Unit) = check(runCatching(block).isFailure)
     fun settings(raw: String) = DeckProfiles.valueHash(JSONObject(raw))
     for (raw in listOf("""{"desiredRetention":0.69}""","""{"maximumInterval":36501}""",
-        """{"fsrsVersion":"FSRS-7"}""","""{"fsrsWeights":[0.2]}""","""{"newPerDay":1.5}""",
+        """{"fsrsVersion":"FSRS-8"}""","""{"fsrsWeights":[0.2]}""","""{"newPerDay":1.5}""",
         """{"reviewPerDay":"1"}""","""{"enableShortTerm":0}""","""{"learningSteps":["2x"]}""",
         """{"readingPerDay":1}""","""{"easyDays":[1]}""","""{"ignoreRevlogsBefore":"2025-02-29"}""",
         """{"leechAction":"other"}""","""{"notASetting":true}""","{}")) reject { settings(raw) }
     check(settings("""{"reviewPerDay":null,"newPerDay":0}""") ==
         settings("""{"newPerDay":0,"reviewPerDay":null}"""))
     check(settings("""{"newPerDay":null}""") != DeckProfiles.valueHash(JSONObject.NULL))
+    val weights = JSONArray(List(34) { 0.5 })
+    val v7 = JSONObject().put("fsrsVersion","FSRS-7").put("fsrsWeights",weights)
+    check(DeckProfiles.valueHash(v7).length == 64)
+    reject { DeckProfiles.valueHash(v7.put("fsrsVersion","FSRS-6")) }
+    reject { DeckProfiles.valueHash(v7.put("fsrsVersion","FSRS-7").put("fsrsWeights",JSONArray(List(21) { 1 }))) }
     val root = JSONObject("""{"decks":[{"id":"$id"}]}""")
     val binding = JSONObject().put("deckProfiles",JSONObject())
     fun change(time: Long, value: Any, prior: String? = null) = JSONObject()

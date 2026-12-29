@@ -33,14 +33,16 @@ internal class MobileRecovery(private val db: Db, privateRoot: File) {
     }
 
     internal fun replace(plan: DesktopImport, zip: java.util.zip.ZipFile, binding: JSONObject,
-        confirm: () -> Unit, ready: () -> Boolean): String = synchronized(LibraryAccess) {
+        confirm: () -> Unit, ready: () -> Boolean, onProgress: RecoveryProgress = { _, _, _ -> },
+        invalidatePage: Boolean = true): String = synchronized(LibraryAccess) {
         transaction(ready) {
             val sql = db.writableDatabase
-            val backup = store.save(sql)
-            store.fill(zip, plan.files)
+            val backup = store.save(sql, onProgress)
+            store.fill(zip, plan.files, onProgress)
+            onProgress("写入资料库并切换", 0L, 0L)
             confirm()
             guarded(ready)
-            sql.execSQL("DELETE FROM kv_store WHERE key <> 'sync_config'")
+            sql.execSQL("DELETE FROM kv_store WHERE ${RecoveryRows.replaceable}")
             sql.execSQL("DELETE FROM sync_pending")
             sql.execSQL("DELETE FROM review_log")
             db.saveSnapshot(plan.snapshot.toString())
@@ -63,21 +65,28 @@ internal class MobileRecovery(private val db: Db, privateRoot: File) {
             db.setKv("desktop_restore", binding.put("backup", backup).toString())
             val cfg = db.loadSyncConfig()
             cfg.remove("restoreBlockedAddress")
-            db.saveSyncConfig(cfg.put("connected", false))
+            cfg.put("connected", false)
+            if (invalidatePage) {
+                cfg.put("enabled", false)
+                GlobalSyncIdentity.pauseSession()
+            }
+            db.saveSyncConfig(cfg)
             backup
-        }.also { LibraryPage.replaced() }
+        }.also { if (invalidatePage) LibraryPage.replaced() }
     }
 
     /** 仅用于回退本机预备快照。返回换入前的备份编号，允许反向恢复。 */
-    fun recover(name: String, ready: () -> Boolean): String = synchronized(LibraryAccess) {
+    fun recover(name: String, ready: () -> Boolean, onProgress: RecoveryProgress = { _, _, _ -> }): String = synchronized(LibraryAccess) {
         guarded(ready)
-        store.open(name) { zip ->
+        store.open(name, onProgress) { zip ->
             transaction(ready) {
                 val sql = db.writableDatabase
-                val previous = store.save(sql)
+                val previous = store.save(sql, onProgress)
                 guarded(ready)
-                store.fill(zip)
+                store.fill(zip, onProgress = onProgress)
+                onProgress("恢复资料库数据", 0L, 0L)
                 RecoveryRows.read(zip, sql)
+                ScaleStore.invalidateProbeCache(sql.path)
                 check(db.pendingOps().all { (id, op) -> id == op.get("id") })
                 JSONObject(checkNotNull(db.getKv("library_snapshot"))).getJSONArray("cards")
                 val config = db.loadSyncConfig()

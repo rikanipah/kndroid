@@ -32,7 +32,7 @@ internal object DeckRename {
         verifyLocal(localRows(snapshot), binding.getJSONObject("deckTitles"))
     }
 
-    private fun decode(op: JSONObject, prior: JSONObject?): JSONObject {
+    internal fun decode(op: JSONObject, prior: JSONObject?): JSONObject {
         val id = op.get("nodeId") as String
         val event = op.get("id") as String
         val edge = JSONObject(op.get("afterState") as String)

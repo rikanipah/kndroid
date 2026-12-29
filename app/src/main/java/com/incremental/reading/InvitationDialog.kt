@@ -10,8 +10,9 @@ import java.util.concurrent.atomic.AtomicReference
 
 /** 只有用户在内置页面明确开启接收时才监听。接受邀请不执行换库。 */
 internal class InvitationDialog(
-    private val activity: Activity, private val view: WebView, private val db: Db,
-    private val page: LibraryPage, private val version: String
+    private val activity: Activity, private val view: WebView, db: Db,
+    private val page: LibraryPage, private val version: String,
+    private val currentDb: () -> Db = { db }
 ) {
     private val active = AtomicReference<Session?>()
     private val root = activity.noBackupFilesDir
@@ -24,17 +25,18 @@ internal class InvitationDialog(
         if (active.get() != null) return
         val session = runCatching {
             page.access {
-                val raw = checkNotNull(db.getKv("sync_config"))
-                val cfg = JSONObject(raw)
-                check(cfg.get("enabled") == true && cfg.getString("passphrase").isNotBlank())
+                val db = currentDb()
+                val cfg = db.loadSyncConfig()
+                val raw = cfg.toString()
+                check(cfg.get("enabled") == true)
                 check(cfg.getInt("port") in 1024..65535)
-                Session(raw, cfg, cfg.pairingId(), cfg.singleDesktop())
+                Session(db, raw, cfg, cfg.pairingId(), cfg.singleDesktop())
             }
         }.getOrNull()
         activity.runOnUiThread {
             if (view.url != CardImages.PAGE || !activity.hasWindowFocus() || !page.alone()) return@runOnUiThread
             if (session == null) {
-                Toast.makeText(activity, "请先启用同步，设置口令和一个桌面地址。", Toast.LENGTH_LONG).show()
+                Toast.makeText(activity, "请先启用同步并设置一个桌面地址。", Toast.LENGTH_LONG).show()
             } else if (active.compareAndSet(null, session)) {
                 view.evaluateJavascript("window.__kasaneriInvitationReady?.() === true") {
                     if (active.get() === session) {
@@ -45,9 +47,9 @@ internal class InvitationDialog(
         }
     }
 
-    private inner class Session(val raw: String, val cfg: JSONObject, val local: String, val peer: String) {
+    private inner class Session(val db: Db, val raw: String, val cfg: JSONObject, val local: String, val peer: String) {
         private val port = cfg.getInt("port")
-        private val client = SyncClient(peer, cfg.getString("passphrase"), version, local, SyncProtocol.ASCENDING)
+        private val client = SyncClient(peer, cfg.optString("passphrase", ""), version, local, SyncProtocol.ASCENDING)
         @Volatile private var receiver: InvitationReceiver? = null
         private var dialog: AlertDialog? = null
 
@@ -57,7 +59,7 @@ internal class InvitationDialog(
         }
 
         private fun current() = active.get() === this && page.alone() && !activity.isDestroyed && !activity.isFinishing
-        private fun valid() = current() && db.getKv("sync_config") == raw
+        private fun valid() = current() && currentDb() === db && db.loadSyncConfig().toString() == raw
 
         private fun end(text: String) {
             if (!active.compareAndSet(this, null)) return
@@ -76,9 +78,7 @@ internal class InvitationDialog(
                 return end("无法读取本机邀请记录。")
             }
             if (waiting != null) return confirm(waiting)
-            dialog = builder("接收桌面邀请？", "仅在此页面监听 2 分钟。\n桌面：$peer\n本机端口：$port\n配对 ID：$local")
-                .setNegativeButton("取消") { _, _ -> close() }
-                .setPositiveButton("开始接收") { _, _ -> listen() }.show()
+            end("同步已启用时会自动接收桌面共享邀请，请在「设备请求」栏查看。")
         }
 
         private fun listen() {

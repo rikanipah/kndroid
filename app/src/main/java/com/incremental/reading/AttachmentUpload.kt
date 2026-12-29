@@ -28,7 +28,8 @@ internal data class AttachmentUpload(val node: String, val parent: String, val c
                 val prior = tokens(before[key] as String)
                 var index = 0
                 for (token in tokens(text)) {
-                    if (prior.getOrNull(index)?.value == token.value) index++
+                    // 只比较附件标识：旧库可能带 |ir-mask=null 等后缀，桌面同一附件版本不带；同标识同顺序视为未删改。
+                    if (prior.getOrNull(index)?.groupValues?.get(1) == token.groupValues[1]) index++
                     else ids.add(token.groupValues[1])
                 }
                 check(index == prior.size) { "原附件已删除、移动或替换，请在桌面核对。" }

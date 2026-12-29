@@ -23,6 +23,12 @@ internal object SyncProtocol {
     }
 
     fun checkPeer(peer: JSONObject, version: String, device: String, scale: String, now: Long) {
+        if (scale == ASCENDING) {
+            RustSyncHost.tryCheckPeer(peer, version, device, now)?.let { result ->
+                result.getOrThrow()
+                return
+            }
+        }
         val remote = peer.opt("deviceId")
         check(peer.opt("app") == "leafloop" && peer.opt("version") == version &&
             peer.opt("priorityScale") == scale && remote is String && remote.isNotBlank() && remote != device) {
@@ -70,7 +76,7 @@ internal object SyncProtocol {
     fun checkEcho(sent: JSONObject, received: JSONObject) {
         val fields = listOf("id", "kind", "nodeId", "reviewedAt", "action", "rating", "algorithmVersion",
             "beforeState", "afterState", "details", "undoneAt")
-        check(sent.opt("kind") in setOf("fsrs", "reading") && fields.all { key ->
+        check(sent.opt("kind") in setOf("fsrs", "reading", "schedule") && fields.all { key ->
             val expected = sent.opt(key) ?: JSONObject.NULL
             received.has(key) && expected == received.get(key)
         }) { "对端同编号的学习记录与本机不一致，已保留待发记录。" }

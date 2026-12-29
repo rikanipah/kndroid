@@ -35,3 +35,40 @@ export function withRetention(card: StoredCard, hold: boolean): StoredCard {
   delete next.retentionSource;
   return next;
 }
+
+/** 同步只记录有排程依据的普通切换，改型及复合操作需要单独的变更证据。 */
+export function retentionEvent(card: StoredCard, next: StoredCard, at: number, uuid: () => string, tagOnly = false) {
+  const converted = card.retentionSource === 'convertedReview';
+  const review = card.kind === 'cloze' || Object.keys(card.state).length > 0;
+  if ((converted && (!review || !card.readingOrigin || !next.readingOrigin)) || card.tags.includes('leech') !== next.tags.includes('leech') || card.tags.includes('buried') ||
+      card.buriedUntil || card.readingBuriedUntil || card.readingPendingGrade) return;
+  const state = card.kind === 'cloze' && !Object.keys(card.state).length ? {
+    cardId: card.id, state: 0, reps: 0, lapses: 0, learningStep: 0, scheduledDays: 0,
+    stability: 0, difficulty: 0, dueAt: new Date(card.dueAt).toISOString(), lastReviewAt: null,
+    scheduleStatus: 'new', dayLearning: 0,
+  } : card.state;
+  const schedule = (c: StoredCard) => JSON.stringify({
+    reading: { enabled: Number(c.readingEnabled), due_at: c.readingDueAt, interval_ms: c.readingIntervalMs,
+      reps: c.readingReps, last_read_at: c.readingLastAt ?? null },
+    review: review ? { enabled: Number(c.enabled), due_at: c.dueAt, stage: c.stage,
+      state: JSON.stringify(state), algorithm_version: c.algorithmVersion || 'ts-fsrs/6.0.0:FSRS-6',
+      day_learning: state.dayLearning ?? 0 } : null,
+    ...(c.tags.includes('later') ? {later:true} : {}),
+    leech: c.tags.includes('leech'), hold: c.tags.includes('hold'), buried: false,
+  });
+  return {
+    id: 'schedule:' + uuid(), kind: 'schedule', nodeId: card.id, reviewedAt: at,
+    beforeState: schedule(card), afterState: schedule(next),
+    details: JSON.stringify({
+      action: tagOnly ? 'tags' : 'queue',
+      ...(converted ? { todoShift: {
+        previous: { origin: card.readingOrigin, pending: null },
+        next: { origin: next.readingOrigin, pending: null },
+      } } : {}),
+      ...(!tagOnly ? {groupId: uuid()} : {}),
+      operation: next.tags.includes('hold') && !card.enabled && !card.readingEnabled ? 'hold-disabled' : 'schedule',
+      category: 'operation',
+    }),
+    rating: null, action: tagOnly ? 'tags' : 'queue', algorithmVersion: null, undoneAt: null,
+  };
+}

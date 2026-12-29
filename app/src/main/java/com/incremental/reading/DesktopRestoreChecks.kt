@@ -55,10 +55,13 @@ internal object DesktopRestoreChecks {
 
     private fun MessageDigest.hex() = digest().joinToString("") { "%02x".format(it.toInt() and 255) }
 
-    private fun assets(main: SQLiteDatabase, zip: ZipFile, expected: String) {
+    private fun assets(main: SQLiteDatabase, zip: ZipFile, expected: String, onProgress: RecoveryProgress = { _, _, _ -> }) {
         val index = MessageDigest.getInstance("SHA-256")
         val sha = MessageDigest.getInstance("SHA-256")
         val buffer = ByteArray(65536)
+        val total = main.scalar("SELECT count(*) FROM assets").toLong()
+        var done = 0L
+        if (total > 0L) onProgress("校验快照附件", 0L, total)
         main.rawQuery("SELECT id,size,relative_path FROM assets ORDER BY id", null).use { rows ->
             while (rows.moveToNext()) {
                 val id = rows.getString(0)
@@ -81,6 +84,8 @@ internal object DesktopRestoreChecks {
                 val line = listOf(ContentChecks.quote(id), size.toString(), ContentChecks.quote(path),
                     ContentChecks.quote(id)).joinToString(",", "[", "]")
                 index.update(line.toByteArray())
+                done++
+                onProgress("校验快照附件", done, total)
             }
         }
         check(index.hex() == expected) { "附件清单摘要不一致。" }
@@ -88,16 +93,28 @@ internal object DesktopRestoreChecks {
             null).use { check(!it.moveToFirst()) }
     }
 
-    fun verify(main: SQLiteDatabase, logs: SQLiteDatabase, zip: ZipFile, manifest: JSONObject, offer: JSONObject) {
+    fun verify(main: SQLiteDatabase, logs: SQLiteDatabase, zip: ZipFile, manifest: JSONObject, offer: JSONObject?,
+        onProgress: RecoveryProgress = { _, _, _ -> }) {
+        onProgress("校验快照数据库结构", 0L, 0L)
         val actual = tables(main)
-        check(actual.containsAll(mainTables) && actual.intersect(historyTables).isEmpty())
+        val required = if (offer == null) mainTables - "local_restore_counts" else mainTables
+        check(actual.containsAll(required) && actual.intersect(historyTables).isEmpty())
         check(main.scalar("PRAGMA user_version") == "48")
-        check(main.scalar("SELECT uses FROM local_restore_counts WHERE source=?",
-            arrayOf(offer.getString("source"))) == offer.get("uses").toString()) { "回溯次数与资料库不一致。" }
-        val privateKeys = "'syncSettings','syncSecret','syncDeviceName','backupSettings','localRestoreGeneration'"
-        main.rawQuery("SELECT 1 FROM settings WHERE key IN ($privateKeys) OR key GLOB 'syncContentEditChoice:*' LIMIT 1",
-            null).use { check(!it.moveToFirst()) }
+        if (offer != null) {
+            check(main.scalar("SELECT uses FROM local_restore_counts WHERE source=?",
+                arrayOf(offer.getString("source"))) == offer.get("uses").toString()) { "回溯次数与资料库不一致。" }
+        } else if (manifest.get("format") == "library-backup") {
+            val at = java.time.Instant.parse(manifest.getString("exportedAt")).toEpochMilli()
+            check(at > 0 && main.scalar("SELECT value FROM settings WHERE key='localBackupAt'") == at.toString() &&
+                main.scalar("SELECT value FROM settings WHERE key='localBackupHistory'") ==
+                    ContentChecks.quote(manifest.getString("historySha256"))) { "备份时间或历史库与主库不匹配。" }
+        }
+        if (offer != null || manifest.get("format") in setOf("library-backup", "desktop-archive")) {
+            val privateKeys = "'syncSettings','syncSecret','syncDeviceName','backupSettings','localRestoreGeneration'"
+            main.rawQuery("SELECT 1 FROM settings WHERE key IN ($privateKeys) OR key GLOB 'syncContentEditChoice:*' LIMIT 1",
+                null).use { check(!it.moveToFirst()) }
+        }
         history(main, logs)
-        assets(main, zip, manifest.getString("assetsSha256"))
+        assets(main, zip, manifest.getString("assetsSha256"), onProgress)
     }
 }
